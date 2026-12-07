@@ -272,6 +272,56 @@ def test_measurement_parsing_and_filtering() -> None:
     )
     assert [c.value_cm for c in res_split] == ["1.5"]
 
+    # 5) Bottom / border PACS calibration scale-bar exclusions (phantom 10 mm (Act))
+    scale_bar_cases = [
+        # Bottom-right PACS scale bar on 5.8MP portrait (2100x2800) & 12MP (4200x2800)
+        ([_box(2016, 2600, "10 mm (Act)", score=0.96, source_pass="monitor")], 2100.0, 2800.0),
+        ([_box(2016, 2600, "10 mm (Act)", score=0.96, source_pass="monitor")], 4200.0, 2800.0),
+        # Bottom-center scale bar on 5MP portrait (2048x2560)
+        ([_box(1024, 2440, "10 mm (Act)", score=0.96, source_pass="monitor")], 2048.0, 2560.0),
+        # Upper 2x2 quadrant bottom-corner scale bar
+        ([_box(960, 1220, "10 mm (Act)", score=0.96, source_pass="viewport")], 2048.0, 2560.0),
+        # Split-box bottom scale bar ("10 mm" + "(Act)")
+        (
+            [
+                _box(1970, 2600, "10 mm", score=0.96, source_pass="monitor"),
+                _box(2025, 2600, "(Act)", score=0.96, source_pass="monitor"),
+            ],
+            2100.0,
+            2800.0,
+        ),
+        # Zoomed bottom-corner scale ticks (20 mm / 50 mm)
+        (
+            [
+                _box(2016, 2600, "20 mm (Act)", score=0.96, source_pass="monitor"),
+                _box(80, 2600, "50 mm (Act)", score=0.96, source_pass="monitor"),
+            ],
+            2100.0,
+            2800.0,
+        ),
+    ]
+    for boxes, case_w, case_h in scale_bar_cases:
+        assert (
+            parse_measurements_from_boxes(
+                boxes, cursor_x=450, cursor_y=1450, img_w=case_w, img_h=case_h
+            )
+            == []
+        )
+
+    # Real interior lesion measuring 10 mm (Act) must STILL be preserved
+    interior_10mm = [_box(450, 1450, "10 mm (Act)", score=0.96, source_pass="local")]
+    res_interior = parse_measurements_from_boxes(
+        interior_10mm, cursor_x=460, cursor_y=1460, img_w=2100.0, img_h=2800.0
+    )
+    assert [c.value_cm for c in res_interior] == ["1"]
+
+    # Manual snip mode reading 10 mm (Act) must STILL be preserved
+    snip_10mm = [_box(120, 60, "10 mm (Act)", score=0.96, source_pass="snip")]
+    res_snip = parse_measurements_from_boxes(
+        snip_10mm, cursor_x=120, cursor_y=60, img_w=300.0, img_h=120.0, require_act=False
+    )
+    assert [c.value_cm for c in res_snip] == ["1"]
+
 
 def test_hotkey_defaults_and_win32_parser() -> None:
     assert DEFAULT_CONFIG["hotkey"] == "Ctrl+S"

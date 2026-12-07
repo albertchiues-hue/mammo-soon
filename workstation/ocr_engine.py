@@ -415,6 +415,91 @@ def _has_adjacent_act_box(
     return best
 
 
+def _is_scale_bar_measurement(
+    box: OcrBox,
+    raw_val: float,
+    unit: str,
+    img_w: float,
+    img_h: float,
+) -> bool:
+    """Detect fixed PACS calibration scale-bar labels (e.g. 10 mm (Act) along bottom edges)."""
+    if box.source_pass == "snip" or img_w < 400.0 or img_h < 400.0:
+        return False
+
+    mm_val = raw_val if unit.lower() == "mm" else raw_val * 10.0
+    is_10mm_tick = abs(mm_val - 10.0) < 0.05
+    is_other_scale_tick = any(
+        abs(mm_val - t) < 0.05 for t in (5.0, 20.0, 50.0, 100.0)
+    )
+    if not is_10mm_tick and not is_other_scale_tick:
+        return False
+
+    rx = box.cx / img_w
+    ry = box.cy / img_h
+    half_w = img_w / 2.0
+    half_h = img_h / 2.0
+    hx = (box.cx % half_w) / half_w
+    hy = (box.cy % half_h) / half_h
+
+    if is_10mm_tick:
+        return (
+            ry >= 0.88
+            or rx <= 0.05
+            or rx >= 0.95
+            or (hy >= 0.88 and (hx <= 0.16 or hx >= 0.84))
+            or hy >= 0.92
+        )
+
+    return ry >= 0.90 and (hx <= 0.10 or hx >= 0.90)
+
+
+def _extract_valid_measurement_cm(
+    box: OcrBox,
+    match: re.Match[str],
+    img_w: float,
+    img_h: float,
+    check_scale_bar: bool,
+) -> tuple[str, float, str] | None:
+    """Convert a regex match to (formatted_cm, raw_val, unit) unless excluded as a scale bar."""
+    num_str = match.group(1).replace(",", ".")
+    unit = match.group(2).lower()
+    try:
+        raw_val = float(num_str)
+    except ValueError:
+        return None
+    if check_scale_bar and _is_scale_bar_measurement(box, raw_val, unit, img_w, img_h):
+        return None
+    formatted_cm = _convert_to_cm(num_str, unit)
+    if not formatted_cm:
+        return None
+    return formatted_cm, raw_val, unit
+
+
+def _box_has_clinical_act_measurement(
+    box: OcrBox,
+    act_tag_boxes: list[OcrBox],
+    img_w: float,
+    img_h: float,
+) -> bool:
+    """Return True if box contains at least one clinical (ACT) measurement outside scale-bar zones."""
+    text = box.text.strip()
+    act_spans: list[tuple[int, int]] = []
+    for m in _RE_ACT_MEASUREMENT.finditer(text):
+        act_spans.append((m.start(), m.end()))
+        if _extract_valid_measurement_cm(box, m, img_w, img_h, check_scale_bar=True) is not None:
+            return True
+
+    if _has_adjacent_act_box(box, act_tag_boxes, img_w=img_w, img_h=img_h) is None:
+        return False
+
+    for m in _RE_MEASUREMENT.finditer(text):
+        if any(not (m.end() <= s or m.start() >= e) for s, e in act_spans):
+            continue
+        if _extract_valid_measurement_cm(box, m, img_w, img_h, check_scale_bar=True) is not None:
+            return True
+    return False
+
+
 def parse_measurements_from_boxes(
     boxes: list[OcrBox],
     cursor_x: float,
@@ -481,16 +566,12 @@ def parse_measurements_from_boxes(
         act_spans: list[tuple[int, int]] = []
         for m in _RE_ACT_MEASUREMENT.finditer(text):
             act_spans.append((m.start(), m.end()))
-            num_str = m.group(1).replace(",", ".")
-            unit = m.group(2).lower()
-            try:
-                raw_val = float(num_str)
-            except ValueError:
+            parsed = _extract_valid_measurement_cm(
+                box, m, img_w, img_h, check_scale_bar=require_act
+            )
+            if parsed is None:
                 continue
-
-            formatted_cm = _convert_to_cm(num_str, unit)
-            if not formatted_cm:
-                continue
+            formatted_cm, raw_val, unit = parsed
 
             dist = math.hypot(box.cx - cursor_x, box.cy - cursor_y)
             raw_candidates.append(
@@ -518,16 +599,12 @@ def parse_measurements_from_boxes(
         for m in _RE_MEASUREMENT.finditer(text):
             if any(not (m.end() <= s or m.start() >= e) for s, e in act_spans):
                 continue
-            num_str = m.group(1).replace(",", ".")
-            unit = m.group(2).lower()
-            try:
-                raw_val = float(num_str)
-            except ValueError:
+            parsed = _extract_valid_measurement_cm(
+                box, m, img_w, img_h, check_scale_bar=require_act
+            )
+            if parsed is None:
                 continue
-
-            formatted_cm = _convert_to_cm(num_str, unit)
-            if not formatted_cm:
-                continue
+            formatted_cm, raw_val, unit = parsed
 
             dist = math.hypot(box.cx - cursor_x, box.cy - cursor_y)
             is_paired_act = adj_act is not None
@@ -995,13 +1072,7 @@ def analyze_image_2pass(
             b.source_pass == "monitor"
             and any(_boxes_overlap_or_near(b, hb) for hb in hi_res_boxes)
         )
-        and (
-            _RE_ACT_MEASUREMENT.search(b.text)
-            or (
-                _RE_MEASUREMENT.search(b.text)
-                and _has_adjacent_act_box(b, act_tag_boxes, img_w=w, img_h=h) is not None
-            )
-        )
+        and _box_has_clinical_act_measurement(b, act_tag_boxes, img_w=w, img_h=h)
     ]
 
     preview = None
