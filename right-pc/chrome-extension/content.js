@@ -313,7 +313,7 @@
     clearTimeout(toast._timer);
     toast._timer = setTimeout(() => {
       toast.style.opacity = '0';
-    }, 3200);
+    }, isError ? 7000 : 3200);
   }
 
   function updateStatusBadge() {
@@ -332,12 +332,75 @@
     }
   }
 
+  function confirmPendingWrite() {
+    if (!pendingPayload) return;
+    const { text, payloadKey } = pendingPayload;
+    clearPendingBanner();
+    applyPayloadText(text, '已確認寫入', { mode: 'confirmed' });
+    chrome.runtime.sendMessage({
+      target: 'background',
+      type: 'CONFIRM_PENDING_APPLIED',
+      payloadKey,
+    }).catch(() => {});
+  }
+
+  function skipPendingWrite() {
+    clearPendingBanner();
+    chrome.runtime.sendMessage({
+      target: 'background',
+      type: 'DISMISS_PENDING_CONFIRM',
+    }).catch(() => {});
+  }
+
+  function ensureTopMismatchBanner() {
+    let banner = document.getElementById('mh-mismatch-banner');
+    if (banner) return banner;
+    banner = document.createElement('div');
+    banner.id = 'mh-mismatch-banner';
+    Object.assign(banner.style, {
+      position: 'fixed',
+      top: '14px',
+      left: '50%',
+      transform: 'translateX(-50%)',
+      zIndex: '2147483647',
+      display: 'none',
+      flexDirection: 'column',
+      gap: '10px',
+      padding: '14px 18px',
+      borderRadius: '12px',
+      background: '#2b1214',
+      border: '2px solid #ef4444',
+      color: '#ffffff',
+      boxShadow: '0 10px 30px rgba(0, 0, 0, 0.45)',
+      maxWidth: 'min(560px, calc(100vw - 24px))',
+      width: 'max-content',
+      boxSizing: 'border-box',
+      fontFamily: '"Google Sans Flex", "Microsoft JhengHei UI", "Segoe UI", system-ui, sans-serif',
+    });
+
+    banner.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px;">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        <span id="mh-banner-title" style="font-size:15px;font-weight:700;letter-spacing:-0.01em;">病歷號不符 — 已攔截寫入</span>
+      </div>
+      <div id="mh-banner-detail" style="font-size:13px;line-height:1.5;color:#fde8e8;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+        <button id="mh-banner-skip" type="button" style="background:#1e1f20;color:#ffffff;border:1px solid #52525b;border-radius:999px;padding:6px 14px;cursor:pointer;font-size:12px;font-weight:600;">略過（不寫入）</button>
+        <button id="mh-banner-apply" type="button" style="background:#ffffff;color:#131314;border:none;border-radius:999px;padding:6px 16px;cursor:pointer;font-size:12px;font-weight:700;">仍強制寫入此頁</button>
+      </div>
+    `;
+    document.body.appendChild(banner);
+    document.getElementById('mh-banner-skip').addEventListener('click', skipPendingWrite);
+    document.getElementById('mh-banner-apply').addEventListener('click', confirmPendingWrite);
+    return banner;
+  }
+
   function showPendingBanner(payload, tabCount) {
+    ensureDock();
     pendingPayload = payload;
     const box = document.getElementById('mh-confirm-box');
     const textEl = document.getElementById('mh-confirm-text');
     const applyBtn = document.getElementById('mh-confirm-apply');
-    if (!box || !textEl) return;
 
     const info = getPagePatientInfo();
     const who = [info.patientName, info.patientId].filter(Boolean).join(' / ') || '未填寫病歷號';
@@ -346,32 +409,75 @@
       : [];
     const wPidTxt = wPids.length > 0 ? wPids[0] : '未偵測';
 
+    const topBanner = ensureTopMismatchBanner();
+    const bannerTitle = document.getElementById('mh-banner-title');
+    const bannerDetail = document.getElementById('mh-banner-detail');
+    const bannerApply = document.getElementById('mh-banner-apply');
+
     if (payload.reason === 'pid_mismatch') {
-      box.style.background = 'rgba(242, 184, 181, 0.14)';
-      box.style.borderColor = 'rgba(242, 184, 181, 0.38)';
-      textEl.style.color = '#f2b8b5';
-      textEl.textContent = `病歷號不符，已攔截寫入！工作站 PACS：${wPidTxt} ／ 目前報告頁：${who}`;
-      if (applyBtn) applyBtn.textContent = '仍強制寫入此頁';
+      if (box && textEl) {
+        box.style.background = 'rgba(242, 184, 181, 0.14)';
+        box.style.borderColor = 'rgba(242, 184, 181, 0.38)';
+        textEl.style.color = '#f2b8b5';
+        textEl.textContent = `病歷號不符，已攔截寫入！工作站 PACS：${wPidTxt} ／ 目前報告頁：${who}`;
+        if (applyBtn) applyBtn.textContent = '仍強制寫入此頁';
+      }
+      topBanner.style.background = '#2b1214';
+      topBanner.style.borderColor = '#ef4444';
+      if (bannerTitle) {
+        bannerTitle.style.color = '#fecaca';
+        bannerTitle.textContent = '病歷號不符 — 已攔截寫入';
+      }
+      if (bannerDetail) {
+        bannerDetail.style.color = '#fde8e8';
+        bannerDetail.innerHTML = '';
+        const l1 = document.createElement('div');
+        l1.textContent = `工作站 PACS 病歷號：${wPidTxt}`;
+        const l2 = document.createElement('div');
+        l2.textContent = `目前報告頁病人：${who}`;
+        bannerDetail.appendChild(l1);
+        bannerDetail.appendChild(l2);
+      }
+      if (bannerApply) bannerApply.textContent = '仍強制寫入此頁';
+      topBanner.style.display = 'flex';
+
       updatePidStatusIndicator(
         'mismatch',
         `病歷號不符（PACS ${wPidTxt} ≠ 本頁 ${info.patientId || '無'}）`
       );
       showToast(`病歷號不符（PACS ${wPidTxt} ≠ 本頁 ${info.patientId || '無'}），已攔截寫入`, true);
     } else {
-      box.style.background = 'rgba(253, 214, 99, 0.14)';
-      box.style.borderColor = 'rgba(253, 214, 99, 0.32)';
-      textEl.style.color = '#fdd663';
-      textEl.textContent = `開啟了 ${tabCount} 個報告分頁（無法自動比對病歷號）。確認寫入此病人「${who}」？`;
-      if (applyBtn) applyBtn.textContent = '確認寫入此頁';
+      if (box && textEl) {
+        box.style.background = 'rgba(253, 214, 99, 0.14)';
+        box.style.borderColor = 'rgba(253, 214, 99, 0.32)';
+        textEl.style.color = '#fdd663';
+        textEl.textContent = `開啟了 ${tabCount} 個報告分頁（無法自動比對病歷號）。確認寫入此病人「${who}」？`;
+        if (applyBtn) applyBtn.textContent = '確認寫入此頁';
+      }
+      topBanner.style.background = '#2c2108';
+      topBanner.style.borderColor = '#f59e0b';
+      if (bannerTitle) {
+        bannerTitle.style.color = '#fde68a';
+        bannerTitle.textContent = `開啟了 ${tabCount} 個報告分頁 — 請確認寫入病人`;
+      }
+      if (bannerDetail) {
+        bannerDetail.style.color = '#fef3c7';
+        bannerDetail.textContent = `無法自動比對病歷號（工作站 PACS：${wPidTxt}）。確認寫入目前報告頁「${who}」？`;
+      }
+      if (bannerApply) bannerApply.textContent = '確認寫入此頁';
+      topBanner.style.display = 'flex';
+
       updatePidStatusIndicator('unverified', '待確認：無法自動比對病歷號');
     }
-    box.style.display = 'flex';
+    if (box) box.style.display = 'flex';
   }
 
   function clearPendingBanner() {
     pendingPayload = null;
     const box = document.getElementById('mh-confirm-box');
     if (box) box.style.display = 'none';
+    const topBanner = document.getElementById('mh-mismatch-banner');
+    if (topBanner) topBanner.style.display = 'none';
   }
 
   function ensureDock() {
@@ -463,21 +569,9 @@
       }
     });
 
-    document.getElementById('mh-confirm-apply').addEventListener('click', () => {
-      if (!pendingPayload) return;
-      const { text, payloadKey } = pendingPayload;
-      clearPendingBanner();
-      applyPayloadText(text, '已確認寫入', { mode: 'confirmed' });
-      chrome.runtime.sendMessage({
-        target: 'background',
-        type: 'CONFIRM_PENDING_APPLIED',
-        payloadKey,
-      }).catch(() => {});
-    });
+    document.getElementById('mh-confirm-apply').addEventListener('click', confirmPendingWrite);
 
-    document.getElementById('mh-confirm-skip').addEventListener('click', () => {
-      clearPendingBanner();
-    });
+    document.getElementById('mh-confirm-skip').addEventListener('click', skipPendingWrite);
 
     const readNowBtn = document.getElementById('mh-read-now');
     readNowBtn.addEventListener('click', () => {
@@ -550,7 +644,10 @@
 
     if (msg.type === 'PENDING_CONFIRM_PAYLOAD') {
       const autoCheck = document.getElementById('mh-auto-check');
-      if (autoCheck && !autoCheck.checked) return false;
+      if (autoCheck && !autoCheck.checked) {
+        sendResponse({ shown: false, reason: 'paused' });
+        return false;
+      }
       showPendingBanner(
         {
           text: msg.text,
@@ -560,6 +657,7 @@
         },
         msg.tabCount || 2
       );
+      sendResponse({ shown: true });
       return false;
     }
 

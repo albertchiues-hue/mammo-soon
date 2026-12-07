@@ -30,14 +30,15 @@ _RE_SINGLE_RL = re.compile(r"^([RL])$")
 
 # Ruler / lesion measurements (e.g., 12 mm(Act), 12.4 mm (ACT), 4.5cm (ACT))
 _RE_ACT_MEASUREMENT = re.compile(
-    r"(\d+(?:[.,]\d+)?)\s*(mm|cm)\s*[\(\[\{Il1\|]?\s*Act[\.\)\]\}]*",
+    r"(?<![0-9.,:])(\d+(?:[.,]\d+)?)\s*(mm|cm)\s*"
+    r"(?:[\(\[\{Il1\|]\s*Act\.?(?![A-Za-z])[\)\]\}]*|Act\.?[\)\]\}])",
     re.IGNORECASE,
 )
 _RE_STANDALONE_ACT = re.compile(
-    r"^\s*[\(\[\{Il1\|]?\s*Act[\.\)\]\}]*\s*$",
+    r"^\s*(?:[\(\[\{Il1\|]\s*Act\.?[\)\]\}]*|Act\.?[\)\]\}])\s*$",
     re.IGNORECASE,
 )
-_RE_MEASUREMENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(mm|cm)\b", re.IGNORECASE)
+_RE_MEASUREMENT = re.compile(r"(?<![0-9.,:])(\d+(?:[.,]\d+)?)\s*(mm|cm)\b", re.IGNORECASE)
 
 # Technical DICOM overlay keywords to reject when extracting ruler measurements
 _RE_TECH_KEYWORDS = re.compile(
@@ -113,6 +114,8 @@ class MeasurementCandidate:
     dist_to_cursor: float
     scope: str  # "viewport" | "same_side" | "monitor"
     is_act: bool = False
+    source_pass: str = "monitor"
+    score: float = 1.0
 
 
 @dataclass
@@ -352,28 +355,59 @@ def _convert_to_cm(num_str: str, unit: str) -> str | None:
     return formatted
 
 
-def _box_x_bounds_and_height(box: OcrBox) -> tuple[float, float, float]:
+def _box_bounds(box: OcrBox) -> tuple[float, float, float, float, float]:
     xs = [pt[0] for pt in box.quad] if box.quad else [box.cx]
     ys = [pt[1] for pt in box.quad] if box.quad else [box.cy]
-    return min(xs), max(xs), max(12.0, max(ys) - min(ys))
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    return x0, y0, x1, y1, max(12.0, y1 - y0)
 
 
-def _has_adjacent_act_box(box: OcrBox, act_tag_boxes: list[OcrBox]) -> OcrBox | None:
-    """Return an immediately adjacent standalone (ACT) box on the same line/pass, if any."""
+def _boxes_overlap_or_near(b1: OcrBox, b2: OcrBox, pad: float = 14.0) -> bool:
+    x0_1, y0_1, x1_1, y1_1, h1 = _box_bounds(b1)
+    x0_2, y0_2, x1_2, y1_2, h2 = _box_bounds(b2)
+    if (
+        (x0_1 - pad) <= x1_2
+        and (x1_1 + pad) >= x0_2
+        and (y0_1 - pad) <= y1_2
+        and (y1_1 + pad) >= y0_2
+    ):
+        return True
+    near_dist = max(48.0, max(h1, h2) * 1.8)
+    return math.hypot(b1.cx - b2.cx, b1.cy - b2.cy) <= near_dist
+
+
+def _has_adjacent_act_box(
+    box: OcrBox,
+    act_tag_boxes: list[OcrBox],
+    img_w: float = 0.0,
+    img_h: float = 0.0,
+    used_act_ids: set[int] | None = None,
+) -> OcrBox | None:
+    """Return an immediately adjacent unused standalone (ACT) box on the same line/quadrant."""
     if not act_tag_boxes:
         return None
-    _x_min, x_max, box_h = _box_x_bounds_and_height(box)
-    y_tol = max(24.0, box_h * 1.2)
-    x_gap_max = max(120.0, box_h * 4.0)
+    _x0, _y0, x_max, _y1, box_h = _box_bounds(box)
+    y_tol = max(16.0, box_h * 0.8)
+    x_gap_max = max(36.0, box_h * 1.8)
+    box_hx = _half_x(box.cx, img_w) if img_w > 0 else "L"
+    box_hy = _half_y(box.cy, img_h) if img_h > 0 else "T"
 
     best: OcrBox | None = None
     best_dx = float("inf")
     for tag in act_tag_boxes:
         if tag is box or tag.source_pass != box.source_pass:
             continue
+        if used_act_ids is not None and id(tag) in used_act_ids:
+            continue
+        if tag.score < 0.65:
+            continue
+        if img_w > 0 and img_h > 0:
+            if _half_x(tag.cx, img_w) != box_hx or _half_y(tag.cy, img_h) != box_hy:
+                continue
         if abs(tag.cy - box.cy) > y_tol:
             continue
-        tag_x_min, _tag_x_max, _ = _box_x_bounds_and_height(tag)
+        tag_x_min, _ty0, _tx1, _ty1, _th = _box_bounds(tag)
         dx = tag_x_min - x_max
         if -12.0 <= dx <= x_gap_max and dx < best_dx:
             best_dx = dx
@@ -403,14 +437,26 @@ def parse_measurements_from_boxes(
         and left_half_side != right_half_side
     )
 
-    act_tag_boxes = [b for b in boxes if _RE_STANDALONE_ACT.match(b.text or "")]
+    act_tag_boxes = [
+        b for b in boxes if b.score >= 0.65 and _RE_STANDALONE_ACT.match(b.text or "")
+    ]
+    hi_res_boxes = [b for b in boxes if b.source_pass in ("snip", "local", "viewport")]
+    used_act_ids: set[int] = set()
 
     raw_candidates: list[MeasurementCandidate] = []
     for box in boxes:
+        if box.score < 0.65:
+            continue
         text = box.text.strip()
         if not text:
             continue
         if _RE_TECH_KEYWORDS.search(text):
+            continue
+
+        # Suppress blurry downscaled monitor-pass ghost readings wherever higher-res passes scanned
+        if box.source_pass == "monitor" and any(
+            _boxes_overlap_or_near(box, hb) for hb in hi_res_boxes
+        ):
             continue
 
         # Scope check in 2-up / 4-up layout
@@ -458,10 +504,14 @@ def parse_measurements_from_boxes(
                     dist_to_cursor=dist,
                     scope=scope,
                     is_act=True,
+                    source_pass=box.source_pass,
+                    score=box.score,
                 )
             )
 
-        adj_act = _has_adjacent_act_box(box, act_tag_boxes)
+        adj_act = _has_adjacent_act_box(
+            box, act_tag_boxes, img_w=img_w, img_h=img_h, used_act_ids=used_act_ids
+        )
         if adj_act is None and require_act:
             continue
 
@@ -481,6 +531,8 @@ def parse_measurements_from_boxes(
 
             dist = math.hypot(box.cx - cursor_x, box.cy - cursor_y)
             is_paired_act = adj_act is not None
+            if adj_act is not None:
+                used_act_ids.add(id(adj_act))
             raw_txt = f"{m.group(0)} {adj_act.text.strip()}" if adj_act is not None else m.group(0)
             raw_candidates.append(
                 MeasurementCandidate(
@@ -493,6 +545,8 @@ def parse_measurements_from_boxes(
                     dist_to_cursor=dist,
                     scope=scope,
                     is_act=is_paired_act,
+                    source_pass=box.source_pass,
+                    score=box.score,
                 )
             )
 
@@ -501,11 +555,32 @@ def parse_measurements_from_boxes(
         raw_candidates = [c for c in raw_candidates if c.is_act]
 
     scope_rank = {"viewport": 0, "same_side": 1, "monitor": 2}
-    raw_candidates.sort(key=lambda c: (scope_rank.get(c.scope, 3), c.dist_to_cursor))
+    pass_rank = {"snip": 0, "local": 1, "viewport": 2, "monitor": 3}
+
+    # First keep only the sharpest pass's reading per physical location on screen
+    raw_candidates.sort(
+        key=lambda c: (
+            pass_rank.get(c.source_pass, 4),
+            scope_rank.get(c.scope, 3),
+            c.dist_to_cursor,
+            -c.score,
+        )
+    )
+    spatial_unique: list[MeasurementCandidate] = []
+    for cand in raw_candidates:
+        if any(
+            (cand.source_pass != k.source_pass and math.hypot(cand.cx - k.cx, cand.cy - k.cy) < 55.0)
+            or math.hypot(cand.cx - k.cx, cand.cy - k.cy) < 22.0
+            for k in spatial_unique
+        ):
+            continue
+        spatial_unique.append(cand)
+
+    spatial_unique.sort(key=lambda c: (scope_rank.get(c.scope, 3), c.dist_to_cursor))
 
     # Deduplicate overlapping readings within 0.05 cm (keeping best scope / closest)
     deduped: list[MeasurementCandidate] = []
-    for cand in raw_candidates:
+    for cand in spatial_unique:
         cand_f = float(cand.value_cm)
         if any(abs(cand_f - float(existing.value_cm)) < 0.05 for existing in deduped):
             continue
@@ -909,13 +984,23 @@ def analyze_image_2pass(
     pid_candidates = parse_pid_candidates_from_boxes(all_boxes)
 
     lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
-    act_tag_boxes = [b for b in all_boxes if _RE_STANDALONE_ACT.match(b.text or "")]
+    act_tag_boxes = [
+        b for b in all_boxes if b.score >= 0.65 and _RE_STANDALONE_ACT.match(b.text or "")
+    ]
+    hi_res_boxes = [b for b in all_boxes if b.source_pass in ("snip", "local", "viewport")]
     meas_boxes = [
         b for b in all_boxes
-        if b.text.strip() and not _RE_TECH_KEYWORDS.search(b.text)
+        if b.score >= 0.65 and b.text.strip() and not _RE_TECH_KEYWORDS.search(b.text)
+        and not (
+            b.source_pass == "monitor"
+            and any(_boxes_overlap_or_near(b, hb) for hb in hi_res_boxes)
+        )
         and (
             _RE_ACT_MEASUREMENT.search(b.text)
-            or (_RE_MEASUREMENT.search(b.text) and _has_adjacent_act_box(b, act_tag_boxes) is not None)
+            or (
+                _RE_MEASUREMENT.search(b.text)
+                and _has_adjacent_act_box(b, act_tag_boxes, img_w=w, img_h=h) is not None
+            )
         )
     ]
 

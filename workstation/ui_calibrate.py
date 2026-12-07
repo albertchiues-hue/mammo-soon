@@ -452,7 +452,9 @@ class CalibrateDialog(QDialog):
             f"抓到尺標數值 ({len(res.measurements)}):",
         ]
         for m in res.measurements:
-            lines.append(f"  - {m.value_cm} cm ({m.raw_text}) [{m.scope}]")
+            lines.append(
+                f"  - {m.value_cm} cm ({m.raw_text}) [{m.scope}/{m.source_pass} {m.score:.2f} @({int(m.cx)},{int(m.cy)})]"
+            )
         lines.append("---")
         lines.append(f"全部 OCR 文字 ({len(res.all_boxes)}):")
         for b in res.all_boxes[:35]:

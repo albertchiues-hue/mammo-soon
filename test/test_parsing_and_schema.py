@@ -41,9 +41,9 @@ from workstation.schema import (
 )
 
 
-def _box(x: float, y: float, text: str, score: float = 0.98) -> OcrBox:
+def _box(x: float, y: float, text: str, score: float = 0.98, source_pass: str = "monitor") -> OcrBox:
     quad = [[x - 20, y - 10], [x + 20, y - 10], [x + 20, y + 10], [x - 20, y + 10]]
-    return OcrBox(quad=quad, text=text, score=score, cx=x, cy=y)
+    return OcrBox(quad=quad, text=text, score=score, cx=x, cy=y, source_pass=source_pass)
 
 
 def test_schema_validation_all_types() -> None:
@@ -224,6 +224,54 @@ def test_measurement_parsing_and_filtering() -> None:
     assert _convert_to_cm("40", "mm") == "4"
     assert _convert_to_cm("0.5", "mm") is None  # < 0.1 cm out of range
 
+    # Phantom 10mm suppression tests:
+    # 1) Blurry monitor-pass "10 mm(Act)" overlapping sharp local-pass "40 mm(Act)" -> only "4"
+    ghost_over_real = [
+        _box(350, 1500, "10 mm(Act)", score=0.90, source_pass="monitor"),
+        _box(355, 1502, "40 mm(Act)", score=0.97, source_pass="local"),
+    ]
+    res_ghost1 = parse_measurements_from_boxes(
+        ghost_over_real, cursor_x=360, cursor_y=1520, img_w=w, img_h=h
+    )
+    assert [c.value_cm for c in res_ghost1] == ["4"]
+
+    # 2) Blurry monitor-pass "10 mm(Act)" overlapping sharp local-pass bare "10 mm" scale bar -> []
+    ghost_over_scale = [
+        _box(350, 1500, "10 mm(Act)", score=0.90, source_pass="monitor"),
+        _box(352, 1500, "10 mm", score=0.97, source_pass="local"),
+    ]
+    assert (
+        parse_measurements_from_boxes(
+            ghost_over_scale, cursor_x=360, cursor_y=1520, img_w=w, img_h=h
+        )
+        == []
+    )
+
+    # 3) Low-confidence, missing-delimiter ("Act" / "Active"), and distant "(ACT)" rejections
+    noisy = [
+        _box(350, 1500, "10 mm(Act)", score=0.45, source_pass="local"),
+        _box(350, 1560, "10 mm Active", score=0.98, source_pass="local"),
+        _box(350, 1620, "10 mm Act", score=0.98, source_pass="local"),
+        _box(350, 1680, "10 mm", score=0.98, source_pass="local"),
+        _box(470, 1680, "(ACT)", score=0.98, source_pass="local"),  # dx = 80px -> too far
+    ]
+    assert (
+        parse_measurements_from_boxes(
+            noisy, cursor_x=360, cursor_y=1520, img_w=w, img_h=h
+        )
+        == []
+    )
+
+    # 4) Tight adjacent split-box "15.2 mm" + "(ACT)" (dx = 15px) -> accepted as "1.5"
+    tight_split = [
+        _box(350, 1600, "15.2 mm", score=0.96, source_pass="local"),
+        _box(405, 1600, "(ACT)", score=0.96, source_pass="local"),
+    ]
+    res_split = parse_measurements_from_boxes(
+        tight_split, cursor_x=360, cursor_y=1520, img_w=w, img_h=h
+    )
+    assert [c.value_cm for c in res_split] == ["1.5"]
+
 
 def test_hotkey_defaults_and_win32_parser() -> None:
     assert DEFAULT_CONFIG["hotkey"] == "Ctrl+S"
@@ -347,13 +395,15 @@ def test_extension_mv3_structure() -> None:
     ):
         assert token in bg, f"{token} missing in background.js"
     assert "CLIPBOARD_PAYLOAD" in off_js and "READ_CLIPBOARD_NOW" in off_js
-    assert "pid_mismatch" in bg and "pidCheckEnabled" in bg
+    assert "pid_mismatch" in bg and "pidCheckEnabled" in bg and "setBadgeText" in bg and "DISMISS_PENDING_CONFIRM" in bg
     assert (
         "GET_PAGE_INFO" in content_js
         and "PENDING_CONFIRM_PAYLOAD" in content_js
         and "examDate" in content_js
         and "mh-pid-check" in content_js
         and "mh-pid-status" in content_js
+        and "mh-mismatch-banner" in content_js
+        and "ensureDock" in content_js
         and "pid_mismatch" in content_js
     )
 

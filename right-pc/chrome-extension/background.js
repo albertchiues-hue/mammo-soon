@@ -95,7 +95,22 @@ async function getTabPageInfo(tab) {
   }
 }
 
+function setAlertBadge(active) {
+  try {
+    if (!chrome.action || !chrome.action.setBadgeText) return;
+    if (active) {
+      chrome.action.setBadgeBackgroundColor({ color: '#b3261e' });
+      chrome.action.setBadgeText({ text: '!' });
+    } else {
+      chrome.action.setBadgeText({ text: '' });
+    }
+  } catch (_err) {
+    // Ignore
+  }
+}
+
 async function broadcastClearConfirm(excludeTabId) {
+  setAlertBadge(false);
   const tabs = await queryAllMammoTabs();
   for (const t of tabs) {
     if (t.id == null || t.id === excludeTabId) continue;
@@ -141,6 +156,7 @@ async function dispatchPayloadToMammoTabs(text) {
         });
         if (resp && resp.applied) {
           lastDispatchedKey = meta.key;
+          setAlertBadge(false);
           await broadcastClearConfirm(target.tab.id);
           return true;
         }
@@ -159,6 +175,7 @@ async function dispatchPayloadToMammoTabs(text) {
 
     if (pidCheckEnabled && candNormSet.size > 0 && tabPidNorm && !candNormSet.has(tabPidNorm)) {
       lastDispatchedKey = meta.key;
+      setAlertBadge(true);
       chrome.tabs
         .sendMessage(target.tab.id, {
           type: 'PENDING_CONFIRM_PAYLOAD',
@@ -185,6 +202,7 @@ async function dispatchPayloadToMammoTabs(text) {
       });
       if (resp && resp.applied) {
         lastDispatchedKey = meta.key;
+        setAlertBadge(false);
         return true;
       }
     } catch (_err) {
@@ -196,6 +214,7 @@ async function dispatchPayloadToMammoTabs(text) {
   // 3. Multiple mammo.html tabs open without a unique PID match:
   // NEVER guess blindly — ask user confirmation in the open tabs.
   lastDispatchedKey = meta.key;
+  setAlertBadge(true);
   const reason = candNormSet.size > 0 ? 'pid_mismatch' : 'multi_tab_unverified';
   for (const item of readyTabs) {
     chrome.tabs
@@ -264,6 +283,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.payloadKey) {
       lastDispatchedKey = msg.payloadKey;
     }
+    setAlertBadge(false);
     const tabId = sender && sender.tab ? sender.tab.id : null;
     broadcastClearConfirm(tabId).catch(() => {});
     sendResponse({ ok: true });
@@ -271,6 +291,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'DISMISS_PENDING_CONFIRM') {
+    setAlertBadge(false);
     const tabId = sender && sender.tab ? sender.tab.id : null;
     broadcastClearConfirm(tabId).catch(() => {});
     sendResponse({ ok: true });
