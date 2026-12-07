@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from workstation.config import (
     HOTKEY_CHOICES,
     MOUSE_BUTTON_CHOICES,
+    OCR_MODE_CHOICES,
     THEME_CHOICES,
     UI_SCALE_CHOICES,
     ZONE_MODE_LABELS,
@@ -178,6 +179,9 @@ class CalibrateDialog(QDialog):
         )
         self._scale_cb = self._make_labeled_combo(
             grid, 1, 1, "介面縮放", UI_SCALE_CHOICES, self._config.get("ui_scale", "auto"), body
+        )
+        self._ocr_mode_cb = self._make_labeled_combo(
+            grid, 2, 0, "OCR 模式", OCR_MODE_CHOICES, self._config.get("ocr_mode", "detect_once"), body
         )
         self._theme_cb.currentIndexChanged.connect(self._on_theme_combo_changed)
         self._scale_cb.currentIndexChanged.connect(self._on_scale_combo_changed)
@@ -442,6 +446,7 @@ class CalibrateDialog(QDialog):
             self._preview_lbl.setText(f"無法產生預覽：{res.error or '未知錯誤'}")
 
         lines = [
+            f"OCR 模式: {res.ocr_mode or '-'} · OCR 耗時 {res.elapsed_ms:.0f} ms",
             f"游標螢幕座標: ({mx}, {my})",
             f"相對螢幕座標: ({int(res.cursor_rel_x)}, {int(res.cursor_rel_y)})",
             f"判讀側別: {res.side or '未知'}",
@@ -465,7 +470,7 @@ class CalibrateDialog(QDialog):
             self._status_lbl.setText("OCR 測試完成（含警告）")
             self._status_dot.set_status("warning", self._theme)
         else:
-            self._status_lbl.setText("OCR 測試完成")
+            self._status_lbl.setText(f"OCR 測試完成 ({res.elapsed_ms:.0f} ms)")
             self._status_dot.set_status("success", self._theme)
 
     def _refresh_preview_pixmap(self) -> None:
@@ -490,6 +495,7 @@ class CalibrateDialog(QDialog):
         cfg["mouse_button"] = str(self._mouse_cb.currentData() or "none")
         cfg["theme"] = str(self._theme_cb.currentData() or "dark")
         cfg["ui_scale"] = str(self._scale_cb.currentData() or "auto")
+        cfg["ocr_mode"] = str(self._ocr_mode_cb.currentData() or "detect_once")
         zones = dict(cfg.get("monitor_zones", {}) or {})
         for idx_str, cb in self._zone_combos.items():
             zones[idx_str] = str(cb.currentData() or "auto")

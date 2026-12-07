@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from workstation.config import DEFAULT_CONFIG, HOTKEY_CHOICES, load_config
@@ -331,7 +332,8 @@ def test_hotkey_defaults_and_win32_parser() -> None:
         assert parsed is not None, f"Failed to parse hotkey choice {choice}"
 
 
-def test_end_to_end_synthetic_rapidocr() -> None:
+@pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
+def test_end_to_end_synthetic_rapidocr(ocr_mode: str) -> None:
     img = Image.new("RGB", (1400, 1750), (14, 14, 18))
     draw = ImageDraw.Draw(img)
     draw.line([(700, 0), (700, 1750)], fill=(90, 90, 90), width=3)
@@ -356,11 +358,13 @@ def test_end_to_end_synthetic_rapidocr() -> None:
     draw.text((920, 420), "25 mm(Act)", fill=(255, 255, 255), font=font_md)
 
     mon = MonitorInfo(index=1, left=0, top=0, width=1400, height=1750)
-    cfg = load_config()
+    cfg = dict(load_config(), ocr_mode=ocr_mode)
     engine = OcrEngine.get_instance()
 
     res = analyze_image_2pass(img, 330.0, 1320.0, mon, cfg, engine=engine)
     vals = [m.value_cm for m in res.measurements]
+    assert res.ocr_mode == ocr_mode
+    assert res.elapsed_ms > 0
     assert res.side == "Rt"
     assert "4.8" in vals
     assert "1.2" in vals
@@ -368,6 +372,118 @@ def test_end_to_end_synthetic_rapidocr() -> None:
     assert "2.5" not in vals
     assert res.study_date == "2026-12-01"
     assert "0291880" in res.pid_candidates
+
+
+def _make_5mp_4up_screen() -> Image.Image:
+    """2048x2560 portrait 4-up with small overlay text: view tag, PID, date at each viewport top."""
+    w, h = 2048, 2560
+    img = Image.new("RGB", (w, h), (8, 8, 10))
+    draw = ImageDraw.Draw(img)
+    draw.line([(w // 2, 0), (w // 2, h)], fill=(90, 90, 90), width=3)
+    draw.line([(0, h // 2), (w, h // 2)], fill=(90, 90, 90), width=3)
+    try:
+        font = ImageFont.truetype("arial.ttf", 17)
+        font_tag = ImageFont.truetype("arialbd.ttf", 26)
+    except Exception:
+        font = font_tag = ImageFont.load_default()
+
+    views = {(0, 0): "R-CC", (1, 0): "L-CC", (0, 1): "R-MLO", (1, 1): "L-MLO"}
+    for (ix, iy), tag in views.items():
+        x0, y0 = ix * w // 2, iy * h // 2
+        x1, y1 = x0 + w // 2, y0 + h // 2
+        for i, line in enumerate(["PID: 0291880", "DOB: 1969-08-29", "Study: 2026/12/01"]):
+            draw.text((x0 + 14, y0 + 12 + i * 22), line, fill=(225, 225, 225), font=font)
+        draw.text((x0 + (x1 - x0) // 2 - 40, y0 + 14), tag, fill=(245, 245, 245), font=font_tag)
+        draw.text((x0 + 14, y1 - 56), "Thick: 52 mm  29 kVp", fill=(210, 210, 210), font=font)
+        # fixed PACS calibration scale bar along the bottom edge
+        draw.text((x0 + (x1 - x0) // 2 - 40, y1 - 40), "10 mm (Act)", fill=(200, 200, 200), font=font)
+
+    draw.text((770, 1890), "48 mm (Act)", fill=(255, 255, 255), font=font)  # R-MLO
+    draw.text((420, 700), "12 mm (Act)", fill=(255, 255, 255), font=font)  # R-CC
+    draw.text((1460, 640), "25 mm (Act)", fill=(255, 255, 255), font=font)  # L-CC
+    return img
+
+
+def test_detect_once_5mp_small_text_reads_header_and_rulers() -> None:
+    img = _make_5mp_4up_screen()
+    mon = MonitorInfo(index=1, left=0, top=0, width=2048, height=2560)
+    cfg = dict(load_config(), ocr_mode="detect_once")
+    engine = OcrEngine.get_instance()
+
+    res = analyze_image_2pass(img, 800.0, 1890.0, mon, cfg, engine=engine)
+    vals = [m.value_cm for m in res.measurements]
+    assert res.side == "Rt" and "R-MLO" in res.side_source
+    # Exact set: excludes the contralateral L-CC 2.5, the bottom 10 mm scale bar (would be
+    # normalised to "1"), and the 52 mm compression thickness.
+    assert set(vals) == {"4.8", "1.2"}
+    assert res.study_date == "2026-12-01"
+    assert res.pid_candidates[:1] == ["0291880"]
+    # Ruler found in the cursor viewport -> no local retry, single detection pass only
+    assert res.ocr_mode == "detect_once"
+    assert res.all_boxes and all(b.source_pass == "native" for b in res.all_boxes)
+
+    res_l = analyze_image_2pass(img, 1500.0, 650.0, mon, cfg, engine=engine)
+    assert res_l.side == "Lt"
+    assert [m.value_cm for m in res_l.measurements] == ["2.5"]
+
+
+@pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
+def test_pid_candidates_prefer_cursor_viewport(ocr_mode: str) -> None:
+    """Two different chart numbers on screen: the one in the cursor's viewport is pre-filled."""
+    w, h = 2048, 2560
+    img = Image.new("RGB", (w, h), (8, 8, 10))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype("arial.ttf", 17)
+    # IDs drawn at 22 px: this test is about ranking, and legacy mode on rapidocr 1.3.0 can drop
+    # a digit from 17 px IDs in its downscaled monitor pass (an OCR accuracy limit, not ordering).
+    font_id = ImageFont.truetype("arial.ttf", 22)
+    draw.text((40, 40), "PID: 1111111", fill=(225, 225, 225), font=font_id)  # upper-left viewport
+    draw.text((1760, 2500), "PID: 2222222", fill=(225, 225, 225), font=font_id)  # lower-right
+    draw.text((420, 700), "12 mm (Act)", fill=(255, 255, 255), font=font)
+    draw.text((1460, 2000), "25 mm (Act)", fill=(255, 255, 255), font=font)
+    mon = MonitorInfo(index=1, left=0, top=0, width=w, height=h)
+    cfg = dict(load_config(), ocr_mode=ocr_mode)
+    engine = OcrEngine.get_instance()
+
+    # The popup pre-fills candidate 0, so it must be the ID in the cursor's viewport.
+    res_ul = analyze_image_2pass(img, 450.0, 705.0, mon, cfg, engine=engine)
+    assert res_ul.pid_candidates == ["1111111", "2222222"]
+    res_lr = analyze_image_2pass(img, 1500.0, 2005.0, mon, cfg, engine=engine)
+    assert res_lr.pid_candidates == ["2222222", "1111111"]
+
+
+def test_pid_candidate_ranking_is_order_independent() -> None:
+    w, h = 2048.0, 2560.0
+    boxes = [
+        _box(1800, 2500, "PID: 2222222"),
+        _box(1100, 40, "PID: 3333333"),
+        _box(60, 1400, "PID: 4444444"),
+        _box(60, 40, "PID: 1111111"),
+        _box(60, 80, "9876543"),
+    ]
+    expected = ["1111111", "4444444", "3333333", "2222222", "9876543"]
+    assert parse_pid_candidates_from_boxes(boxes, 400, 600, w, h) == expected
+    assert parse_pid_candidates_from_boxes(list(reversed(boxes)), 400, 600, w, h) == expected
+
+
+@pytest.mark.parametrize(("size", "gray"), [(10, 215), (10, 150), (9, 150), (8, 215), (11, 100)])
+def test_detect_once_recovers_small_dim_ruler_near_cursor(size: int, gray: int) -> None:
+    """Rulers too small/dim for the downscaled detector are recovered by the local retry."""
+    w, h = 2048, 2560
+    img = Image.new("RGB", (w, h), (8, 8, 10))
+    ImageDraw.Draw(img).text(
+        (770, 700), "48 mm (Act)", fill=(gray, gray, gray), font=ImageFont.truetype("arial.ttf", size)
+    )
+    mon = MonitorInfo(index=1, left=0, top=0, width=w, height=h)
+    cfg = dict(load_config(), ocr_mode="detect_once")
+    res = analyze_image_2pass(img, 800.0, 700.0, mon, cfg, engine=OcrEngine.get_instance())
+    assert [m.value_cm for m in res.measurements] == ["4.8"]
+
+
+def test_default_config_uses_detect_once(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path / "missing.json")
+    assert cfg["ocr_mode"] == "detect_once"
+    assert cfg["det_max_dim"] == 1600
 
 
 def test_study_date_and_pid_parsing() -> None:

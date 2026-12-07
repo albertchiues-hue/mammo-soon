@@ -40,11 +40,21 @@ UI_SCALE_CHOICES = [
     ("200%", "200%"),
 ]
 
+OCR_MODE_CHOICES = [
+    ("detect_once", "快速 (偵測一次 + 原解析度辨識)"),
+    ("legacy_2pass", "舊版 (游標放大 + 全螢幕多次掃描)"),
+]
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "hotkey": "Ctrl+S",
     "mouse_button": "none",
     "theme": "dark",
     "ui_scale": "auto",
+    # OCR pipeline: "detect_once" (fast) or "legacy_2pass" (original multi-pass)
+    "ocr_mode": "detect_once",
+    # detect_once: longest side of the downscaled image used to *find* text (recognition stays native)
+    "det_max_dim": 1600,
+    # legacy_2pass tuning
     "local_crop_size": 960,
     "upscale_local": 1.75,
     "max_monitor_dim": 1600,

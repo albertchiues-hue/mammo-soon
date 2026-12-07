@@ -7,13 +7,20 @@ import datetime
 import math
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
+import cv2
 import mss
 import numpy as np
 from PIL import Image, ImageDraw
+
+# OCR passes whose text was read from native (or upscaled) pixels rather than a downscaled monitor image
+_HI_RES_PASSES = ("snip", "local", "viewport", "native")
+# Sharpness rank of each pass (lower = trust more) when the same text was read more than once
+_PASS_RANK = {"snip": 0, "native": 1, "local": 1, "viewport": 2, "monitor": 3}
 
 # Tier-1 explicit mammography view tags: R-CC, L-MLO, RCC, LMLO, CC-R, MLO L, etc.
 _VIEW_CODES = r"(?:CC|MLO|ML|LM|XCCL|XCCM|FB|CV|AT|TAN|SPOT|MAG|SIO|LMO)"
@@ -144,6 +151,8 @@ class CaptureResult:
     cursor_rel_y: float = 0.0
     preview_image: Image.Image | None = None
     error: str | None = None
+    ocr_mode: str = ""
+    elapsed_ms: float = 0.0
 
 
 def set_dpi_aware() -> None:
@@ -525,7 +534,7 @@ def parse_measurements_from_boxes(
     act_tag_boxes = [
         b for b in boxes if b.score >= 0.65 and _RE_STANDALONE_ACT.match(b.text or "")
     ]
-    hi_res_boxes = [b for b in boxes if b.source_pass in ("snip", "local", "viewport")]
+    hi_res_boxes = [b for b in boxes if b.source_pass in _HI_RES_PASSES]
     used_act_ids: set[int] = set()
 
     raw_candidates: list[MeasurementCandidate] = []
@@ -632,7 +641,7 @@ def parse_measurements_from_boxes(
         raw_candidates = [c for c in raw_candidates if c.is_act]
 
     scope_rank = {"viewport": 0, "same_side": 1, "monitor": 2}
-    pass_rank = {"snip": 0, "local": 1, "viewport": 2, "monitor": 3}
+    pass_rank = _PASS_RANK
 
     # First keep only the sharpest pass's reading per physical location on screen
     raw_candidates.sort(
@@ -741,8 +750,40 @@ def parse_study_date_from_boxes(
     return best[3].isoformat(), f"OCR: {best[4]}"
 
 
-def parse_pid_candidates_from_boxes(boxes: list[OcrBox]) -> list[str]:
-    """Extract likely patient chart IDs from DICOM overlay text."""
+def _reading_order_key(box: OcrBox, line_tol: float = 12.0) -> tuple[int, float]:
+    """Top-to-bottom, then left-to-right; boxes within line_tol px vertically share a line."""
+    return int(box.cy // line_tol), box.cx
+
+
+def parse_pid_candidates_from_boxes(
+    boxes: list[OcrBox],
+    cursor_x: float | None = None,
+    cursor_y: float | None = None,
+    img_w: float = 0.0,
+    img_h: float = 0.0,
+) -> list[str]:
+    """Extract likely patient chart IDs from DICOM overlay text.
+
+    Labeled IDs come before bare numbers. When the cursor position is given, boxes are
+    ranked cursor viewport -> same half -> rest; within each scope sharper OCR passes come
+    before the downscaled monitor pass (so a blurred duplicate reading of the same ID cannot
+    win), then reading order. The first candidate, which the popup pre-fills, therefore
+    belongs to the image being reported rather than to whatever order OCR returned.
+    """
+    if cursor_x is not None and cursor_y is not None and img_w > 0 and img_h > 0:
+        cur_hx = _half_x(cursor_x, img_w)
+        cur_hy = _half_y(cursor_y, img_h)
+
+        def scope_rank(b: OcrBox) -> int:
+            if _half_x(b.cx, img_w) != cur_hx:
+                return 2
+            return 0 if _half_y(b.cy, img_h) == cur_hy else 1
+
+        boxes = sorted(
+            boxes,
+            key=lambda b: (scope_rank(b), _PASS_RANK.get(b.source_pass, 4), *_reading_order_key(b)),
+        )
+
     labeled: list[str] = []
     unlabeled: list[str] = []
     seen: set[str] = set()
@@ -825,6 +866,15 @@ class OcrEngine:
         self._ocr = RapidOCR()
         self._infer_lock = threading.Lock()
 
+    @staticmethod
+    def _stage(ocr: Any, *names: str) -> Any:
+        """Return the first RapidOCR stage attribute present (names changed across releases)."""
+        for name in names:
+            stage = getattr(ocr, name, None)
+            if stage is not None:
+                return stage
+        raise AttributeError(f"RapidOCR object has none of {names}")
+
     @classmethod
     def get_instance(cls) -> OcrEngine:
         if cls._instance is None:
@@ -833,11 +883,36 @@ class OcrEngine:
                     cls._instance = cls()
         return cls._instance
 
+    def detect_quads(self, arr: np.ndarray) -> list[np.ndarray]:
+        """Run only the text detector; return 4-point quads in `arr` pixel coordinates."""
+        # rapidocr-onnxruntime >= 1.4 names it text_det; 1.3.x names it text_detector
+        detector = self._stage(self._ocr, "text_det", "text_detector")
+        with self._infer_lock:
+            dt_boxes, _ = detector(arr)
+        if dt_boxes is None:
+            return []
+        return [np.asarray(q, dtype=np.float32) for q in dt_boxes]
+
+    def recognize_crops(self, crops: list[np.ndarray]) -> list[tuple[str, float]]:
+        """Run only the text recognizer on pre-cropped line images."""
+        if not crops:
+            return []
+        # rapidocr-onnxruntime >= 1.4 names it text_rec; 1.3.x names it text_recognizer
+        recognizer = self._stage(self._ocr, "text_rec", "text_recognizer")
+        with self._infer_lock:
+            rec_res, _ = recognizer(crops)
+        return [(str(item[0]), float(item[1])) for item in rec_res]
+
+    @property
+    def text_score(self) -> float:
+        return float(getattr(self._ocr, "text_score", 0.5))
+
     def detect_image(self, image: Image.Image, source_pass: str = "monitor") -> list[OcrBox]:
         """Run RapidOCR on a PIL Image and return structured OcrBox items."""
         arr = np.asarray(image.convert("RGB"))
         with self._infer_lock:
-            result, _ = self._ocr(arr)
+            # Screen overlay text is never upside down: skip the 0/180 degree classifier
+            result, _ = self._ocr(arr, use_cls=False)
         if not result:
             return []
         boxes: list[OcrBox] = []
@@ -942,20 +1017,77 @@ def _build_annotated_preview(
     return preview
 
 
-def analyze_image_2pass(
+OCR_MODE_DETECT_ONCE = "detect_once"
+OCR_MODE_LEGACY = "legacy_2pass"
+
+
+def _crop_quad(img: np.ndarray, quad: np.ndarray) -> np.ndarray | None:
+    """Perspective-crop one detected text quad out of `img` (RapidOCR's crop convention)."""
+    pts = quad.astype(np.float32)
+    crop_w = int(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[2] - pts[3])))
+    crop_h = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
+    if crop_w < 2 or crop_h < 2:
+        return None
+    dst = np.float32([[0, 0], [crop_w, 0], [crop_w, crop_h], [0, crop_h]])
+    matrix = cv2.getPerspectiveTransform(pts, dst)
+    crop = cv2.warpPerspective(
+        img, matrix, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC
+    )
+    if crop.shape[0] / max(1, crop.shape[1]) >= 1.5:
+        crop = np.rot90(crop)
+    return crop
+
+
+def _ocr_detect_once(monitor_img: Image.Image, ocr: OcrEngine, det_max_dim: int) -> list[OcrBox]:
+    """Detect text once on a downscaled monitor, then recognise every line from native pixels.
+
+    Detection only needs to find *where* text is, so it runs on a <= det_max_dim image.
+    Recognition crops come from the full-resolution capture, so the top-of-viewport
+    view tags / chart number / study date and the rulers near the cursor are all read
+    sharply without separate upscaled local / viewport passes.
+    """
+    full = np.ascontiguousarray(np.asarray(monitor_img.convert("RGB")))
+    h, w = full.shape[:2]
+    down = min(1.0, float(det_max_dim) / float(max(w, h)))
+    if down < 1.0:
+        det_img = cv2.resize(
+            full, (max(1, int(w * down)), max(1, int(h * down))), interpolation=cv2.INTER_AREA
+        )
+    else:
+        down = 1.0
+        det_img = full
+
+    quads = [q / down for q in ocr.detect_quads(det_img)]
+    kept_quads: list[np.ndarray] = []
+    crops: list[np.ndarray] = []
+    for q in quads:
+        crop = _crop_quad(full, q)
+        if crop is not None:
+            kept_quads.append(q)
+            crops.append(crop)
+
+    min_score = ocr.text_score
+    boxes: list[OcrBox] = []
+    for q, (text, score) in zip(kept_quads, ocr.recognize_crops(crops)):
+        if score < min_score or not text.strip():
+            continue
+        quad = q.tolist()
+        cx, cy = _box_center(quad)
+        boxes.append(OcrBox(quad=quad, text=text, score=score, cx=cx, cy=cy, source_pass="native"))
+    # The bare detector returns contour order; keep a deterministic reading order like RapidOCR
+    boxes.sort(key=_reading_order_key)
+    return boxes
+
+
+def _ocr_local_crop(
     monitor_img: Image.Image,
     cursor_x: float,
     cursor_y: float,
-    monitor: MonitorInfo,
     config: dict[str, Any],
-    engine: OcrEngine | None = None,
-    include_preview: bool = False,
-) -> CaptureResult:
-    """Run local-crop + full-monitor OCR on a captured monitor image."""
-    ocr = engine or OcrEngine.get_instance()
+    ocr: OcrEngine,
+) -> list[OcrBox]:
+    """Detect + recognise an upscaled crop around the cursor (catches tiny / dim ruler labels)."""
     w, h = monitor_img.size
-
-    # Pass 1: Local high-res crop around cursor
     crop_sz = int(config.get("local_crop_size", 960))
     half = crop_sz // 2
     x0 = max(0, min(w - 1, int(cursor_x - half)))
@@ -977,13 +1109,143 @@ def analyze_image_2pass(
     else:
         up = 1.0
         local_up = local_img
-    local_boxes = _transform_boxes(
+    return _transform_boxes(
         ocr.detect_image(local_up, source_pass="local"),
         scale_x=1.0 / up,
         scale_y=1.0 / up,
         offset_x=float(x0),
         offset_y=float(y0),
     )
+
+
+def _finalize_capture(
+    all_boxes: list[OcrBox],
+    monitor_img: Image.Image,
+    cursor_x: float,
+    cursor_y: float,
+    monitor: MonitorInfo,
+    config: dict[str, Any],
+    include_preview: bool,
+) -> CaptureResult:
+    """Parse laterality, rulers, study date and chart number out of the final OCR boxes."""
+    w, h = monitor_img.size
+    lat_match = parse_laterality_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
+    side = lat_match.side
+    side_source = lat_match.source
+    if side is None:
+        side, side_source = resolve_zone_fallback(monitor, cursor_x, cursor_y, config)
+
+    measurements = parse_measurements_from_boxes(
+        all_boxes,
+        cursor_x,
+        cursor_y,
+        w,
+        h,
+        left_half_side=lat_match.left_half_side,
+        right_half_side=lat_match.right_half_side,
+        active_side=side,
+    )
+    study_date, study_date_source = parse_study_date_from_boxes(
+        all_boxes, cursor_x, cursor_y, w, h
+    )
+    pid_candidates = parse_pid_candidates_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
+
+    lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
+    act_tag_boxes = [
+        b for b in all_boxes if b.score >= 0.65 and _RE_STANDALONE_ACT.match(b.text or "")
+    ]
+    hi_res_boxes = [b for b in all_boxes if b.source_pass in _HI_RES_PASSES]
+    meas_boxes = [
+        b for b in all_boxes
+        if b.score >= 0.65 and b.text.strip() and not _RE_TECH_KEYWORDS.search(b.text)
+        and not (
+            b.source_pass == "monitor"
+            and any(_boxes_overlap_or_near(b, hb) for hb in hi_res_boxes)
+        )
+        and _box_has_clinical_act_measurement(b, act_tag_boxes, img_w=w, img_h=h)
+    ]
+
+    preview = None
+    if include_preview:
+        preview = _build_annotated_preview(
+            monitor_img, all_boxes, lat_boxes, meas_boxes, cursor_x, cursor_y
+        )
+
+    return CaptureResult(
+        side=side,
+        side_source=side_source,
+        measurements=measurements,
+        study_date=study_date,
+        study_date_source=study_date_source,
+        pid_candidates=pid_candidates,
+        all_boxes=all_boxes,
+        laterality_boxes=lat_boxes,
+        measurement_boxes=meas_boxes,
+        monitor_info=monitor,
+        cursor_rel_x=cursor_x,
+        cursor_rel_y=cursor_y,
+        preview_image=preview,
+    )
+
+
+def analyze_image_2pass(
+    monitor_img: Image.Image,
+    cursor_x: float,
+    cursor_y: float,
+    monitor: MonitorInfo,
+    config: dict[str, Any],
+    engine: OcrEngine | None = None,
+    include_preview: bool = False,
+) -> CaptureResult:
+    """OCR a captured monitor image and parse it for the cursor position.
+
+    config["ocr_mode"] picks the pipeline:
+      - "detect_once" (default): one detection on a downscaled monitor + native-res recognition.
+      - "legacy_2pass": the original local-crop + full-monitor (+ viewport) passes.
+    The name is kept for backwards compatibility with callers and the packaged selftest.
+    """
+    ocr = engine or OcrEngine.get_instance()
+    mode = str(config.get("ocr_mode", OCR_MODE_DETECT_ONCE))
+    t0 = time.perf_counter()
+    if mode == OCR_MODE_LEGACY:
+        res = _analyze_legacy_passes(
+            monitor_img, cursor_x, cursor_y, monitor, config, ocr, include_preview
+        )
+    else:
+        mode = OCR_MODE_DETECT_ONCE
+        boxes = _ocr_detect_once(monitor_img, ocr, int(config.get("det_max_dim", 1600)))
+        res = _finalize_capture(
+            boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
+        )
+        # Tiny or dim ruler labels can be missed by the downscaled detection. If the cursor's
+        # viewport produced no ruler, retry once with the upscaled local crop around the cursor.
+        if not any(m.scope == "viewport" for m in res.measurements):
+            local_boxes = _ocr_local_crop(monitor_img, cursor_x, cursor_y, config, ocr)
+            if local_boxes:
+                res = _finalize_capture(
+                    boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
+                    include_preview,
+                )
+            mode = f"{OCR_MODE_DETECT_ONCE}+local_retry"
+    res.ocr_mode = mode
+    res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return res
+
+
+def _analyze_legacy_passes(
+    monitor_img: Image.Image,
+    cursor_x: float,
+    cursor_y: float,
+    monitor: MonitorInfo,
+    config: dict[str, Any],
+    ocr: OcrEngine,
+    include_preview: bool,
+) -> CaptureResult:
+    """Original pipeline: local-crop + full-monitor OCR, plus a viewport pass if < 2 (Act) found."""
+    w, h = monitor_img.size
+
+    # Pass 1: Local high-res crop around cursor
+    local_boxes = _ocr_local_crop(monitor_img, cursor_x, cursor_y, config, ocr)
 
     # Pass 2: Full monitor pass downscaled to <= max_monitor_dim
     max_dim = int(config.get("max_monitor_dim", 1600))
@@ -1044,57 +1306,9 @@ def analyze_image_2pass(
             offset_y=float(qy0),
         )
         all_boxes = all_boxes + quad_boxes
-        measurements = parse_measurements_from_boxes(
-            all_boxes,
-            cursor_x,
-            cursor_y,
-            w,
-            h,
-            left_half_side=lat_match.left_half_side,
-            right_half_side=lat_match.right_half_side,
-            active_side=side,
-        )
 
-    study_date, study_date_source = parse_study_date_from_boxes(
-        all_boxes, cursor_x, cursor_y, w, h
-    )
-    pid_candidates = parse_pid_candidates_from_boxes(all_boxes)
-
-    lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
-    act_tag_boxes = [
-        b for b in all_boxes if b.score >= 0.65 and _RE_STANDALONE_ACT.match(b.text or "")
-    ]
-    hi_res_boxes = [b for b in all_boxes if b.source_pass in ("snip", "local", "viewport")]
-    meas_boxes = [
-        b for b in all_boxes
-        if b.score >= 0.65 and b.text.strip() and not _RE_TECH_KEYWORDS.search(b.text)
-        and not (
-            b.source_pass == "monitor"
-            and any(_boxes_overlap_or_near(b, hb) for hb in hi_res_boxes)
-        )
-        and _box_has_clinical_act_measurement(b, act_tag_boxes, img_w=w, img_h=h)
-    ]
-
-    preview = None
-    if include_preview:
-        preview = _build_annotated_preview(
-            monitor_img, all_boxes, lat_boxes, meas_boxes, cursor_x, cursor_y
-        )
-
-    return CaptureResult(
-        side=side,
-        side_source=side_source,
-        measurements=measurements,
-        study_date=study_date,
-        study_date_source=study_date_source,
-        pid_candidates=pid_candidates,
-        all_boxes=all_boxes,
-        laterality_boxes=lat_boxes,
-        measurement_boxes=meas_boxes,
-        monitor_info=monitor,
-        cursor_rel_x=cursor_x,
-        cursor_rel_y=cursor_y,
-        preview_image=preview,
+    return _finalize_capture(
+        all_boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
     )
 
 
