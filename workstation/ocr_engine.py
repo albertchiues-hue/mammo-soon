@@ -19,6 +19,8 @@ from PIL import Image, ImageDraw
 
 # OCR passes whose text was read from native (or upscaled) pixels rather than a downscaled monitor image
 _HI_RES_PASSES = ("snip", "local", "viewport", "native")
+# Sharpness rank of each pass (lower = trust more) when the same text was read more than once
+_PASS_RANK = {"snip": 0, "native": 1, "local": 1, "viewport": 2, "monitor": 3}
 
 # Tier-1 explicit mammography view tags: R-CC, L-MLO, RCC, LMLO, CC-R, MLO L, etc.
 _VIEW_CODES = r"(?:CC|MLO|ML|LM|XCCL|XCCM|FB|CV|AT|TAN|SPOT|MAG|SIO|LMO)"
@@ -639,7 +641,7 @@ def parse_measurements_from_boxes(
         raw_candidates = [c for c in raw_candidates if c.is_act]
 
     scope_rank = {"viewport": 0, "same_side": 1, "monitor": 2}
-    pass_rank = {"snip": 0, "native": 1, "local": 1, "viewport": 2, "monitor": 3}
+    pass_rank = _PASS_RANK
 
     # First keep only the sharpest pass's reading per physical location on screen
     raw_candidates.sort(
@@ -748,8 +750,40 @@ def parse_study_date_from_boxes(
     return best[3].isoformat(), f"OCR: {best[4]}"
 
 
-def parse_pid_candidates_from_boxes(boxes: list[OcrBox]) -> list[str]:
-    """Extract likely patient chart IDs from DICOM overlay text."""
+def _reading_order_key(box: OcrBox, line_tol: float = 12.0) -> tuple[int, float]:
+    """Top-to-bottom, then left-to-right; boxes within line_tol px vertically share a line."""
+    return int(box.cy // line_tol), box.cx
+
+
+def parse_pid_candidates_from_boxes(
+    boxes: list[OcrBox],
+    cursor_x: float | None = None,
+    cursor_y: float | None = None,
+    img_w: float = 0.0,
+    img_h: float = 0.0,
+) -> list[str]:
+    """Extract likely patient chart IDs from DICOM overlay text.
+
+    Labeled IDs come before bare numbers. When the cursor position is given, boxes are
+    ranked cursor viewport -> same half -> rest; within each scope sharper OCR passes come
+    before the downscaled monitor pass (so a blurred duplicate reading of the same ID cannot
+    win), then reading order. The first candidate, which the popup pre-fills, therefore
+    belongs to the image being reported rather than to whatever order OCR returned.
+    """
+    if cursor_x is not None and cursor_y is not None and img_w > 0 and img_h > 0:
+        cur_hx = _half_x(cursor_x, img_w)
+        cur_hy = _half_y(cursor_y, img_h)
+
+        def scope_rank(b: OcrBox) -> int:
+            if _half_x(b.cx, img_w) != cur_hx:
+                return 2
+            return 0 if _half_y(b.cy, img_h) == cur_hy else 1
+
+        boxes = sorted(
+            boxes,
+            key=lambda b: (scope_rank(b), _PASS_RANK.get(b.source_pass, 4), *_reading_order_key(b)),
+        )
+
     labeled: list[str] = []
     unlabeled: list[str] = []
     seen: set[str] = set()
@@ -832,6 +866,15 @@ class OcrEngine:
         self._ocr = RapidOCR()
         self._infer_lock = threading.Lock()
 
+    @staticmethod
+    def _stage(ocr: Any, *names: str) -> Any:
+        """Return the first RapidOCR stage attribute present (names changed across releases)."""
+        for name in names:
+            stage = getattr(ocr, name, None)
+            if stage is not None:
+                return stage
+        raise AttributeError(f"RapidOCR object has none of {names}")
+
     @classmethod
     def get_instance(cls) -> OcrEngine:
         if cls._instance is None:
@@ -842,8 +885,10 @@ class OcrEngine:
 
     def detect_quads(self, arr: np.ndarray) -> list[np.ndarray]:
         """Run only the text detector; return 4-point quads in `arr` pixel coordinates."""
+        # rapidocr-onnxruntime >= 1.4 names it text_det; 1.3.x names it text_detector
+        detector = self._stage(self._ocr, "text_det", "text_detector")
         with self._infer_lock:
-            dt_boxes, _ = self._ocr.text_det(arr)
+            dt_boxes, _ = detector(arr)
         if dt_boxes is None:
             return []
         return [np.asarray(q, dtype=np.float32) for q in dt_boxes]
@@ -852,8 +897,10 @@ class OcrEngine:
         """Run only the text recognizer on pre-cropped line images."""
         if not crops:
             return []
+        # rapidocr-onnxruntime >= 1.4 names it text_rec; 1.3.x names it text_recognizer
+        recognizer = self._stage(self._ocr, "text_rec", "text_recognizer")
         with self._infer_lock:
-            rec_res, _ = self._ocr.text_rec(crops)
+            rec_res, _ = recognizer(crops)
         return [(str(item[0]), float(item[1])) for item in rec_res]
 
     @property
@@ -1027,7 +1074,48 @@ def _ocr_detect_once(monitor_img: Image.Image, ocr: OcrEngine, det_max_dim: int)
         quad = q.tolist()
         cx, cy = _box_center(quad)
         boxes.append(OcrBox(quad=quad, text=text, score=score, cx=cx, cy=cy, source_pass="native"))
+    # The bare detector returns contour order; keep a deterministic reading order like RapidOCR
+    boxes.sort(key=_reading_order_key)
     return boxes
+
+
+def _ocr_local_crop(
+    monitor_img: Image.Image,
+    cursor_x: float,
+    cursor_y: float,
+    config: dict[str, Any],
+    ocr: OcrEngine,
+) -> list[OcrBox]:
+    """Detect + recognise an upscaled crop around the cursor (catches tiny / dim ruler labels)."""
+    w, h = monitor_img.size
+    crop_sz = int(config.get("local_crop_size", 960))
+    half = crop_sz // 2
+    x0 = max(0, min(w - 1, int(cursor_x - half)))
+    y0 = max(0, min(h - 1, int(cursor_y - half)))
+    x1 = min(w, x0 + crop_sz)
+    y1 = min(h, y0 + crop_sz)
+    if x1 - x0 < crop_sz and x0 > 0:
+        x0 = max(0, x1 - crop_sz)
+    if y1 - y0 < crop_sz and y0 > 0:
+        y0 = max(0, y1 - crop_sz)
+
+    local_img = monitor_img.crop((x0, y0, x1, y1))
+    up = float(config.get("upscale_local", 1.75))
+    if up > 1.0:
+        local_up = local_img.resize(
+            (max(1, int(local_img.width * up)), max(1, int(local_img.height * up))),
+            Image.Resampling.BICUBIC,
+        )
+    else:
+        up = 1.0
+        local_up = local_img
+    return _transform_boxes(
+        ocr.detect_image(local_up, source_pass="local"),
+        scale_x=1.0 / up,
+        scale_y=1.0 / up,
+        offset_x=float(x0),
+        offset_y=float(y0),
+    )
 
 
 def _finalize_capture(
@@ -1060,7 +1148,7 @@ def _finalize_capture(
     study_date, study_date_source = parse_study_date_from_boxes(
         all_boxes, cursor_x, cursor_y, w, h
     )
-    pid_candidates = parse_pid_candidates_from_boxes(all_boxes)
+    pid_candidates = parse_pid_candidates_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
 
     lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
     act_tag_boxes = [
@@ -1129,6 +1217,16 @@ def analyze_image_2pass(
         res = _finalize_capture(
             boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
         )
+        # Tiny or dim ruler labels can be missed by the downscaled detection. If the cursor's
+        # viewport produced no ruler, retry once with the upscaled local crop around the cursor.
+        if not any(m.scope == "viewport" for m in res.measurements):
+            local_boxes = _ocr_local_crop(monitor_img, cursor_x, cursor_y, config, ocr)
+            if local_boxes:
+                res = _finalize_capture(
+                    boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
+                    include_preview,
+                )
+            mode = f"{OCR_MODE_DETECT_ONCE}+local_retry"
     res.ocr_mode = mode
     res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return res
@@ -1147,34 +1245,7 @@ def _analyze_legacy_passes(
     w, h = monitor_img.size
 
     # Pass 1: Local high-res crop around cursor
-    crop_sz = int(config.get("local_crop_size", 960))
-    half = crop_sz // 2
-    x0 = max(0, min(w - 1, int(cursor_x - half)))
-    y0 = max(0, min(h - 1, int(cursor_y - half)))
-    x1 = min(w, x0 + crop_sz)
-    y1 = min(h, y0 + crop_sz)
-    if x1 - x0 < crop_sz and x0 > 0:
-        x0 = max(0, x1 - crop_sz)
-    if y1 - y0 < crop_sz and y0 > 0:
-        y0 = max(0, y1 - crop_sz)
-
-    local_img = monitor_img.crop((x0, y0, x1, y1))
-    up = float(config.get("upscale_local", 1.75))
-    if up > 1.0:
-        local_up = local_img.resize(
-            (max(1, int(local_img.width * up)), max(1, int(local_img.height * up))),
-            Image.Resampling.BICUBIC,
-        )
-    else:
-        up = 1.0
-        local_up = local_img
-    local_boxes = _transform_boxes(
-        ocr.detect_image(local_up, source_pass="local"),
-        scale_x=1.0 / up,
-        scale_y=1.0 / up,
-        offset_x=float(x0),
-        offset_y=float(y0),
-    )
+    local_boxes = _ocr_local_crop(monitor_img, cursor_x, cursor_y, config, ocr)
 
     # Pass 2: Full monitor pass downscaled to <= max_monitor_dim
     max_dim = int(config.get("max_monitor_dim", 1600))
