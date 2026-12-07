@@ -1,0 +1,359 @@
+"""Unit, contract, and synthetic 5MP 2-port/4-port RapidOCR tests."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from workstation.config import DEFAULT_CONFIG, HOTKEY_CHOICES, load_config
+from workstation.main import parse_hotkey_win32
+from workstation.ocr_engine import (
+    MonitorInfo,
+    OcrBox,
+    OcrEngine,
+    _convert_to_cm,
+    analyze_image_2pass,
+    parse_laterality_from_boxes,
+    parse_measurements_from_boxes,
+    parse_pid_candidates_from_boxes,
+    parse_study_date_from_boxes,
+    resolve_zone_fallback,
+)
+from workstation.schema import (
+    ASYM_TYPE_OPTIONS,
+    CALC_DISTRIBUTION_OPTIONS,
+    CALC_MORPHOLOGY_OPTIONS,
+    DEPTH_OPTIONS,
+    HEMISPHERE_OPTIONS,
+    MASS_DENSITY_OPTIONS,
+    MASS_MARGIN_OPTIONS,
+    MASS_SHAPE_OPTIONS,
+    QUADRANT_OPTIONS,
+    SIDE_OPTIONS_2,
+    SIDE_OPTIONS_4,
+    decode_payload,
+    decode_payload_meta,
+    encode_payload,
+    validate_finding,
+)
+
+
+def _box(x: float, y: float, text: str, score: float = 0.98) -> OcrBox:
+    quad = [[x - 20, y - 10], [x + 20, y - 10], [x + 20, y + 10], [x - 20, y + 10]]
+    return OcrBox(quad=quad, text=text, score=score, cx=x, cy=y)
+
+
+def test_schema_validation_all_types() -> None:
+    valid_mass = {
+        "type": "mass",
+        "side": "Rt",
+        "quadrant": ["UOQ", "UIQ"],
+        "depth": "middle third",
+        "distance": "4.5",
+        "size": "1.2",
+        "shape": "oval",
+        "margin": "spiculated",
+        "density": "high density",
+    }
+    assert validate_finding(valid_mass) == []
+
+    # Mutual exclusion check
+    both_loc = dict(valid_mass)
+    both_loc["hemisphere"] = "Upper Hemisphere"
+    assert any("cannot both" in err for err in validate_finding(both_loc))
+
+    # Missing fields for mass
+    bad_mass = {"type": "mass", "side": "Lt"}
+    missing = validate_finding(bad_mass)
+    assert "Size (cm)" in missing
+    assert "Shape" in missing
+    assert "Distance (cm)" in missing
+
+    valid_calc = {
+        "type": "calc",
+        "side": "Lt",
+        "hemisphere": "Outer Hemisphere",
+        "depth": "anterior third",
+        "distance": "2.1",
+        "distribution": "grouped",
+        "morphology": "fine pleomorphic",
+    }
+    assert validate_finding(valid_calc) == []
+
+    valid_asym = {
+        "type": "asym",
+        "side": "Rt",
+        "quadrant": ["LOQ"],
+        "depth": "posterior third",
+        "distance": "5.0",
+        "asymType": "focal asymmetry",
+    }
+    assert validate_finding(valid_asym) == []
+
+    valid_arch = {
+        "type": "arch",
+        "side": "Lt",
+        "quadrant": ["Subareolar"],
+        "depth": "anterior third",
+        "distance": "1.5",
+    }
+    assert validate_finding(valid_arch) == []
+
+    encoded = encode_payload([valid_mass, valid_calc, valid_asym, valid_arch])
+    decoded = decode_payload(encoded)
+    assert decoded is not None and len(decoded) == 4
+    assert decoded[0]["quadrant"] == ["UOQ", "UIQ"]
+    assert decoded[2]["asymType"] == "focal asymmetry"
+
+
+def test_contract_with_content_js() -> None:
+    root = Path(__file__).resolve().parents[1]
+    content_js = (root / "right-pc" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
+    for field_suffix in ("-side", "-quadrant", "-hemisphere", "-depth", "-distance", "-size", "-shape", "-margin", "-density", "-distribution", "-morphology", "-type"):
+        assert field_suffix in content_js, f"Missing DOM field mapping {field_suffix} in content.js"
+
+    # Verify all option sets are non-empty and match lowercase/capitalized conventions from mammo.html
+    assert {v for v, _ in SIDE_OPTIONS_4} == {"Rt", "Lt", "Multiple, Unilateral", "Multiple, Bilateral"}
+    assert {v for v, _ in SIDE_OPTIONS_2} == {"Rt", "Lt"}
+    assert {v for v, _ in QUADRANT_OPTIONS} == {"UOQ", "UIQ", "LOQ", "LIQ", "Subareolar", "Axillary tail"}
+    assert {v for v, _ in HEMISPHERE_OPTIONS} == {"Upper Hemisphere", "Lower Hemisphere", "Outer Hemisphere", "Inner Hemisphere"}
+    assert {v for v, _ in DEPTH_OPTIONS} == {"anterior third", "middle third", "posterior third"}
+    assert {v for v, _ in MASS_SHAPE_OPTIONS} == {"oval", "round", "irregular"}
+    assert {v for v, _ in MASS_MARGIN_OPTIONS} == {"circumscribed", "obscured", "microlobulated", "indistinct", "spiculated"}
+    assert {v for v, _ in MASS_DENSITY_OPTIONS} == {"high density", "equal density", "low density", "fat-containing"}
+    assert {v for v, _ in CALC_DISTRIBUTION_OPTIONS} == {"grouped", "linear", "segmental", "regional", "diffuse"}
+    assert {v for v, _ in CALC_MORPHOLOGY_OPTIONS} == {"amorphous", "coarse heterogeneous", "fine pleomorphic", "fine linear branching", "punctate"}
+    assert {v for v, _ in ASYM_TYPE_OPTIONS} == {"asymmetry", "focal asymmetry", "developing asymmetry"}
+
+
+def test_laterality_4up_and_2up() -> None:
+    w, h = 2048.0, 2560.0
+    boxes = [
+        _box(120, 80, "R-CC"),
+        _box(1900, 80, "L-CC"),
+        _box(120, 1340, "R-MLO"),
+        _box(1900, 1340, "L-MLO"),
+    ]
+    assert parse_laterality_from_boxes(boxes, 400, 500, w, h).side == "Rt"
+    assert parse_laterality_from_boxes(boxes, 1600, 500, w, h).side == "Lt"
+    assert parse_laterality_from_boxes(boxes, 400, 1900, w, h).side == "Rt"
+    assert parse_laterality_from_boxes(boxes, 1600, 1900, w, h).side == "Lt"
+
+    # Corner single R / L
+    corner_boxes = [_box(80, 80, "R"), _box(1960, 80, "L")]
+    assert parse_laterality_from_boxes(corner_boxes, 500, 600, w, h).side == "Rt"
+    assert parse_laterality_from_boxes(corner_boxes, 1500, 600, w, h).side == "Lt"
+
+    # Fallback on 5MP portrait when OCR finds nothing
+    mon = MonitorInfo(index=1, left=-2048, top=0, width=2048, height=2560)
+    cfg = load_config()
+    assert resolve_zone_fallback(mon, 400, 1200, cfg)[0] == "Rt"
+    assert resolve_zone_fallback(mon, 1600, 1200, cfg)[0] == "Lt"
+
+
+def test_measurement_parsing_and_filtering() -> None:
+    w, h = 2048.0, 2560.0
+    bare_boxes = [
+        _box(350, 1500, "12.4 mm"),
+        _box(380, 420, "4,5 cm"),
+        _box(1600, 500, "2.5 cm"),  # Contralateral breast
+        _box(120, 2400, "Th: 52 mm"),
+        _box(120, 2440, "Thick 48 mm"),
+        _box(120, 2480, "SID 660 mm"),
+        _box(120, 2510, "28 kVp 90 mAs"),
+    ]
+    # Default require_act=True strictly rejects bare mm/cm numbers without (ACT)
+    assert (
+        parse_measurements_from_boxes(
+            bare_boxes,
+            cursor_x=360,
+            cursor_y=1520,
+            img_w=w,
+            img_h=h,
+            left_half_side="Rt",
+            right_half_side="Lt",
+        )
+        == []
+    )
+
+    # Manual snip mode (require_act=False) still parses bare mm/cm while filtering tech keywords
+    cands = parse_measurements_from_boxes(
+        bare_boxes,
+        cursor_x=360,
+        cursor_y=1520,
+        img_w=w,
+        img_h=h,
+        left_half_side="Rt",
+        right_half_side="Lt",
+        require_act=False,
+    )
+    vals = [c.value_cm for c in cands]
+    assert vals == ["1.2", "4.5"]
+    assert cands[0].scope == "viewport"
+    assert cands[1].scope == "same_side"
+
+    # SecurView (ACT) requirement + split-box "15.2 mm" + "(ACT)" pairing
+    act_boxes = [
+        _box(350, 1500, "12 mm(ACT)"),
+        _box(380, 420, "45.6 mm (Act.)"),
+        _box(390, 460, "18 mmIAct)"),
+        _box(390, 500, "1.4 cm (ACT)"),
+        _box(350, 1600, "15.2 mm"),
+        _box(405, 1600, "(ACT)"),
+        _box(120, 2400, "52 mm"),
+        _box(1600, 500, "25 mm(ACT)"),
+    ]
+    act_cands = parse_measurements_from_boxes(
+        act_boxes,
+        cursor_x=360,
+        cursor_y=1520,
+        img_w=w,
+        img_h=h,
+        left_half_side="Rt",
+        right_half_side="Lt",
+    )
+    assert [c.value_cm for c in act_cands] == ["1.2", "1.5", "1.4", "1.8", "4.6"]
+    assert all(c.is_act for c in act_cands)
+
+    # Exact Decimal ROUND_HALF_UP mm -> cm conversion
+    assert _convert_to_cm("45.5", "mm") == "4.6"
+    assert _convert_to_cm("12", "mm") == "1.2"
+    assert _convert_to_cm("40", "mm") == "4"
+    assert _convert_to_cm("0.5", "mm") is None  # < 0.1 cm out of range
+
+
+def test_hotkey_defaults_and_win32_parser() -> None:
+    assert DEFAULT_CONFIG["hotkey"] == "Ctrl+S"
+    assert parse_hotkey_win32("Ctrl+S") == (0x4002, 0x53)
+    for choice in HOTKEY_CHOICES:
+        parsed = parse_hotkey_win32(choice)
+        assert parsed is not None, f"Failed to parse hotkey choice {choice}"
+
+
+def test_end_to_end_synthetic_rapidocr() -> None:
+    img = Image.new("RGB", (1400, 1750), (14, 14, 18))
+    draw = ImageDraw.Draw(img)
+    draw.line([(700, 0), (700, 1750)], fill=(90, 90, 90), width=3)
+    draw.line([(0, 875), (1400, 875)], fill=(90, 90, 90), width=3)
+    try:
+        font_lg = ImageFont.truetype("arial.ttf", 36)
+        font_md = ImageFont.truetype("arial.ttf", 28)
+    except Exception:
+        font_lg = ImageFont.load_default()
+        font_md = ImageFont.load_default()
+
+    draw.text((40, 35), "R-CC", fill=(245, 245, 245), font=font_lg)
+    draw.text((200, 35), "PID: 0291880", fill=(220, 220, 220), font=font_md)
+    draw.text((40, 80), "DOB: 1969-08-29", fill=(200, 200, 200), font=font_md)
+    draw.text((280, 380), "12 mm(Act)", fill=(255, 255, 255), font=font_md)
+    draw.text((40, 810), "52 mm  29 kVp", fill=(210, 210, 210), font=font_md)
+    draw.text((40, 910), "R-MLO", fill=(245, 245, 245), font=font_lg)
+    draw.text((220, 910), "Study: 2026/12/01", fill=(230, 230, 230), font=font_md)
+    draw.text((310, 1300), "48 mm(Act)", fill=(255, 255, 255), font=font_md)
+    draw.text((1220, 35), "L-CC", fill=(245, 245, 245), font=font_lg)
+    draw.text((880, 35), "2024/11/10", fill=(210, 210, 210), font=font_md)
+    draw.text((920, 420), "25 mm(Act)", fill=(255, 255, 255), font=font_md)
+
+    mon = MonitorInfo(index=1, left=0, top=0, width=1400, height=1750)
+    cfg = load_config()
+    engine = OcrEngine.get_instance()
+
+    res = analyze_image_2pass(img, 330.0, 1320.0, mon, cfg, engine=engine)
+    vals = [m.value_cm for m in res.measurements]
+    assert res.side == "Rt"
+    assert "4.8" in vals
+    assert "1.2" in vals
+    assert "5.2" not in vals
+    assert "2.5" not in vals
+    assert res.study_date == "2026-12-01"
+    assert "0291880" in res.pid_candidates
+
+
+def test_study_date_and_pid_parsing() -> None:
+    w, h = 2048.0, 2560.0
+    boxes = [
+        _box(120, 80, "DOB: 1969/08/29"),
+        _box(120, 120, "PID: 0291880"),
+        _box(120, 160, "2024/06/15"),
+        _box(220, 1400, "Study 01-Dec-2026"),
+        _box(1800, 120, "20251103"),
+    ]
+    d, _ = parse_study_date_from_boxes(boxes, 300, 1500, w, h)
+    assert d == "2026-12-01"
+
+    # Compact YYYYMMDD + named month MDY
+    d2, _ = parse_study_date_from_boxes(
+        [_box(200, 200, "20261125"), _box(200, 240, "Birth: 19801212")],
+        200, 200, w, h,
+    )
+    assert d2 == "2026-11-25"
+
+    pids = parse_pid_candidates_from_boxes(
+        [
+            _box(100, 100, "20261201"),
+            _box(100, 120, "Acc No: 88123456"),
+            _box(100, 140, "Patient ID: 0291880"),
+            _box(100, 160, "病例號: 1234567"),
+            _box(100, 180, "DOB: 19690829"),
+        ]
+    )
+    assert pids == ["0291880", "1234567"]
+    assert "88123456" not in pids
+
+    encoded = encode_payload(
+        [{"type": "arch", "side": "Rt", "quadrant": ["UOQ"], "depth": "middle third", "distance": "3.0"}],
+        study_date="2026-12-01",
+        pid_candidates=["0291880"],
+    )
+    meta = decode_payload_meta(encoded)
+    assert meta is not None
+    assert meta["studyDate"] == "2026-12-01"
+    assert meta["pidCandidates"] == ["0291880"]
+    assert meta["id"]
+
+
+def test_extension_mv3_structure() -> None:
+    ext_dir = Path(__file__).resolve().parents[1] / "right-pc" / "chrome-extension"
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["manifest_version"] == 3
+    for perm in ("clipboardRead", "offscreen", "tabs", "alarms"):
+        assert perm in manifest["permissions"]
+    assert manifest["background"]["service_worker"] == "background.js"
+
+    cs = manifest["content_scripts"][0]
+    assert cs.get("all_frames") is True
+    for pat in cs["matches"]:
+        assert ":*" not in pat, f"Illegal port wildcard in manifest match pattern: {pat}"
+
+    bg = (ext_dir / "background.js").read_text(encoding="utf-8")
+    assert ":*" not in bg, "Illegal port wildcard in background.js MAMMO_URL_PATTERNS"
+    off_html = (ext_dir / "offscreen.html").read_text(encoding="utf-8")
+    off_js = (ext_dir / "offscreen.js").read_text(encoding="utf-8")
+    content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
+
+    assert "offscreen.js" in off_html
+    for token in (
+        "CLIPBOARD_PAYLOAD",
+        "GET_PAGE_INFO",
+        "AUTO_APPLY_PAYLOAD",
+        "PENDING_CONFIRM_PAYLOAD",
+        "CLEAR_PENDING_CONFIRM",
+        "CONFIRM_PENDING_APPLIED",
+        "MANUAL_READ_CLIPBOARD",
+        "mammo-tab",
+    ):
+        assert token in bg, f"{token} missing in background.js"
+    assert "CLIPBOARD_PAYLOAD" in off_js and "READ_CLIPBOARD_NOW" in off_js
+    assert "pid_mismatch" in bg and "pidCheckEnabled" in bg
+    assert (
+        "GET_PAGE_INFO" in content_js
+        and "PENDING_CONFIRM_PAYLOAD" in content_js
+        and "examDate" in content_js
+        and "mh-pid-check" in content_js
+        and "mh-pid-status" in content_js
+        and "pid_mismatch" in content_js
+    )
+
