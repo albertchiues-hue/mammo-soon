@@ -1,6 +1,8 @@
 const PAYLOAD_PREFIX = 'MAMMO_HELPER_V1:';
 const OFFSCREEN_URL = 'offscreen.html';
 const KEEPALIVE_ALARM = 'mammo-keepalive';
+const MAMMO_BRIDGE_URL = 'http://127.0.0.1:18766';
+const NATIVE_HOST_NAME = 'com.pohai.mammo_soon_bridge';
 const MAMMO_URL_PATTERNS = [
   '*://*/*mammo.html*',
   'file:///*mammo.html*',
@@ -8,7 +10,102 @@ const MAMMO_URL_PATTERNS = [
 
 let creatingOffscreen = null;
 let lastDispatchedKey = null;
+let lastNativeLaunchTs = 0;
 const connectedPorts = new Set();
+
+function isMammoTabUrl(rawUrl) {
+  return typeof rawUrl === 'string' && /mammo\.html/i.test(rawUrl);
+}
+
+async function tryLaunchNativeHost() {
+  const now = Date.now();
+  if (now - lastNativeLaunchTs < 15000) return false;
+  lastNativeLaunchTs = now;
+  try {
+    const resp = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+      action: 'ensure_running',
+    });
+    return Boolean(resp && resp.running);
+  } catch (_err) {
+    return false;
+  }
+}
+
+async function fetchRisStateWithWake() {
+  const callState = async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    try {
+      const res = await fetch(`${MAMMO_BRIDGE_URL}/ris/state`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await callState();
+  } catch (_err) {
+    const launched = await tryLaunchNativeHost();
+    if (launched) {
+      try {
+        return await callState();
+      } catch (_err2) {
+        // Fall through to offline error
+      }
+    }
+    return {
+      ok: false,
+      bridgeRunning: false,
+      error: 'HELPER_OFFLINE',
+      message: '未連上本機 Mammo Soon RIS 橋接（請確認已安裝並啟動）',
+    };
+  }
+}
+
+async function postRisInjectWithWake(payload) {
+  const callInject = async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const res = await fetch(`${MAMMO_BRIDGE_URL}/ris/inject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: String(payload.text || ''),
+          patientId: String(payload.patientId || ''),
+          mode: String(payload.mode || 'mammo_replace'),
+        }),
+        signal: ctrl.signal,
+      });
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await callInject();
+  } catch (_err) {
+    const launched = await tryLaunchNativeHost();
+    if (launched) {
+      try {
+        return await callInject();
+      } catch (_err2) {
+        // Fall through to offline error
+      }
+    }
+    return {
+      ok: false,
+      error: 'HELPER_OFFLINE',
+      message: '未連上本機 Mammo Soon RIS 橋接（請確認已安裝並啟動）',
+    };
+  }
+}
 
 function parsePayloadMeta(text) {
   if (!text || typeof text !== 'string') return null;
@@ -321,6 +418,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       sendResponse({ text });
     })().catch(() => sendResponse({ text: '' }));
+    return true;
+  }
+
+  if (msg.type === 'RIS_STATUS') {
+    const tabUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
+    if (!sender || sender.id !== chrome.runtime.id || !isMammoTabUrl(tabUrl)) {
+      sendResponse({ ok: false, bridgeRunning: false, error: 'FORBIDDEN', message: '不允許的來源' });
+      return false;
+    }
+    fetchRisStateWithWake()
+      .then((data) => sendResponse(data || { ok: false, bridgeRunning: false, error: 'BAD_RESPONSE' }))
+      .catch(() => sendResponse({ ok: false, bridgeRunning: false, error: 'HELPER_OFFLINE' }));
+    return true;
+  }
+
+  if (msg.type === 'RIS_INJECT') {
+    const tabUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
+    if (!sender || sender.id !== chrome.runtime.id || !isMammoTabUrl(tabUrl)) {
+      sendResponse({ ok: false, error: 'FORBIDDEN', message: '不允許的來源' });
+      return false;
+    }
+    postRisInjectWithWake(msg)
+      .then((data) => sendResponse(data || { ok: false, error: 'BAD_RESPONSE', message: 'RIS 橋接回應格式錯誤' }))
+      .catch(() => sendResponse({ ok: false, error: 'HELPER_OFFLINE', message: '未連上本機 Mammo Soon RIS 橋接' }));
     return true;
   }
 

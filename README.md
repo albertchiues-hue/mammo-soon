@@ -7,9 +7,11 @@
 ## 一、資料夾結構
 
 - `dist\MammoSoon\`：**左邊離線 Workstation 專用免安裝執行包**（內含 Python + RapidOCR 離線模型，直接複製整包過去即可執行，不需網路）。
-- `right-pc\chrome-extension\`：右邊報告電腦的 **Edge / Chrome 擴充功能（MV3 全自動寫入＋多分頁病歷號防呆版）**。
+- `dist\MammoSoon-RightPC-Setup.exe`：**右邊報告電腦一鍵安裝程式**（內附 `RisBridgeAgent.jar` Java 1.4.2 橋接模組、`MammoRisBridge.exe` 本機橋接服務與最新版 Edge 擴充功能）。
+- `right-pc\chrome-extension\`：右邊報告電腦的 **Edge / Chrome 擴充功能（MV3 全自動寫入＋多分頁病歷號防呆＋RIS 自動注入版）**。
+- `right-pc\bridge\` & `right-pc\ris_bridge\` & `right-pc\installer\`：右邊報告電腦的本地 RIS 橋接服務、Java 1.4.2 `RisBridgeAgent` 與 GUI 安裝程式原始碼（編譯腳本：`right-pc\Build-RightPcInstaller.ps1`）。
 - `right-pc\mammo_bridge_v1.ahk` / `right-pc\mammo_bridge_v2.ahk`：（選用備援）AutoHotkey 剪貼簿提示與 `F8` 快速切窗貼上腳本；使用全自動擴充功能時**無需執行 AHK**。
-- `workstation\`：原始 Python 原始碼與離線打包腳本。
+- `workstation\`：左邊離線工作站 Python 原始碼與離線打包腳本。
 
 ---
 
@@ -31,14 +33,33 @@
 
 ---
 
-## 三、右邊聯網報告電腦安裝步驟（Microsoft Edge）
+## 三、右邊聯網報告電腦安裝步驟（一鍵安裝程式＋Microsoft Edge）
 
-1. 在 **Edge** 網址列輸入 `edge://extensions/`。
-2. 開啟 **「開發人員模式（Developer mode）」**。
-3. 點擊 **「載入解壓縮（Load unpacked）」**，選擇本專案的：
-   `c:\Users\test\Desktop\mammo helper\right-pc\chrome-extension`
-   （若先前已載入舊版，請按該擴充功能卡片上的 **「重新載入（↻）」** 後重新整理 `mammo.html` 分頁）。
-4. 開啟 `http://xray1101.pohai.org.tw/report/mammo.html?...` 後，頁面右下角會顯示 **`🟢 自動監聽寫入中`**。
+1. **執行右邊電腦一鍵安裝程式（含自帶 Java RIS 橋接）**：
+   - 在右邊報告電腦執行 `dist\MammoSoon-RightPC-Setup.exe`（若 Java 報告系統正在執行中，安裝完成後請重新啟動一次 RIS）。
+   - 安裝程式會自動將內附的 `RisBridgeAgent.jar` 安裝至 `C:\Program Files (x86)\Java\j2re1.4.2_19`（不影響 `jre6`），註冊 Edge/Chrome Native Messaging 自動喚醒並常駐 `MammoRisBridge.exe`。
+   - 若本機同時安裝有 **Rad Soon** 或 **PACS-RIS Guard**，會透過版本檢查與 `risbridge_users` 標記安全共用 `RisBridgeAgent.jar`。
+2. **載入 Edge 擴充功能（首次或更新時執行）**：
+   - 安裝完成後點擊精靈左下角 **「複製擴充功能路徑並開啟 Edge」**（或手動開啟 `edge://extensions/`）。
+   - 開啟 **「開發人員模式（Developer mode）」** → **「載入解壓縮（Load unpacked）」** → 貼上安裝程式複製的擴充功能資料夾路徑（預設為 `%LOCALAPPDATA%\MammoSoonRisBridge\chrome-extension`）。
+   - 開啟 `http://xray1101.pohai.org.tw/report/mammo.html?...` 後，右下角面板會顯示 **`自動監聽寫入中`** 與即時 **`RIS 病歷號比對狀態`**。
+
+---
+
+## 三之二、由 `mammo.html` 結構化報告自動注入 Java RIS 報告系統
+
+- **觸發時機**：在 `mammo.html` 點擊 **`Copy, Save & Close`** 完成複製與儲存後（或在右下角工具列點擊 **`注入 RIS`**），系統會自動透過 `MammoRisBridge` 注入 Pohai Java 1.4.2 RIS 的 `Exam` 欄。
+- **僅限指定放射科醫師（共用電腦保護）**：依 `mammo.html` 的 **`放射科醫師`**（`#radiologist`，由 RIS 連結的 `doctor=`／`d_name=` 帶入）判斷；只有 `content.js` 中 `RIS_ALLOWED_RADIOLOGISTS`（目前為 `邱則誠`）的報告頁會自動注入、可按 `注入 RIS`、並喚醒 RIS 橋接。其他醫師的報告頁按 `Copy, Save & Close` 只複製與儲存，完全不碰 RIS。符合者仍可在面板取消勾選 **`複製報告後自動注入 RIS`**，僅對該頁有效。
+- **寫入前強制確認病歷號**：
+  - 寫入前於 Python 橋接與 Java RIS Swing EDT 雙重核對網頁 `#patientId` 與 RIS 目前畫面的病歷號（自動忽略純數字前導零差異，例如 `0291880` 與 `291880`）；**不相符或缺少病歷號時絕不寫入**。
+- **乳攝預設陰性範本智慧替換**：
+  - 若 RIS `Exam` 欄包含以下兩句預設陰性範本（以及其下方既有文字）：
+    ```
+    > No evident mass lesion, suspicious calcification, architectural distortion are identified.
+    > Small lymph nodes in the bilateral axilla, benign finding is considered.
+    ```
+    系統會**保留這兩句上方原有的臨床／比較文字**，並將這兩句及其下方文字替換為 `mammo.html` 的結構化報告內容。
+  - 若 `Exam` 欄為空白則直接填入；若既有內容非空且未偵測到上述兩句範本，系統會**暫停寫入並彈出確認視窗**（可選擇從第一句往下替換、整欄取代、接在後面或取消），**仍需醫師於 RIS 確認無誤後自行存檔／送出**。
 
 ---
 

@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Mammo Soon",
-  "version": "1.1.0",
-  "description": "Mammo Soon Bridge — Automatically read Wormhole-synced mammography findings from clipboard and fill mammo.html directly.",
+  "version": "1.2.0",
+  "description": "Mammo Soon Bridge — Automatically read Wormhole-synced mammography findings from clipboard, fill mammo.html, and inject verified reports into Pohai RIS.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvnQYv2kQy/ganLxiNANU9EA7lZhZ8pAgbiDklqaUo7gpbEeOIEn2EUL58TqJSd4GGIrxwsyN1vmPCYB5uZpvOWgF6JbESHRfTSx9wri1ahgL01anUrvTQNPXPOClrSX/6X+19Xnsc4N1/r42jOfaxd1hFSX/UdaR33eVW9UCVz99/XAQTt6we/Ifz89EPYhf6OEFgeyY7xo632nl5HF4LtwJ2mGYY/NYYHTegLA6T2A+8il2UXhhNcGtx7ZtTAK7Ii6rpQB89dLXw7joRqOyVJ54g91nskrG60NMsUKnRi8rfqfOUVqoSo157l9iZ75LmLuI92ZwZ7+40CKmz6Ei2QIDAQAB",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -22,7 +23,11 @@
     "clipboardRead",
     "offscreen",
     "tabs",
-    "alarms"
+    "alarms",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:18766/*"
   ],
   "background": {
     "service_worker": "background.js"
