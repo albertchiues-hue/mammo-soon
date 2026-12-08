@@ -220,6 +220,7 @@ class BridgeHttpServer:
         self.allowed_origins = set(allowed_origins) if allowed_origins is not None else set(ALLOWED_ORIGINS)
         self.on_inject = on_inject
         self._ris_lock = threading.Lock()
+        self._op_results: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._last_status_summary = "待機中"
         server_ref = self
 
@@ -332,12 +333,28 @@ class BridgeHttpServer:
                 text = str(body.get("text") or "")
                 pid = str(body.get("patientId") or "").strip()
                 mode = str(body.get("mode") or "mammo_replace")
+                expected_acc = str(body.get("expectedAccession") or "").strip() or None
+                expected_hash = str(body.get("expectedExistingHash") or "").strip() or None
+                op_id = str(body.get("opId") or "").strip()[:80]
 
                 with server_ref._ris_lock:
-                    try:
-                        res = mammo_ris_inject.inject_mammo_report(text, pid, mode=mode).to_dict()
-                    except Exception as exc:
-                        res = {"ok": False, "error": "INTERNAL", "message": f"注入失敗：{exc}"}
+                    cached = server_ref._cached_op_result(op_id)
+                    if cached is not None:
+                        # A retry of an operation we already ran: never write twice
+                        res = dict(cached)
+                        res["deduplicated"] = True
+                    else:
+                        try:
+                            res = mammo_ris_inject.inject_mammo_report(
+                                text,
+                                pid,
+                                mode=mode,
+                                expected_accession=expected_acc,
+                                expected_existing_hash=expected_hash,
+                            ).to_dict()
+                        except Exception as exc:
+                            res = {"ok": False, "error": "INTERNAL", "message": f"注入失敗：{exc}"}
+                        server_ref._remember_op_result(op_id, res)
 
                 if res.get("ok"):
                     server_ref._last_status_summary = f"上次成功注入：{pid}"
@@ -355,6 +372,22 @@ class BridgeHttpServer:
         self.port = int(self._httpd.server_address[1])
         self.allowed_hosts: Set[str] = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    OP_RESULT_TTL_SEC = 600.0
+
+    def _cached_op_result(self, op_id: str) -> Optional[Dict[str, Any]]:
+        """Result of an already-executed inject with this opId (call with _ris_lock held)."""
+        now = time.monotonic()
+        for key in [k for k, (ts, _r) in self._op_results.items() if now - ts > self.OP_RESULT_TTL_SEC]:
+            del self._op_results[key]
+        if not op_id:
+            return None
+        hit = self._op_results.get(op_id)
+        return hit[1] if hit else None
+
+    def _remember_op_result(self, op_id: str, res: Dict[str, Any]) -> None:
+        if op_id:
+            self._op_results[op_id] = (time.monotonic(), dict(res))
 
     def start(self) -> None:
         self._thread.start()
@@ -531,6 +564,13 @@ class Win32TrayApp:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
 
+def _settings_dir() -> str:
+    """Folder holding the installer's bridge_settings.json (next to the installed exe)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def acquire_single_instance_mutex() -> Tuple[Optional[int], bool]:
     if sys.platform != "win32":
         return None, False
@@ -661,7 +701,12 @@ def main(argv: Optional[list] = None) -> int:
     try:
         srv.start()
         tray.create()
-        threading.Thread(target=tray.ris_bridge_install_loop, daemon=True).start()
+        if ris_bridge_setup.ris_agent_auto_install_enabled(_settings_dir()):
+            threading.Thread(target=tray.ris_bridge_install_loop, daemon=True).start()
+        else:
+            # Installer opted out of the Java bridge: never write to the RIS JRE on our own.
+            # The tray menu "安裝／修復 Java RIS 外掛" still installs on explicit request.
+            tray._ris_bridge_status = "未自動安裝（可由選單手動安裝）"
         tray.run_loop()
     finally:
         tray.destroy()

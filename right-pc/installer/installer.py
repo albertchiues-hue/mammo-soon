@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 import tkinter as tk
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
     import winreg
@@ -71,6 +71,76 @@ RIS_BRIDGE_STATUS_TEXT = {
     "need_admin": "Java 1.4.2 資料夾需要系統管理員權限，請按右鍵以系統管理員身分再安裝一次",
     "no_bundle": "安裝封包缺少 RisBridgeAgent.jar",
 }
+
+
+INSTALL_MANIFEST_NAME = "mammo_soon_install.json"
+# Files earlier versions installed before the manifest existed (fallback for uninstall).
+_LEGACY_INSTALLED_FILES = (
+    "MammoRisBridge.exe",
+    "RisBridgeAgent.jar",
+    "ris_selectors.json",
+    "MammoSoon-RightPC-Setup.exe",
+    "native_host.bat",
+    "native_host.json",
+)
+
+
+def _rel_files_under(root: str, rel_prefix: str) -> List[str]:
+    out: List[str] = []
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            rel = os.path.relpath(os.path.join(dirpath, name), root)
+            out.append(os.path.normpath(os.path.join(rel_prefix, rel)))
+    return out
+
+
+def _resolve_inside(install_dir: str, rel: str) -> Optional[str]:
+    """Absolute path of rel inside install_dir, or None if it escapes the folder."""
+    base = os.path.normcase(os.path.abspath(install_dir))
+    full = os.path.abspath(os.path.join(install_dir, rel))
+    try:
+        if os.path.commonpath([base, os.path.normcase(full)]) != base or os.path.normcase(full) == base:
+            return None
+    except ValueError:
+        return None
+    return full
+
+
+def _read_install_manifest(install_dir: str) -> Optional[List[str]]:
+    try:
+        with open(os.path.join(install_dir, INSTALL_MANIFEST_NAME), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        files = data.get("files") if isinstance(data, dict) else None
+        return [str(x) for x in files] if isinstance(files, list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_install_manifest(install_dir: str, files: Sequence[str]) -> None:
+    previous = _read_install_manifest(install_dir) or []
+    merged = sorted({os.path.normpath(p) for p in list(previous) + list(files)})
+    path = os.path.join(install_dir, INSTALL_MANIFEST_NAME)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"app": APP_NAME, "version": APP_VERSION, "files": merged}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _installed_files_for_uninstall(install_dir: str) -> List[str]:
+    files = _read_install_manifest(install_dir)
+    if files is not None:
+        return files
+    # Pre-manifest install: only our own fixed file names, plus the extension folder
+    # when it is recognisably ours.
+    files = list(_LEGACY_INSTALLED_FILES) + [ris_bridge_setup.BRIDGE_SETTINGS_NAME]
+    ext_dir = os.path.join(install_dir, "chrome-extension")
+    try:
+        with open(os.path.join(ext_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            if json.load(f).get("name") == "Mammo Soon":
+                files += _rel_files_under(ext_dir, "chrome-extension")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return files
 
 
 def default_install_dir() -> str:
@@ -315,6 +385,24 @@ def perform_install(
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(build_native_host_manifest(install_dir), f, ensure_ascii=False, indent=2)
 
+    # Persist the Java opt-in so the bridge's startup auto-install/repair honours it.
+    ris_bridge_setup.write_bridge_settings(install_dir, ris_agent_auto_install=install_jre_bridge)
+
+    # Record exactly what we put here, so uninstall never touches pre-existing files.
+    installed = [
+        "MammoRisBridge.exe",
+        "RisBridgeAgent.jar",
+        "native_host.bat",
+        "native_host.json",
+        ris_bridge_setup.BRIDGE_SETTINGS_NAME,
+    ]
+    if os.path.isfile(sel_src):
+        installed.append("ris_selectors.json")
+    if os.path.isfile(setup_dst):
+        installed.append("MammoSoon-RightPC-Setup.exe")
+    installed += _rel_files_under(ext_src, "chrome-extension")
+    _write_install_manifest(install_dir, installed)
+
     if register_system:
         _write_hkcu_str(rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}", None, manifest_path)
         _write_hkcu_str(rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}", None, manifest_path)
@@ -405,26 +493,63 @@ def perform_uninstall(
             pass
 
     if install_dir and os.path.isdir(install_dir):
-        self_exe = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else ""
-        norm_dir = os.path.abspath(install_dir)
-        for name in os.listdir(norm_dir):
-            p = os.path.join(norm_dir, name)
-            if self_exe and os.path.abspath(p).lower() == self_exe.lower():
-                continue
-            try:
-                if os.path.isdir(p):
-                    shutil.rmtree(p, ignore_errors=True)
-                else:
-                    os.remove(p)
-            except Exception:
-                pass
+        remove_installed_files(install_dir)
 
-        if self_exe and os.path.dirname(self_exe).lower() == norm_dir.lower():
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            cmd = f'ping -n 2 127.0.0.1 >nul & del /f /q "{self_exe}" & rmdir /s /q "{norm_dir}"'
-            subprocess.Popen(["cmd", "/c", cmd], creationflags=flags, close_fds=True)
-        else:
-            shutil.rmtree(norm_dir, ignore_errors=True)
+
+def remove_installed_files(install_dir: str) -> None:
+    """Delete only files this installer created; keep anything else in the folder.
+
+    The folder itself is removed only once it is empty.
+    """
+    norm_dir = os.path.abspath(install_dir)
+    self_exe = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else ""
+    defer_self = False
+    parents = set()
+
+    rels = _installed_files_for_uninstall(norm_dir)
+    try:
+        # Leftover "<exe>.old.<pid>.<ms>" backups from in-place upgrades are ours too
+        rels += [n for n in os.listdir(norm_dir) if n.startswith("MammoRisBridge.exe.old.")]
+    except OSError:
+        pass
+
+    for rel in rels:
+        full = _resolve_inside(norm_dir, rel)
+        if not full or not os.path.isfile(full):
+            continue
+        if self_exe and os.path.normcase(full) == os.path.normcase(self_exe):
+            defer_self = True
+            continue
+        try:
+            os.remove(full)
+        except OSError:
+            continue
+        parent = os.path.dirname(full)
+        while os.path.normcase(parent) != os.path.normcase(norm_dir) and parent.startswith(norm_dir):
+            parents.add(parent)
+            parent = os.path.dirname(parent)
+
+    # Remove our now-empty subfolders, deepest first; non-empty ones stay
+    for d in sorted(parents, key=len, reverse=True):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    try:
+        os.remove(os.path.join(norm_dir, INSTALL_MANIFEST_NAME))
+    except OSError:
+        pass
+
+    if defer_self:
+        # The running setup exe cannot delete itself; rmdir without /s only removes an empty folder
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        cmd = f'ping -n 2 127.0.0.1 >nul & del /f /q "{self_exe}" & rmdir "{norm_dir}"'
+        subprocess.Popen(["cmd", "/c", cmd], creationflags=flags, close_fds=True)
+    else:
+        try:
+            os.rmdir(norm_dir)
+        except OSError:
+            pass
 
 
 def _asset_path(filename: str) -> str:

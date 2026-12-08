@@ -243,7 +243,15 @@
           showToast('已取消注入 RIS（報告已照常複製）', true);
           return;
         }
-        resp = await sendRisInject({ text, patientId, mode: nextMode });
+        // Bind the approval to the exam and Exam-field contents the user was asked about;
+        // the bridge refuses if RIS switched exam or the text changed meanwhile.
+        resp = await sendRisInject({
+          text,
+          patientId,
+          mode: nextMode,
+          expectedAccession: resp.risAccession || '',
+          expectedExistingHash: resp.existingHash || '',
+        });
       }
 
       if (resp.ok) {

@@ -60,7 +60,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 5;
+    private static final int AGENT_VERSION = 6;
     private static boolean started = false;
     private static boolean queuePushed = false;
     private static final Object START_LOCK = new Object();
@@ -280,7 +280,7 @@ public class RisBridgeAgent {
         }
 
         final Throwable[] errHolder = new Throwable[1];
-        boolean completed = runOnEdt(new Runnable() {
+        int edtStatus = runOnEdt(new Runnable() {
             public void run() {
                 try {
                     if ("inspect".equals(cmd)) {
@@ -301,13 +301,14 @@ public class RisBridgeAgent {
                     errHolder[0] = t;
                 }
             }
-        }, 2000L);
+        }, 2000L, 15000L);
 
-        if (!completed) {
-            result.clear();
-            result.put("ok", Boolean.FALSE);
-            result.put("error", "EDT_TIMEOUT");
-            return result;
+        if (edtStatus != EDT_DONE) {
+            // Fresh map: a started task may still be writing into `result` on the EDT
+            Map timeout = new HashMap();
+            timeout.put("ok", Boolean.FALSE);
+            timeout.put("error", edtStatus == EDT_CANCELLED ? "EDT_TIMEOUT" : "EDT_OUTCOME_UNKNOWN");
+            return timeout;
         }
         if (errHolder[0] != null) {
             result.clear();
@@ -552,11 +553,22 @@ public class RisBridgeAgent {
         }
 
         CompRecord repComp = null;
-        if (targetCaption != null && targetCaption.trim().length() > 0) {
-            repComp = findEditorByCaption(comps, targetCaption);
-        }
-        if (repComp == null) {
+        boolean pinnedEditor = reportPath != null && reportPath.trim().length() > 0;
+        if (pinnedEditor) {
+            // Write only to the exact editor the caller read and verified (no caption fallback)
             repComp = findReportEditor(comps, reportPath);
+            if (repComp == null || !(repComp.comp instanceof JTextComponent)) {
+                result.put("ok", Boolean.FALSE);
+                result.put("error", "REPORT_EDITOR_CHANGED");
+                return;
+            }
+        } else {
+            if (targetCaption != null && targetCaption.trim().length() > 0) {
+                repComp = findEditorByCaption(comps, targetCaption);
+            }
+            if (repComp == null) {
+                repComp = findReportEditor(comps, null);
+            }
         }
         if (repComp == null || !(repComp.comp instanceof JTextComponent)) {
             result.put("ok", Boolean.FALSE);
@@ -570,11 +582,35 @@ public class RisBridgeAgent {
             result.put("error", "REPORT_EDITOR_NOT_EDITABLE");
             return;
         }
+        // The editor must belong to the same report panel (window and tab) as the verified IDs
+        if (hasPid && patComp != null && !sameReportPanel(patComp.comp, tc)) {
+            result.put("ok", Boolean.FALSE);
+            result.put("error", "REPORT_EDITOR_CHANGED");
+            return;
+        }
+        if (hasAcc && accComp != null && !sameReportPanel(accComp.comp, tc)) {
+            result.put("ok", Boolean.FALSE);
+            result.put("error", "REPORT_EDITOR_CHANGED");
+            return;
+        }
         result.put("reportPath", repComp.path);
         result.put("caption", findCaption(tc));
 
         String existing = safeGetText(tc);
         result.put("existingLen", new Integer(existing.length()));
+
+        // Compare-and-swap: refuse if the editor changed since the caller read it
+        String expectedText = asString(req.get("expectedText"));
+        if (asBool(req.get("requireExpectedText"), false) && expectedText == null) {
+            result.put("ok", Boolean.FALSE);
+            result.put("error", "MISSING_EXPECTED_TEXT");
+            return;
+        }
+        if (expectedText != null && !normalizeNewlines(existing).equals(normalizeNewlines(expectedText))) {
+            result.put("ok", Boolean.FALSE);
+            result.put("error", "REPORT_CHANGED");
+            return;
+        }
         if ("if_empty".equals(mode)) {
             if (existing.trim().length() > 0) {
                 result.put("ok", Boolean.FALSE);
@@ -1507,15 +1543,38 @@ public class RisBridgeAgent {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
-    private static boolean runOnEdt(final Runnable task, long timeoutMs) {
+    static final int EDT_DONE = 0;
+    /** Timed out before the task started; it has been cancelled and will never run. */
+    static final int EDT_CANCELLED = 1;
+    /** The task started but did not finish in time: its effect is unknown. */
+    static final int EDT_OUTCOME_UNKNOWN = 2;
+
+    private static final int TASK_PENDING = 0;
+    private static final int TASK_STARTED = 1;
+    private static final int TASK_CANCELLED = 2;
+
+    /**
+     * Run task on the Swing EDT. If the EDT is still busy after timeoutMs, the queued task is
+     * cancelled atomically (it can never run later), so a reported timeout always means
+     * "nothing happened". A task that already started is awaited for startedGraceMs more and
+     * its real outcome is reported.
+     */
+    private static int runOnEdt(final Runnable task, long timeoutMs, long startedGraceMs) {
         if (SwingUtilities.isEventDispatchThread()) {
             task.run();
-            return true;
+            return EDT_DONE;
         }
         final Object lock = new Object();
+        final int[] state = new int[] { TASK_PENDING };
         final boolean[] done = new boolean[] { false };
         SwingUtilities.invokeLater(new Runnable() {
             public void run() {
+                synchronized (lock) {
+                    if (state[0] == TASK_CANCELLED) {
+                        return;
+                    }
+                    state[0] = TASK_STARTED;
+                }
                 try {
                     task.run();
                 } finally {
@@ -1527,20 +1586,73 @@ public class RisBridgeAgent {
             }
         });
         long deadline = System.currentTimeMillis() + timeoutMs;
+        boolean graceApplied = false;
         synchronized (lock) {
             while (!done[0]) {
                 long rem = deadline - System.currentTimeMillis();
                 if (rem <= 0) {
-                    return false;
+                    if (state[0] == TASK_PENDING) {
+                        state[0] = TASK_CANCELLED;
+                        return EDT_CANCELLED;
+                    }
+                    if (graceApplied) {
+                        return EDT_OUTCOME_UNKNOWN;
+                    }
+                    graceApplied = true;
+                    deadline = System.currentTimeMillis() + startedGraceMs;
+                    continue;
                 }
                 try {
                     lock.wait(rem);
                 } catch (InterruptedException ie) {
-                    return false;
+                    if (state[0] == TASK_PENDING) {
+                        state[0] = TASK_CANCELLED;
+                        return EDT_CANCELLED;
+                    }
+                    return EDT_OUTCOME_UNKNOWN;
                 }
             }
         }
-        return true;
+        return EDT_DONE;
+    }
+
+    private static String normalizeNewlines(String s) {
+        if (s == null) {
+            return "";
+        }
+        return replaceAll(replaceAll(s, "\r\n", "\n"), "\r", "\n");
+    }
+
+    /**
+     * True when both components sit in the same window and, if inside a tabbed pane, in the
+     * same tab. Stops a write landing in another report tab/window than the verified IDs.
+     */
+    private static boolean sameReportPanel(Component a, Component b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        Window wa = SwingUtilities.getWindowAncestor(a);
+        Window wb = SwingUtilities.getWindowAncestor(b);
+        if (wa == null || wa != wb) {
+            return false;
+        }
+        Component ta = tabChildOf(a);
+        Component tb = tabChildOf(b);
+        return ta == tb;
+    }
+
+    /** The tab content component of the nearest JTabbedPane above c, or null if none. */
+    private static Component tabChildOf(Component c) {
+        Component child = c;
+        Container parent = c.getParent();
+        while (parent != null) {
+            if (parent instanceof JTabbedPane) {
+                return child;
+            }
+            child = parent;
+            parent = parent.getParent();
+        }
+        return null;
     }
 
     private static String safeGetText(JTextComponent tc) {

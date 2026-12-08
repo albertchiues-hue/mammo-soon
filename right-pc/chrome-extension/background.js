@@ -93,19 +93,46 @@ async function fetchRisStateWithWake() {
   }
 }
 
+function newOperationId() {
+  if (self.crypto && typeof self.crypto.randomUUID === 'function') {
+    return self.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+async function isBridgeReachable() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
+  try {
+    const res = await fetch(`${MAMMO_BRIDGE_URL}/health`, { cache: 'no-store', signal: ctrl.signal });
+    return res.ok;
+  } catch (_err) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function postRisInjectWithWake(payload) {
+  // One id per user action: if a response is lost and we retry, the bridge returns the
+  // first result instead of writing into RIS a second time.
+  const opId = newOperationId();
+  const body = JSON.stringify({
+    text: String(payload.text || ''),
+    patientId: String(payload.patientId || ''),
+    mode: String(payload.mode || 'mammo_replace'),
+    expectedAccession: String(payload.expectedAccession || ''),
+    expectedExistingHash: String(payload.expectedExistingHash || ''),
+    opId,
+  });
   const callInject = async () => {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12000);
+    const timer = setTimeout(() => ctrl.abort(), 25000);
     try {
       const res = await fetch(`${MAMMO_BRIDGE_URL}/ris/inject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: String(payload.text || ''),
-          patientId: String(payload.patientId || ''),
-          mode: String(payload.mode || 'mammo_replace'),
-        }),
+        body,
         signal: ctrl.signal,
       });
       return await res.json();
@@ -114,22 +141,36 @@ async function postRisInjectWithWake(payload) {
     }
   };
 
+  // Wake the bridge before writing, so a write is never sent "blind" and then resent
+  if (!(await isBridgeReachable())) {
+    await tryLaunchNativeHost();
+    let up = false;
+    for (let i = 0; i < 6 && !up; i += 1) {
+      up = await isBridgeReachable();
+      if (!up) await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!up) {
+      return {
+        ok: false,
+        error: 'HELPER_OFFLINE',
+        message: '未連上本機 Mammo Soon RIS 橋接（請確認已安裝並啟動）',
+      };
+    }
+  }
+
   try {
     return await callInject();
   } catch (_err) {
-    const launched = await tryLaunchNativeHost();
-    if (launched) {
-      try {
-        return await callInject();
-      } catch (_err2) {
-        // Fall through to offline error
-      }
+    // Safe to retry: same opId, so the bridge deduplicates if the first write landed
+    try {
+      return await callInject();
+    } catch (_err2) {
+      return {
+        ok: false,
+        error: 'OUTCOME_UNKNOWN',
+        message: '與 RIS 橋接的連線中斷，無法確認是否已寫入：請先在 RIS 確認 Exam 欄內容，勿直接重試',
+      };
     }
-    return {
-      ok: false,
-      error: 'HELPER_OFFLINE',
-      message: '未連上本機 Mammo Soon RIS 橋接（請確認已安裝並啟動）',
-    };
   }
 }
 

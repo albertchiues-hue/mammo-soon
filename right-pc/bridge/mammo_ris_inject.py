@@ -20,6 +20,7 @@ Safety & replacement rules:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -28,7 +29,8 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-MIN_AGENT_VERSION = 4
+# v6: pinned editor, write-time text/accession compare-and-swap, cancellable EDT timeouts
+MIN_AGENT_VERSION = 6
 TARGET_CAPTION = "Exam"
 STATE_FILE = os.path.join(tempfile.gettempdir(), "infinitt_ris_bridge.json")
 
@@ -56,7 +58,12 @@ ERROR_MESSAGES: Dict[str, str] = {
     "REPORT_EDITOR_NOT_EDITABLE": "RIS 的 Exam 欄目前無法編輯",
     "ANCHOR_NOT_FOUND": "RIS Exam 欄已有內容，且未偵測到預設兩句陰性範本",
     "READ_ONLY_MODE": "RIS 外掛為唯讀模式",
-    "EDT_TIMEOUT": "RIS 忙碌中沒有回應，請再試一次",
+    "EDT_TIMEOUT": "RIS 忙碌中沒有回應，未寫入，請再試一次",
+    "EDT_OUTCOME_UNKNOWN": "RIS 回應逾時，可能已寫入：請先在 RIS 確認 Exam 欄內容，勿直接重試",
+    "REPORT_CHANGED": "RIS Exam 欄內容在注入前已變動，已取消注入，請重新操作",
+    "REPORT_EDITOR_CHANGED": "RIS 畫面已切換（Exam 欄或報告分頁不同），已取消注入",
+    "ACCESSION_MISMATCH": "RIS 目前的檢查單號與核對時不同，已取消注入",
+    "MISSING_EXPECTED_TEXT": "RIS 外掛未收到核對內容，已取消注入",
     "UNAUTHORIZED": "RIS 外掛連線驗證失敗，請重開 RIS",
     "EMPTY_TEXT": "沒有可注入的報告內容",
 }
@@ -77,6 +84,7 @@ class InjectResult:
             "risPatientId": self.raw.get("actualPatientId", self.raw.get("patientId", "")),
             "risAccession": self.raw.get("actualAccession", self.raw.get("accessionNo", "")),
             "existingLen": self.raw.get("existingLen", 0),
+            "existingHash": self.raw.get("existingHash", ""),
             "hasLine1": bool(self.raw.get("hasLine1", False)),
             "hasBoilerplateAnchor": bool(self.raw.get("hasBoilerplateAnchor", False)),
             "action": self.raw.get("action", ""),
@@ -386,12 +394,26 @@ def read_ris_state() -> Dict[str, Any]:
     }
 
 
+def report_text_hash(text: str) -> str:
+    """Stable fingerprint of Exam text, used to bind a user's overwrite approval to it."""
+    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
 def inject_mammo_report(
     text: str,
     expected_patient_id: str,
     mode: str = "mammo_replace",
+    expected_accession: Optional[str] = None,
+    expected_existing_hash: Optional[str] = None,
 ) -> InjectResult:
     """Inject structured mammo report into RIS Exam box after verifying Patient ID.
+
+    The write is pinned to what was verified: the agent re-checks, on the Swing thread
+    immediately before mutating, that the same editor still holds exactly the text read
+    here and that the accession is unchanged. ``expected_accession`` and
+    ``expected_existing_hash`` (from an earlier ``ANCHOR_NOT_FOUND`` reply) bind a user's
+    overwrite/append approval to the exam and contents they were shown.
 
     Modes:
       - ``mammo_replace`` (default): replace the 2 boilerplate lines and all text below them,
@@ -438,10 +460,25 @@ def inject_mammo_report(
             extra=f"網頁 {pid} / RIS {actual_pid or '空白'}",
         )
 
-    if not state.get("reportFound"):
+    if not state.get("reportFound") or not resolved_report_path:
         return _fail("REPORT_EDITOR_NOT_FOUND", state)
 
     existing_text = str(state.get("reportText") or state.get("text") or "")
+    existing_hash = report_text_hash(existing_text)
+    actual_acc = str(state.get("accessionNo") or "").strip()
+    # A confirmed retry must still target the exam and contents the user approved
+    write_acc = (expected_accession or "").strip() or actual_acc
+    if expected_accession and actual_acc and expected_accession.strip().upper() != actual_acc.upper():
+        return _fail(
+            "ACCESSION_MISMATCH",
+            {"actualPatientId": actual_pid, "actualAccession": actual_acc},
+            extra=f"核對時 {expected_accession.strip()} / RIS {actual_acc}",
+        )
+    if expected_existing_hash and expected_existing_hash != existing_hash:
+        return _fail(
+            "REPORT_CHANGED",
+            {"actualPatientId": actual_pid, "actualAccession": actual_acc, "existingLen": len(existing_text)},
+        )
     action = ""
     ris_mode = "replace_all"
     final_text = clean_new
@@ -453,8 +490,9 @@ def inject_mammo_report(
                 status,
                 {
                     "actualPatientId": actual_pid,
-                    "actualAccession": state.get("accessionNo", ""),
+                    "actualAccession": actual_acc,
                     "existingLen": len(existing_text),
+                    "existingHash": existing_hash,
                     "hasLine1": has_line1,
                     "hasBoilerplateAnchor": False,
                 },
@@ -470,8 +508,9 @@ def inject_mammo_report(
                 "ANCHOR_NOT_FOUND",
                 {
                     "actualPatientId": actual_pid,
-                    "actualAccession": state.get("accessionNo", ""),
+                    "actualAccession": actual_acc,
                     "existingLen": len(existing_text),
+                    "existingHash": existing_hash,
                     "hasLine1": False,
                     "hasBoilerplateAnchor": False,
                 },
@@ -500,6 +539,10 @@ def inject_mammo_report(
             reportPath=resolved_report_path,
             targetCaption=sel.get("examCaption") or TARGET_CAPTION,
             expectedPatientId=pid,
+            expectedAccession=write_acc or None,
+            # Agent compares this with the editor on the Swing thread right before writing
+            expectedText=existing_text,
+            requireExpectedText=True,
             requireIds=False,
         )
     except Exception as exc:
@@ -521,6 +564,8 @@ def inject_mammo_report(
         extra = f"網頁 {pid} / RIS {resp.get('actualPatientId') or '空白'}"
     elif code == "REPORT_NOT_EMPTY":
         extra = f"{resp.get('existingLen', 0)} 字"
+    elif code == "ACCESSION_MISMATCH":
+        extra = f"核對時 {write_acc} / RIS {resp.get('actualAccession') or '空白'}"
     return _fail(code, resp, extra)
 
 

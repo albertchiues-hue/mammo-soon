@@ -115,7 +115,7 @@ def test_inject_requires_pid_and_checks_mismatch(monkeypatch: pytest.MonkeyPatch
     def fake_request(cmd: str, timeout: float = 4.0, **params):
         calls.append((cmd, params))
         if cmd == "ping":
-            return {"ok": True, "agentVersion": 5}
+            return {"ok": True, "agentVersion": mammo_ris_inject.MIN_AGENT_VERSION}
         if cmd == "read_report":
             return {
                 "ok": True,
@@ -152,7 +152,7 @@ def test_inject_leading_zero_pid_match_and_inspect_fallback(monkeypatch: pytest.
     def fake_request(cmd: str, timeout: float = 4.0, **params):
         calls.append((cmd, params))
         if cmd == "ping":
-            return {"ok": True, "agentVersion": 5}
+            return {"ok": True, "agentVersion": mammo_ris_inject.MIN_AGENT_VERSION}
         if cmd == "read_report":
             if params.get("reportPath") == "F0/DiscoveredExam":
                 return {
@@ -281,7 +281,7 @@ def test_bridge_http_server_origin_and_routes(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         mammo_ris_inject,
         "inject_mammo_report",
-        lambda text, pid, mode="mammo_replace": mammo_ris_inject.InjectResult(
+        lambda text, pid, mode="mammo_replace", **_kw: mammo_ris_inject.InjectResult(
             ok=True, message="OK", raw={"actualPatientId": pid, "mode": mode, "action": "replaced_boilerplate"}
         ),
     )
@@ -516,3 +516,194 @@ def test_installer_native_host_and_staging(tmp_path: Path, monkeypatch: pytest.M
     nh = json.loads((install_dir / "native_host.json").read_text(encoding="utf-8"))
     assert nh["name"] == right_pc_installer.NATIVE_HOST_NAME
     assert nh["allowed_origins"] == [f"chrome-extension://{right_pc_installer.EXTENSION_ID}/"]
+
+    # Java agent opt-out is recorded for the bridge, which must then not auto-install it
+    assert ris_bridge_setup.ris_agent_auto_install_enabled(str(install_dir)) is False
+
+    # Uninstall removes only what the installer put there
+    (install_dir / "my_notes.txt").write_text("keep me", encoding="utf-8")
+    (install_dir / "chrome-extension" / "user_extra.js").write_text("// mine", encoding="utf-8")
+    right_pc_installer.remove_installed_files(str(install_dir))
+    assert (install_dir / "my_notes.txt").read_text(encoding="utf-8") == "keep me"
+    assert (install_dir / "chrome-extension" / "user_extra.js").is_file()
+    assert not (install_dir / "MammoRisBridge.exe").exists()
+    assert not (install_dir / "chrome-extension" / "manifest.json").exists()
+    assert not (install_dir / right_pc_installer.INSTALL_MANIFEST_NAME).exists()
+
+
+def test_installer_removes_empty_folder_and_ignores_escaping_manifest(tmp_path: Path) -> None:
+    install_dir = tmp_path / "inst"
+    (install_dir / "sub").mkdir(parents=True)
+    (install_dir / "sub" / "a.txt").write_text("x", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not delete", encoding="utf-8")
+    right_pc_installer._write_install_manifest(str(install_dir), ["sub/a.txt", "../outside.txt"])
+
+    right_pc_installer.remove_installed_files(str(install_dir))
+    assert outside.read_text(encoding="utf-8") == "do not delete"
+    assert not install_dir.exists()
+
+
+def test_bridge_settings_default_off(tmp_path: Path) -> None:
+    assert ris_bridge_setup.ris_agent_auto_install_enabled(str(tmp_path)) is False
+    ris_bridge_setup.write_bridge_settings(str(tmp_path), True)
+    assert ris_bridge_setup.ris_agent_auto_install_enabled(str(tmp_path)) is True
+    ris_bridge_setup.write_bridge_settings(str(tmp_path), False)
+    assert ris_bridge_setup.ris_agent_auto_install_enabled(str(tmp_path)) is False
+    (tmp_path / ris_bridge_setup.BRIDGE_SETTINGS_NAME).write_text("{broken", encoding="utf-8")
+    assert ris_bridge_setup.ris_agent_auto_install_enabled(str(tmp_path)) is False
+
+
+def test_accessibility_properties_keeps_latin1_and_other_agents(tmp_path: Path) -> None:
+    jre_dir = tmp_path / "jre"
+    (jre_dir / "lib").mkdir(parents=True)
+    props = jre_dir / "lib" / "accessibility.properties"
+    original = "# Konfiguration für Zugänglichkeit\r\nassistive_technologies=other.Agent\r\nscreen_magnifier_present=true\r\n"
+    props.write_bytes(original.encode("latin-1"))
+
+    ris_bridge_setup._register_props(str(jre_dir))
+    text = props.read_bytes().decode("latin-1")
+    assert "für Zugänglichkeit" in text
+    assert "screen_magnifier_present=true" in text
+    assert "other.Agent" in text and "risbridge.RisBridgeAgent" in text
+
+    ris_bridge_setup._unregister_props(str(jre_dir))
+    text2 = props.read_bytes().decode("latin-1")
+    assert "für Zugänglichkeit" in text2
+    assert "other.Agent" in text2
+    assert "risbridge.RisBridgeAgent" not in text2
+    # No temp files left behind by the atomic rewrite (only the intended .bak backup)
+    leftovers = {p.name for p in (jre_dir / "lib").iterdir()} - {"accessibility.properties", "accessibility.properties.bak"}
+    assert leftovers == set()
+
+
+# ---------------------------------------------------------------------------
+# Write is pinned to the verified editor, contents and exam
+# ---------------------------------------------------------------------------
+def _fake_agent(existing: str, accession: str = "EX123"):
+    calls: list[tuple[str, dict]] = []
+
+    def fake_request(cmd: str, timeout: float = 4.0, **params):
+        calls.append((cmd, params))
+        if cmd == "ping":
+            return {"ok": True, "agentVersion": mammo_ris_inject.MIN_AGENT_VERSION}
+        if cmd == "read_report":
+            return {
+                "ok": True,
+                "patientId": "0291880",
+                "accessionNo": accession,
+                "reportFound": True,
+                "reportPath": "F0/Exam",
+                "reportText": existing,
+            }
+        if cmd == "insert_text":
+            return {"ok": True, "mode": params.get("mode")}
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    return calls, fake_request
+
+
+def test_inject_sends_compare_and_swap_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    existing = "Custom text typed by the doctor"
+    calls, fake = _fake_agent(existing)
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake)
+
+    first = mammo_ris_inject.inject_mammo_report("> New", "291880")
+    assert not first.ok and first.error == "ANCHOR_NOT_FOUND"
+    d = first.to_dict()
+    assert d["existingHash"] == mammo_ris_inject.report_text_hash(existing)
+    assert d["risAccession"] == "EX123"
+
+    res = mammo_ris_inject.inject_mammo_report(
+        "> New", "291880", mode="replace_all",
+        expected_accession=d["risAccession"], expected_existing_hash=d["existingHash"],
+    )
+    assert res.ok
+    insert = [p for c, p in calls if c == "insert_text"][0]
+    assert insert["expectedText"] == existing
+    assert insert["requireExpectedText"] is True
+    assert insert["expectedAccession"] == "EX123"
+    assert insert["reportPath"] == "F0/Exam"
+
+
+def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls, fake = _fake_agent("Edited after the prompt", accession="EX123")
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake)
+    changed = mammo_ris_inject.inject_mammo_report(
+        "> New", "291880", mode="replace_all",
+        expected_accession="EX123",
+        expected_existing_hash=mammo_ris_inject.report_text_hash("What the user saw"),
+    )
+    assert not changed.ok and changed.error == "REPORT_CHANGED"
+
+    other_exam = mammo_ris_inject.inject_mammo_report(
+        "> New", "291880", mode="append", expected_accession="EX999",
+    )
+    assert not other_exam.ok and other_exam.error == "ACCESSION_MISMATCH"
+    assert all(c != "insert_text" for c, _ in calls)
+
+
+def test_inject_requires_agent_v6(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
+    java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
+    assert f"AGENT_VERSION = {mammo_ris_inject.MIN_AGENT_VERSION};" in java
+
+
+def test_bridge_deduplicates_retried_inject(monkeypatch: pytest.MonkeyPatch) -> None:
+    runs: list[dict] = []
+
+    def fake_inject(text, pid, mode="mammo_replace", **kw):
+        runs.append({"mode": mode, **kw})
+        return mammo_ris_inject.InjectResult(ok=True, message="OK", raw={"action": "appended"})
+
+    monkeypatch.setattr(mammo_ris_inject, "inject_mammo_report", fake_inject)
+    monkeypatch.setattr(mammo_ris_inject, "read_ris_state", lambda: {"ok": True, "patientId": "0291880"})
+
+    srv = mammo_bridge_server.BridgeHttpServer("127.0.0.1", 0)
+    srv.start()
+    try:
+        def post(body: dict) -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.port}/ris/inject",
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"chrome-extension://{mammo_bridge_server.EXTENSION_ID}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        body = {
+            "text": "> Mass", "patientId": "0291880", "mode": "append", "opId": "op-1",
+            "expectedAccession": "EX123", "expectedExistingHash": "abc",
+        }
+        first = post(body)
+        retry = post(body)
+        assert first["ok"] is True and retry["ok"] is True
+        assert retry.get("deduplicated") is True
+        assert len(runs) == 1
+        assert runs[0]["expected_accession"] == "EX123"
+        assert runs[0]["expected_existing_hash"] == "abc"
+
+        post({**body, "opId": "op-2"})
+        assert len(runs) == 2
+    finally:
+        srv.stop()
+
+
+def test_extension_retries_inject_with_same_operation_id() -> None:
+    bg = (RIGHT_PC / "chrome-extension" / "background.js").read_text(encoding="utf-8")
+    start = bg.index("async function postRisInjectWithWake")
+    fn = bg[start:bg.index("\n}\n", start)]
+    # opId is created once, before the request body, and reused by every attempt
+    assert fn.count("newOperationId()") == 1
+    assert fn.index("newOperationId()") < fn.index("const callInject")
+    assert "expectedExistingHash" in fn and "expectedAccession" in fn
+    # The bridge is woken before writing, never after a failed write
+    assert fn.index("isBridgeReachable()") < fn.index("return await callInject()")
+
+    content = (RIGHT_PC / "chrome-extension" / "content.js").read_text(encoding="utf-8")
+    assert "expectedAccession: resp.risAccession" in content
+    assert "expectedExistingHash: resp.existingHash" in content

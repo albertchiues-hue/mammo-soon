@@ -36,6 +36,36 @@ OWNER_RADSOON = "RadSoon"
 OWNER_GUARD = "PacsRisGuard"
 
 
+BRIDGE_SETTINGS_NAME = "bridge_settings.json"
+
+
+def write_bridge_settings(settings_dir: str, ris_agent_auto_install: bool) -> None:
+    """Persist installer choices for the bridge (next to MammoRisBridge.exe)."""
+    import json
+
+    path = os.path.join(settings_dir, BRIDGE_SETTINGS_NAME)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"risAgentAutoInstall": bool(ris_agent_auto_install)}, f)
+    os.replace(tmp, path)
+
+
+def ris_agent_auto_install_enabled(settings_dir: str) -> bool:
+    """Whether the bridge may install/repair RisBridgeAgent.jar on its own.
+
+    Only an explicit installer opt-in enables it; a missing or unreadable settings
+    file (source runs, pre-settings installs) means "do not touch the RIS JRE".
+    """
+    import json
+
+    try:
+        with open(os.path.join(settings_dir, BRIDGE_SETTINGS_NAME), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("risAgentAutoInstall") is True
+
+
 def _has_valid_jre_ext(jre_dir: Optional[str]) -> bool:
     return bool(jre_dir and os.path.isdir(os.path.join(jre_dir, "lib", "ext")))
 
@@ -261,8 +291,24 @@ def _register_props(jre_dir: str) -> None:
             out.append(ln)
     if not found:
         out.append("assistive_technologies=" + AGENT_CLASS)
-    with open(p, "w", encoding="ascii", newline="\r\n") as f:
-        f.write("\n".join(out) + "\n")
+    _write_props_atomic(p, out)
+
+
+def _write_props_atomic(path: str, lines: List[str]) -> None:
+    """Rewrite a Java .properties file without ever leaving it truncated.
+
+    Java reads .properties as ISO-8859-1, so we keep that encoding (non-ASCII comments
+    survive) and swap the file in with os.replace only after the new copy is fully written.
+    """
+    data = ("\r\n".join(lines) + ("\r\n" if lines else "")).encode("latin-1")
+    fd, tmp = tempfile.mkstemp(prefix="accessibility_", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -417,8 +463,7 @@ def _unregister_props(jre_dir: str) -> None:
                 out.append("assistive_technologies=" + ",".join(items))
             continue
         out.append(ln)
-    with open(p, "w", encoding="ascii", newline="\r\n") as f:
-        f.write("\n".join(out) + ("\n" if out else ""))
+    _write_props_atomic(p, out)
 
 
 def uninstall_from(jre_dir: str, owner: str = OWNER_MAMMO) -> str:
