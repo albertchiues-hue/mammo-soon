@@ -50,6 +50,7 @@
 
 - **觸發時機**：在 `mammo.html` 點擊 **`Copy, Save & Close`** 完成複製與儲存後（或在右下角工具列點擊 **`注入 RIS`**），系統會自動透過 `MammoRisBridge` 注入 Pohai Java 1.4.2 RIS 的 `Exam` 欄。
 - **僅限指定放射科醫師（共用電腦保護）**：依 `mammo.html` 的 **`放射科醫師`**（`#radiologist`，由 RIS 連結的 `doctor=`／`d_name=` 帶入）判斷；只有 `content.js` 中 `RIS_ALLOWED_RADIOLOGISTS`（目前為 `邱則誠`）的報告頁會自動注入、可按 `注入 RIS`、並喚醒 RIS 橋接。其他醫師的報告頁按 `Copy, Save & Close` 只複製與儲存，完全不碰 RIS。符合者仍可在面板取消勾選 **`複製報告後自動注入 RIS`**，僅對該頁有效。
+- **只在院內報告頁運作**：擴充功能只在 `http(s)://xray1101.pohai.org.tw/report/mammo.html`（及本機 `file:///…/mammo.html`）載入，其他網站即使網址含 `mammo.html` 也收不到工作站病灶、無法讀取 RIS 病歷號或注入 RIS；且只接受使用者真實點擊觸發注入。若報告頁網址變更，需同步修改 `manifest.json` 與 `background.js` 的網址清單。
 - **寫入前強制確認病歷號**：
   - 寫入前於 Python 橋接與 Java RIS Swing EDT 雙重核對網頁 `#patientId` 與 RIS 目前畫面的病歷號（自動忽略純數字前導零差異，例如 `0291880` 與 `291880`）；**不相符或缺少病歷號時絕不寫入**。
 - **乳攝預設陰性範本智慧替換**：

@@ -35,8 +35,9 @@
   "content_scripts": [
     {
       "matches": [
-        "*://*/*mammo.html*",
-        "file:///*mammo.html*"
+        "http://xray1101.pohai.org.tw/report/mammo.html*",
+        "https://xray1101.pohai.org.tw/report/mammo.html*",
+        "file:///*/mammo.html*"
       ],
       "all_frames": true,
       "js": ["content.js"],

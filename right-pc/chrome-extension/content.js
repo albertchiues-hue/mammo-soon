@@ -799,7 +799,9 @@
 
     const risInjectBtn = document.getElementById('mh-ris-inject-now');
     if (risInjectBtn) {
-      risInjectBtn.addEventListener('click', () => {
+      risInjectBtn.addEventListener('click', (event) => {
+        // Only a real user click may inject; page scripts cannot trigger RIS writes
+        if (!event.isTrusted) return;
         const reportEl = document.getElementById('reportOutput');
         const text = reportEl ? String(reportEl.value || '') : '';
         triggerRisInject(text);
@@ -921,6 +923,8 @@
   // Capture-phase listener on mammo.html's "Copy, Save & Close" button:
   // Never blocks the page's own copy/save; injects into RIS only if validation succeeded.
   document.addEventListener('click', (event) => {
+    // Only a real user click may inject; page scripts cannot trigger RIS writes
+    if (!event.isTrusted) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     const btn = target.closest('button.btn-copy');

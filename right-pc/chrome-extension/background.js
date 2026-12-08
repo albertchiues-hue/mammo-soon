@@ -3,10 +3,18 @@ const OFFSCREEN_URL = 'offscreen.html';
 const KEEPALIVE_ALARM = 'mammo-keepalive';
 const MAMMO_BRIDGE_URL = 'http://127.0.0.1:18766';
 const NATIVE_HOST_NAME = 'com.pohai.mammo_soon_bridge';
+// Keep in sync with manifest.json content_scripts.matches. Only the hospital's own
+// report page may receive workstation findings or reach the RIS bridge.
 const MAMMO_URL_PATTERNS = [
-  '*://*/*mammo.html*',
-  'file:///*mammo.html*',
+  'http://xray1101.pohai.org.tw/report/mammo.html*',
+  'https://xray1101.pohai.org.tw/report/mammo.html*',
+  'file:///*/mammo.html*',
 ];
+const MAMMO_ALLOWED_ORIGINS = [
+  'http://xray1101.pohai.org.tw',
+  'https://xray1101.pohai.org.tw',
+];
+const MAMMO_PAGE_PATH = '/report/mammo.html';
 
 let creatingOffscreen = null;
 let lastDispatchedKey = null;
@@ -14,7 +22,18 @@ let lastNativeLaunchTs = 0;
 const connectedPorts = new Set();
 
 function isMammoTabUrl(rawUrl) {
-  return typeof rawUrl === 'string' && /mammo\.html/i.test(rawUrl);
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch (_err) {
+    return false;
+  }
+  const path = u.pathname.toLowerCase();
+  if (u.protocol === 'file:') {
+    return path.endsWith('/mammo.html');
+  }
+  return MAMMO_ALLOWED_ORIGINS.includes(u.origin) && path === MAMMO_PAGE_PATH;
 }
 
 async function tryLaunchNativeHost() {
@@ -176,7 +195,8 @@ async function ensureOffscreen() {
 
 async function queryAllMammoTabs() {
   try {
-    return await chrome.tabs.query({ url: MAMMO_URL_PATTERNS });
+    const tabs = await chrome.tabs.query({ url: MAMMO_URL_PATTERNS });
+    return tabs.filter((t) => isMammoTabUrl(t.url));
   } catch (_err) {
     return [];
   }

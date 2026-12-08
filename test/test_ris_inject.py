@@ -424,6 +424,53 @@ def test_ris_features_gated_by_page_radiologist() -> None:
     assert copy_hook.index("isRisAllowedRadiologist()") < copy_hook.index("triggerRisInject(")
 
 
+def test_extension_only_runs_on_hospital_mammo_page(tmp_path: Path) -> None:
+    """Pages elsewhere on the internet must not get workstation findings or reach RIS."""
+    import shutil
+    import subprocess
+
+    manifest = json.loads((RIGHT_PC / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
+    for pattern in manifest["content_scripts"][0]["matches"]:
+        assert pattern.startswith(("http://xray1101.pohai.org.tw/", "https://xray1101.pohai.org.tw/", "file:///")), pattern
+        assert "*://*" not in pattern
+
+    content_js = (RIGHT_PC / "chrome-extension" / "content.js").read_text(encoding="utf-8")
+    copy_hook = content_js[content_js.index("document.addEventListener('click', (event) => {"):]
+    assert copy_hook.index("event.isTrusted") < copy_hook.index("triggerRisInject(")
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    # The harness eval()s our own background.js from the repo (not external input) so the
+    # real isMammoTabUrl is exercised without exporting it from the service worker.
+    harness = tmp_path / "check_urls.js"
+    harness.write_text(
+        "const noop = { addListener() {} };\n"
+        "globalThis.chrome = { runtime: { onMessage: noop, onConnect: noop, onInstalled: noop, onStartup: noop },"
+        " alarms: { onAlarm: noop } };\n"
+        f"eval(require('fs').readFileSync({json.dumps(str(RIGHT_PC / 'chrome-extension' / 'background.js'))}, 'utf8')"
+        " + '\\n;globalThis.__check = isMammoTabUrl;');\n"
+        "const urls = JSON.parse(process.argv[2]);\n"
+        "console.log(JSON.stringify(urls.map((u) => globalThis.__check(u))));\n",
+        encoding="utf-8",
+    )
+    cases = {
+        "http://xray1101.pohai.org.tw/report/mammo.html?pid=1&doctor=x": True,
+        "https://xray1101.pohai.org.tw/report/mammo.html": True,
+        "file:///C:/test/mammo.html": True,
+        "https://evil.example/mammo.html": False,
+        "https://evil.example/x?u=mammo.html": False,
+        "https://xray1101.pohai.org.tw.evil.example/report/mammo.html": False,
+        "http://xray1101.pohai.org.tw/report/mammo.html.evil": False,
+        "http://xray1101.pohai.org.tw/other/mammo.html": False,
+        "": False,
+    }
+    out = subprocess.run(
+        [node, str(harness), json.dumps(list(cases))], capture_output=True, text=True, timeout=30, check=True
+    )
+    assert json.loads(out.stdout.strip()) == list(cases.values())
+
+
 def test_installer_native_host_and_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_exe = tmp_path / "MammoRisBridge.exe"
     fake_exe.write_bytes(b"MZ-stub")
