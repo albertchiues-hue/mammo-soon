@@ -36,6 +36,13 @@ function isMammoTabUrl(rawUrl) {
   return MAMMO_ALLOWED_ORIGINS.includes(u.origin) && path === MAMMO_PAGE_PATH;
 }
 
+// Both the tab and the sending frame must be the hospital report page: content.js
+// runs in all frames, so a matching frame embedded in a foreign page is refused too.
+function isTrustedMammoSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id || !sender.tab) return false;
+  return isMammoTabUrl(sender.tab.url || '') && isMammoTabUrl(sender.url || '');
+}
+
 async function tryLaunchNativeHost() {
   const now = Date.now();
   if (now - lastNativeLaunchTs < 15000) return false;
@@ -416,6 +423,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'MANUAL_READ_CLIPBOARD') {
+    if (!isTrustedMammoSender(sender)) {
+      sendResponse({ text: '' });
+      return false;
+    }
     (async () => {
       await ensureOffscreen();
       let resp;
@@ -442,8 +453,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'RIS_STATUS') {
-    const tabUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
-    if (!sender || sender.id !== chrome.runtime.id || !isMammoTabUrl(tabUrl)) {
+    if (!isTrustedMammoSender(sender)) {
       sendResponse({ ok: false, bridgeRunning: false, error: 'FORBIDDEN', message: '不允許的來源' });
       return false;
     }
@@ -454,8 +464,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'RIS_INJECT') {
-    const tabUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
-    if (!sender || sender.id !== chrome.runtime.id || !isMammoTabUrl(tabUrl)) {
+    if (!isTrustedMammoSender(sender)) {
       sendResponse({ ok: false, error: 'FORBIDDEN', message: '不允許的來源' });
       return false;
     }

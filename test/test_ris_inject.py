@@ -446,12 +446,20 @@ def test_extension_only_runs_on_hospital_mammo_page(tmp_path: Path) -> None:
     harness = tmp_path / "check_urls.js"
     harness.write_text(
         "const noop = { addListener() {} };\n"
-        "globalThis.chrome = { runtime: { onMessage: noop, onConnect: noop, onInstalled: noop, onStartup: noop },"
-        " alarms: { onAlarm: noop } };\n"
+        "globalThis.chrome = { runtime: { id: 'ext', onMessage: noop, onConnect: noop, onInstalled: noop,"
+        " onStartup: noop }, alarms: { onAlarm: noop } };\n"
         f"eval(require('fs').readFileSync({json.dumps(str(RIGHT_PC / 'chrome-extension' / 'background.js'))}, 'utf8')"
-        " + '\\n;globalThis.__check = isMammoTabUrl;');\n"
+        " + '\\n;globalThis.__check = isMammoTabUrl; globalThis.__sender = isTrustedMammoSender;');\n"
         "const urls = JSON.parse(process.argv[2]);\n"
-        "console.log(JSON.stringify(urls.map((u) => globalThis.__check(u))));\n",
+        "const good = 'http://xray1101.pohai.org.tw/report/mammo.html?pid=1';\n"
+        "const senders = [\n"
+        "  globalThis.__sender({ id: 'ext', url: good, tab: { url: good } }),\n"
+        "  globalThis.__sender({ id: 'ext', url: good, tab: { url: 'https://evil.example/' } }),\n"
+        "  globalThis.__sender({ id: 'ext', url: 'https://evil.example/', tab: { url: good } }),\n"
+        "  globalThis.__sender({ id: 'other', url: good, tab: { url: good } }),\n"
+        "  globalThis.__sender({ id: 'ext', url: good }),\n"
+        "];\n"
+        "console.log(JSON.stringify({ urls: urls.map((u) => globalThis.__check(u)), senders }));\n",
         encoding="utf-8",
     )
     cases = {
@@ -468,7 +476,10 @@ def test_extension_only_runs_on_hospital_mammo_page(tmp_path: Path) -> None:
     out = subprocess.run(
         [node, str(harness), json.dumps(list(cases))], capture_output=True, text=True, timeout=30, check=True
     )
-    assert json.loads(out.stdout.strip()) == list(cases.values())
+    result = json.loads(out.stdout.strip())
+    assert result["urls"] == list(cases.values())
+    # Only a hospital-page frame inside a hospital-page tab, from this extension, is trusted
+    assert result["senders"] == [True, False, False, False, False]
 
 
 def test_installer_native_host_and_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
