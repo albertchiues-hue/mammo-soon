@@ -1,14 +1,178 @@
 const PAYLOAD_PREFIX = 'MAMMO_HELPER_V1:';
 const OFFSCREEN_URL = 'offscreen.html';
 const KEEPALIVE_ALARM = 'mammo-keepalive';
+const MAMMO_BRIDGE_URL = 'http://127.0.0.1:18766';
+const NATIVE_HOST_NAME = 'com.pohai.mammo_soon_bridge';
+// Keep in sync with manifest.json content_scripts.matches. Only the hospital's own
+// report page may receive workstation findings or reach the RIS bridge.
 const MAMMO_URL_PATTERNS = [
-  '*://*/*mammo.html*',
-  'file:///*mammo.html*',
+  'http://xray1101.pohai.org.tw/report/mammo.html*',
+  'https://xray1101.pohai.org.tw/report/mammo.html*',
+  'file:///*/mammo.html*',
 ];
+const MAMMO_ALLOWED_ORIGINS = [
+  'http://xray1101.pohai.org.tw',
+  'https://xray1101.pohai.org.tw',
+];
+const MAMMO_PAGE_PATH = '/report/mammo.html';
 
 let creatingOffscreen = null;
 let lastDispatchedKey = null;
+let lastNativeLaunchTs = 0;
 const connectedPorts = new Set();
+
+function isMammoTabUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch (_err) {
+    return false;
+  }
+  const path = u.pathname.toLowerCase();
+  if (u.protocol === 'file:') {
+    return path.endsWith('/mammo.html');
+  }
+  return MAMMO_ALLOWED_ORIGINS.includes(u.origin) && path === MAMMO_PAGE_PATH;
+}
+
+// Both the tab and the sending frame must be the hospital report page: content.js
+// runs in all frames, so a matching frame embedded in a foreign page is refused too.
+function isTrustedMammoSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id || !sender.tab) return false;
+  return isMammoTabUrl(sender.tab.url || '') && isMammoTabUrl(sender.url || '');
+}
+
+async function tryLaunchNativeHost() {
+  const now = Date.now();
+  if (now - lastNativeLaunchTs < 15000) return false;
+  lastNativeLaunchTs = now;
+  try {
+    const resp = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+      action: 'ensure_running',
+    });
+    return Boolean(resp && resp.running);
+  } catch (_err) {
+    return false;
+  }
+}
+
+async function fetchRisStateWithWake() {
+  const callState = async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    try {
+      const res = await fetch(`${MAMMO_BRIDGE_URL}/ris/state`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await callState();
+  } catch (_err) {
+    const launched = await tryLaunchNativeHost();
+    if (launched) {
+      try {
+        return await callState();
+      } catch (_err2) {
+        // Fall through to offline error
+      }
+    }
+    return {
+      ok: false,
+      bridgeRunning: false,
+      error: 'HELPER_OFFLINE',
+      message: '未連上本機 Mammo Soon RIS 橋接（請確認已安裝並啟動）',
+    };
+  }
+}
+
+function newOperationId() {
+  if (self.crypto && typeof self.crypto.randomUUID === 'function') {
+    return self.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+async function isBridgeReachable() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
+  try {
+    const res = await fetch(`${MAMMO_BRIDGE_URL}/health`, { cache: 'no-store', signal: ctrl.signal });
+    return res.ok;
+  } catch (_err) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function postRisInjectWithWake(payload) {
+  // One id per user action: if a response is lost and we retry, the bridge returns the
+  // first result instead of writing into RIS a second time.
+  const opId = newOperationId();
+  const body = JSON.stringify({
+    text: String(payload.text || ''),
+    patientId: String(payload.patientId || ''),
+    mode: String(payload.mode || 'mammo_replace'),
+    expectedAccession: String(payload.expectedAccession || ''),
+    expectedExistingHash: String(payload.expectedExistingHash || ''),
+    opId,
+  });
+  const callInject = async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 25000);
+    try {
+      const res = await fetch(`${MAMMO_BRIDGE_URL}/ris/inject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: ctrl.signal,
+      });
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Wake the bridge before writing, so a write is never sent "blind" and then resent
+  if (!(await isBridgeReachable())) {
+    await tryLaunchNativeHost();
+    let up = false;
+    for (let i = 0; i < 6 && !up; i += 1) {
+      up = await isBridgeReachable();
+      if (!up) await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!up) {
+      return {
+        ok: false,
+        error: 'HELPER_OFFLINE',
+        message: '未連上本機 Mammo Soon RIS 橋接（請確認已安裝並啟動）',
+      };
+    }
+  }
+
+  try {
+    return await callInject();
+  } catch (_err) {
+    // Safe to retry: same opId, so the bridge deduplicates if the first write landed
+    try {
+      return await callInject();
+    } catch (_err2) {
+      return {
+        ok: false,
+        error: 'OUTCOME_UNKNOWN',
+        message: '與 RIS 橋接的連線中斷，無法確認是否已寫入：請先在 RIS 確認 Exam 欄內容，勿直接重試',
+      };
+    }
+  }
+}
 
 function parsePayloadMeta(text) {
   if (!text || typeof text !== 'string') return null;
@@ -79,7 +243,8 @@ async function ensureOffscreen() {
 
 async function queryAllMammoTabs() {
   try {
-    return await chrome.tabs.query({ url: MAMMO_URL_PATTERNS });
+    const tabs = await chrome.tabs.query({ url: MAMMO_URL_PATTERNS });
+    return tabs.filter((t) => isMammoTabUrl(t.url));
   } catch (_err) {
     return [];
   }
@@ -299,6 +464,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'MANUAL_READ_CLIPBOARD') {
+    if (!isTrustedMammoSender(sender)) {
+      sendResponse({ text: '' });
+      return false;
+    }
     (async () => {
       await ensureOffscreen();
       let resp;
@@ -321,6 +490,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       sendResponse({ text });
     })().catch(() => sendResponse({ text: '' }));
+    return true;
+  }
+
+  if (msg.type === 'RIS_STATUS') {
+    if (!isTrustedMammoSender(sender)) {
+      sendResponse({ ok: false, bridgeRunning: false, error: 'FORBIDDEN', message: '不允許的來源' });
+      return false;
+    }
+    fetchRisStateWithWake()
+      .then((data) => sendResponse(data || { ok: false, bridgeRunning: false, error: 'BAD_RESPONSE' }))
+      .catch(() => sendResponse({ ok: false, bridgeRunning: false, error: 'HELPER_OFFLINE' }));
+    return true;
+  }
+
+  if (msg.type === 'RIS_INJECT') {
+    if (!isTrustedMammoSender(sender)) {
+      sendResponse({ ok: false, error: 'FORBIDDEN', message: '不允許的來源' });
+      return false;
+    }
+    postRisInjectWithWake(msg)
+      .then((data) => sendResponse(data || { ok: false, error: 'BAD_RESPONSE', message: 'RIS 橋接回應格式錯誤' }))
+      .catch(() => sendResponse({ ok: false, error: 'HELPER_OFFLINE', message: '未連上本機 Mammo Soon RIS 橋接' }));
     return true;
   }
 

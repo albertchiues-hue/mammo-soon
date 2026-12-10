@@ -4,6 +4,23 @@
 
   let keepalivePort = null;
   let pendingPayload = null; // { text, payloadKey, tabCount }
+  let risBusy = false;
+  let risPollTimer = null;
+
+  function getPidFromQuery() {
+    try {
+      const sp = new URLSearchParams(location.search);
+      return String(sp.get('pid') || '').trim();
+    } catch (_err) {
+      return '';
+    }
+  }
+
+  function getEffectivePatientId() {
+    const pidEl = document.getElementById('patientId');
+    const domPid = pidEl ? String(pidEl.value || '').trim() : '';
+    return domPid || getPidFromQuery();
+  }
 
   function decodePayloadMeta(text) {
     if (!text || typeof text !== 'string') return null;
@@ -89,11 +106,162 @@
 
   function refreshPagePidBanner() {
     const info = getPagePatientInfo();
-    if (info.patientId) {
-      const who = [info.patientId, info.patientName].filter(Boolean).join(' · ');
+    const effectivePid = info.patientId || getPidFromQuery();
+    if (effectivePid) {
+      const who = [effectivePid, info.patientName].filter(Boolean).join(' · ');
       updatePidStatusIndicator('idle', `本頁病歷號：${who}`);
     } else {
       updatePidStatusIndicator('idle', '尚未讀取頁內病歷號');
+    }
+  }
+
+  function updateRisStatusIndicator(state, labelText) {
+    const dot = document.getElementById('mh-ris-dot');
+    const textEl = document.getElementById('mh-ris-status');
+    if (!textEl) return;
+    if (state === 'matched') {
+      if (dot) dot.style.background = '#6dd58c';
+      textEl.style.color = '#6dd58c';
+    } else if (state === 'mismatch') {
+      if (dot) dot.style.background = '#f2b8b5';
+      textEl.style.color = '#f2b8b5';
+    } else if (state === 'warn') {
+      if (dot) dot.style.background = '#fdd663';
+      textEl.style.color = '#fdd663';
+    } else {
+      if (dot) dot.style.background = '#9aa0a6';
+      textEl.style.color = '#c4c7c5';
+    }
+    textEl.textContent = labelText;
+  }
+
+  function refreshRisStatus() {
+    if (document.hidden) return;
+    // #radiologist can change without a change event (URL params, report restore)
+    if (!updateRisGateUi()) {
+      // Never contact (or wake) the RIS bridge for other radiologists' reports
+      updateRisStatusIndicator('offline', `RIS 功能僅限${RIS_ALLOWED_RADIOLOGISTS.join('、')}醫師`);
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(
+        { target: 'background', type: 'RIS_STATUS' },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp) {
+            updateRisStatusIndicator('offline', 'RIS 橋接未連線');
+            return;
+          }
+          if (!resp.ok) {
+            const msg = resp.bridgeRunning
+              ? (resp.message || 'RIS 狀態異常')
+              : 'RIS 橋接未連線';
+            updateRisStatusIndicator('offline', msg);
+            return;
+          }
+          const risPid = String(resp.patientId || '').trim();
+          const pagePid = getEffectivePatientId();
+          if (!risPid) {
+            updateRisStatusIndicator('warn', 'RIS 已連線（未開啟病人）');
+          } else if (!pagePid) {
+            updateRisStatusIndicator('warn', `RIS 病歷號：${risPid}（本頁未填）`);
+          } else if (normalizePid(risPid) === normalizePid(pagePid)) {
+            updateRisStatusIndicator('matched', `RIS 病歷號相符 · ${risPid}`);
+          } else {
+            updateRisStatusIndicator('mismatch', `RIS 不符（${risPid} ≠ ${pagePid}）`);
+          }
+        }
+      );
+    } catch (_err) {
+      updateRisStatusIndicator('offline', 'RIS 橋接未連線');
+    }
+  }
+
+  function sendRisInject(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { target: 'background', type: 'RIS_INJECT', ...payload },
+          (resp) => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: 'EXTENSION', message: '擴充功能連線中斷，請重新整理網頁' });
+              return;
+            }
+            resolve(resp || { ok: false, error: 'NO_RESPONSE', message: 'Mammo Soon RIS 橋接沒有回應' });
+          }
+        );
+      } catch (_err) {
+        resolve({ ok: false, error: 'EXTENSION', message: '擴充功能已更新，請重新整理網頁' });
+      }
+    });
+  }
+
+  async function triggerRisInject(rawText) {
+    if (risBusy) return;
+    if (!isRisAllowedRadiologist()) {
+      showToast(`RIS 注入僅限${RIS_ALLOWED_RADIOLOGISTS.join('、')}醫師，本頁未注入`, true);
+      return;
+    }
+    const text = String(rawText || '').trim();
+    if (!text) {
+      showToast('目前沒有可注入的報告內容', true);
+      return;
+    }
+    const patientId = getEffectivePatientId();
+    if (!patientId) {
+      showToast('RIS 未注入：網頁缺少病歷號（已照常複製）', true);
+      return;
+    }
+
+    risBusy = true;
+    try {
+      let resp = await sendRisInject({ text, patientId, mode: 'mammo_replace' });
+
+      if (!resp.ok && resp.error === 'ANCHOR_NOT_FOUND') {
+        await new Promise((r) => setTimeout(r, 50));
+        let nextMode = null;
+        if (resp.hasLine1) {
+          if (window.confirm(
+            `RIS 的 Exam 欄已有內容（${resp.existingLen || 0} 字），僅找到第一句陰性範本。\n\n` +
+            '按「確定」：從該句起往下替換為新報告\n' +
+            '按「取消」：選擇整欄取代、接在後面或取消'
+          )) {
+            nextMode = 'replace_from_line1';
+          }
+        }
+        if (!nextMode) {
+          if (window.confirm(
+            `RIS 的 Exam 欄已有內容（${resp.existingLen || 0} 字），且未偵測到預設兩句陰性範本。\n\n` +
+            '按「確定」：整欄取代為新報告\n' +
+            '按「取消」：再選擇是否接在原內容後面'
+          )) {
+            nextMode = 'replace_all';
+          } else if (window.confirm('要把新報告接在 RIS Exam 欄原內容的後面嗎？\n\n按「取消」：不注入，維持原內容')) {
+            nextMode = 'append';
+          }
+        }
+        if (!nextMode) {
+          showToast('已取消注入 RIS（報告已照常複製）', true);
+          return;
+        }
+        // Bind the approval to the exam and Exam-field contents the user was asked about;
+        // the bridge refuses if RIS switched exam or the text changed meanwhile.
+        resp = await sendRisInject({
+          text,
+          patientId,
+          mode: nextMode,
+          expectedAccession: resp.risAccession || '',
+          expectedExistingHash: resp.existingHash || '',
+        });
+      }
+
+      if (resp.ok) {
+        showToast(`已注入 RIS Exam 欄（病歷號 ${patientId}），請在 RIS 確認後自行存檔／送出`, false);
+        refreshRisStatus();
+      } else {
+        showToast(`RIS 未注入：${resp.message || resp.error}（報告已照常複製）`, true);
+      }
+    } finally {
+      risBusy = false;
     }
   }
 
@@ -332,6 +500,48 @@
     }
   }
 
+  // The reporting PC is shared by several radiologists, but only these use RIS injection.
+  // mammo.html selects #radiologist from the RIS link's doctor= / d_name= parameter.
+  const RIS_ALLOWED_RADIOLOGISTS = ['邱則誠'];
+
+  function normalizeRadiologist(name) {
+    return String(name || '').replace(/\s+/g, '').replace(/醫師$/, '');
+  }
+
+  function getPageRadiologist() {
+    const sel = document.getElementById('radiologist');
+    return sel ? String(sel.value || '').trim() : '';
+  }
+
+  function isRisAllowedRadiologist() {
+    const who = normalizeRadiologist(getPageRadiologist());
+    return Boolean(who) && RIS_ALLOWED_RADIOLOGISTS.includes(who);
+  }
+
+  function updateRisGateUi() {
+    const allowed = isRisAllowedRadiologist();
+    const check = document.getElementById('mh-ris-auto-check');
+    const label = document.getElementById('mh-ris-auto-label');
+    const text = document.getElementById('mh-ris-auto-text');
+    const btn = document.getElementById('mh-ris-inject-now');
+    if (check) check.disabled = !allowed;
+    if (label) {
+      label.style.color = allowed ? '#c4c7c5' : '#80868b';
+      label.style.cursor = allowed ? 'pointer' : 'default';
+    }
+    if (text) {
+      text.textContent = allowed
+        ? `複製報告後自動注入 RIS（${getPageRadiologist()}）`
+        : `RIS 注入僅限${RIS_ALLOWED_RADIOLOGISTS.join('、')}醫師（本頁：${getPageRadiologist() || '未選'}）`;
+    }
+    if (btn) {
+      btn.disabled = !allowed;
+      btn.style.opacity = allowed ? '1' : '0.4';
+      btn.style.cursor = allowed ? 'pointer' : 'default';
+    }
+    return allowed;
+  }
+
   function confirmPendingWrite() {
     if (!pendingPayload) return;
     const { text, payloadKey } = pendingPayload;
@@ -532,10 +742,21 @@
         <span id="mh-pid-dot" style="width:6px;height:6px;border-radius:999px;background:#a8c7fa;flex-shrink:0;"></span>
         <span id="mh-pid-status" style="font-size:11px;font-weight:500;color:#c4c7c5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">尚未讀取頁內病歷號</span>
       </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:8px;background:#1e1f20;border:1px solid #333537;min-width:0;">
+        <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+          <span id="mh-ris-dot" style="width:6px;height:6px;border-radius:999px;background:#9aa0a6;flex-shrink:0;"></span>
+          <span id="mh-ris-status" style="font-size:11px;font-weight:500;color:#c4c7c5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">RIS 狀態檢查中</span>
+        </div>
+        <button id="mh-ris-inject-now" type="button" style="background:#e3e3e3;color:#131314;border:none;border-radius:999px;padding:2px 9px;cursor:pointer;font-size:11px;font-weight:600;flex-shrink:0;">注入 RIS</button>
+      </div>
       <div style="height:1px;background:#333537;width:100%;"></div>
       <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:#c4c7c5;font-size:11px;">
         <input id="mh-auto-check" type="checkbox" checked style="cursor:pointer;accent-color:#a8c7fa;">
         自動偵測剪貼簿直接寫入（多頁時比對病歷號）
+      </label>
+      <label id="mh-ris-auto-label" style="display:flex;align-items:center;gap:7px;cursor:pointer;color:#c4c7c5;font-size:11px;">
+        <input id="mh-ris-auto-check" type="checkbox" checked style="cursor:pointer;accent-color:#a8c7fa;">
+        <span id="mh-ris-auto-text">複製報告後自動注入 RIS（須核對病歷號）</span>
       </label>
       <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:#c4c7c5;font-size:11px;">
         <input id="mh-pid-check" type="checkbox" checked style="cursor:pointer;accent-color:#a8c7fa;">
@@ -561,13 +782,39 @@
     updateStatusBadge();
     refreshPagePidBanner();
 
+    const radiologistSel = document.getElementById('radiologist');
+    if (radiologistSel) {
+      radiologistSel.addEventListener('change', () => {
+        updateRisGateUi();
+        refreshRisStatus();
+      });
+    }
+    updateRisGateUi();
+
     ['patientId', 'patientName'].forEach((elId) => {
       const el = document.getElementById(elId);
       if (el) {
-        el.addEventListener('input', refreshPagePidBanner);
-        el.addEventListener('change', refreshPagePidBanner);
+        el.addEventListener('input', () => {
+          refreshPagePidBanner();
+          refreshRisStatus();
+        });
+        el.addEventListener('change', () => {
+          refreshPagePidBanner();
+          refreshRisStatus();
+        });
       }
     });
+
+    const risInjectBtn = document.getElementById('mh-ris-inject-now');
+    if (risInjectBtn) {
+      risInjectBtn.addEventListener('click', (event) => {
+        // Only a real user click may inject; page scripts cannot trigger RIS writes
+        if (!event.isTrusted) return;
+        const reportEl = document.getElementById('reportOutput');
+        const text = reportEl ? String(reportEl.value || '') : '';
+        triggerRisInject(text);
+      });
+    }
 
     document.getElementById('mh-confirm-apply').addEventListener('click', confirmPendingWrite);
 
@@ -681,10 +928,42 @@
     applyOrConfirmPayload(text, '已貼上並自動填入');
   }, true);
 
+  // Capture-phase listener on mammo.html's "Copy, Save & Close" button:
+  // Never blocks the page's own copy/save; injects into RIS only if validation succeeded.
+  document.addEventListener('click', (event) => {
+    // Only a real user click may inject; page scripts cannot trigger RIS writes
+    if (!event.isTrusted) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const btn = target.closest('button.btn-copy');
+    if (!btn || btn.disabled) return;
+    // Other radiologists' reports: stay completely silent, page copy/save untouched
+    if (!isRisAllowedRadiologist()) return;
+    const risAuto = document.getElementById('mh-ris-auto-check');
+    if (risAuto && !risAuto.checked) return;
+
+    setTimeout(() => {
+      const statusEl = document.getElementById('statusMsg');
+      if (statusEl && statusEl.classList.contains('error')) return;
+      const reportEl = document.getElementById('reportOutput');
+      const reportText = reportEl ? String(reportEl.value || '') : '';
+      if (!reportText.trim()) return;
+      triggerRisInject(reportText);
+    }, 60);
+  }, true);
+
   function init() {
     ensureDock();
     connectPort();
-    console.log('[MammoSoon] v1.1.0 ready');
+    refreshRisStatus();
+    window.addEventListener('focus', refreshRisStatus);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshRisStatus();
+    });
+    if (risPollTimer === null) {
+      risPollTimer = setInterval(refreshRisStatus, 5000);
+    }
+    console.log('[MammoSoon] v1.2.0 ready');
   }
 
   if (document.body) {

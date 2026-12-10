@@ -1,0 +1,6 @@
+{
+  "patientPath": "F0/JRootPane[0]/JLayeredPane[0]/JPanel[0]/JPanel[0]/CloseAndMaxTabbedPane[0]/ReportMainPanel[0]/JSplitPane[0]/ReportMainPanel$PatientBasicPanel[0]/PohaiTextField[2]",
+  "accessionPath": "F0/JRootPane[0]/JLayeredPane[0]/JPanel[0]/JPanel[0]/CloseAndMaxTabbedPane[0]/ReportMainPanel[0]/JSplitPane[0]/ReportMainPanel$PatientBasicPanel[0]/PohaiTextField[1]",
+  "reportPath": "F0/JRootPane[0]/JLayeredPane[0]/JPanel[0]/JPanel[0]/CloseAndMaxTabbedPane[0]/ReportMainPanel[0]/JSplitPane[0]/JPanel[0]/JPanel[0]/JSplitPane[0]/ReportMainPanel$ReportPanel[0]/JPanel[0]/JSplitPane[0]/JScrollPane[0]/JViewport[0]/PohaiUndoableTextArea[0]",
+  "examCaption": "Exam"
+}

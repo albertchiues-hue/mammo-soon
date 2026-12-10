@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""
+Inject Mammo Soon structured reports into the Pohai Java 1.4.2 RIS "Exam" box
+via RisBridgeAgent (loaded inside the RIS JVM).
+
+Safety & replacement rules:
+  * Patient ID (chart number) is strictly required and verified both when reading
+    the RIS state and atomically on the Swing EDT inside RisBridgeAgent right before
+    writing.
+  * When the RIS Exam box contains the default negative mammography boilerplate:
+      > No evident mass lesion, suspicious calcification, architectural distortion are identified.
+      > Small lymph nodes in the bilateral axilla, benign finding is considered.
+    those two lines and all text below them are replaced by the structured report,
+    keeping any header/clinical lines above them intact.
+  * If the Exam box is empty, it is filled directly.
+  * If the Exam box is non-empty and the two-line anchor is missing, nothing is
+    written automatically; the caller gets ANCHOR_NOT_FOUND (with hasLine1 and
+    existingLen) so the user can choose replace_from_line1 / replace_all / append.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+# v6: pinned editor, write-time text/accession compare-and-swap, cancellable EDT timeouts
+MIN_AGENT_VERSION = 6
+TARGET_CAPTION = "Exam"
+STATE_FILE = os.path.join(tempfile.gettempdir(), "infinitt_ris_bridge.json")
+
+_ANCHOR_LINE_1 = (
+    "no evident mass lesion, suspicious calcification, architectural distortion are identified."
+)
+_ANCHOR_LINE_2 = (
+    "small lymph nodes in the bilateral axilla, benign finding is considered."
+)
+
+_DEFAULT_SELECTORS: Dict[str, str] = {
+    "patientPath": "F0/JRootPane[0]/JLayeredPane[0]/JPanel[0]/JPanel[0]/CloseAndMaxTabbedPane[0]/ReportMainPanel[0]/JSplitPane[0]/ReportMainPanel$PatientBasicPanel[0]/PohaiTextField[2]",
+    "accessionPath": "F0/JRootPane[0]/JLayeredPane[0]/JPanel[0]/JPanel[0]/CloseAndMaxTabbedPane[0]/ReportMainPanel[0]/JSplitPane[0]/ReportMainPanel$PatientBasicPanel[0]/PohaiTextField[1]",
+    "reportPath": "F0/JRootPane[0]/JLayeredPane[0]/JPanel[0]/JPanel[0]/CloseAndMaxTabbedPane[0]/ReportMainPanel[0]/JSplitPane[0]/JPanel[0]/JPanel[0]/JSplitPane[0]/ReportMainPanel$ReportPanel[0]/JPanel[0]/JSplitPane[0]/JScrollPane[0]/JViewport[0]/PohaiUndoableTextArea[0]",
+    "examCaption": TARGET_CAPTION,
+}
+
+ERROR_MESSAGES: Dict[str, str] = {
+    "BRIDGE_NOT_RUNNING": "找不到 RIS 外掛連線，請確認 Java 報告系統 (RIS) 已開啟並已安裝橋接模組",
+    "AGENT_TOO_OLD": "RIS 外掛版本過舊，請重新安裝 Mammo Soon 右側橋接後重開 RIS",
+    "PID_REQUIRED": "網頁缺少病歷號，無法確認病人身分，已取消注入 RIS",
+    "IDS_REQUIRED": "網頁缺少病歷號，已取消注入 RIS",
+    "PATIENT_MISMATCH": "病歷號與 RIS 目前畫面不符，已取消注入",
+    "REPORT_EDITOR_NOT_FOUND": "找不到 RIS 的 Exam 輸入欄，請先在 RIS 開啟該筆報告",
+    "REPORT_EDITOR_NOT_EDITABLE": "RIS 的 Exam 欄目前無法編輯",
+    "ANCHOR_NOT_FOUND": "RIS Exam 欄已有內容，且未偵測到預設兩句陰性範本",
+    "READ_ONLY_MODE": "RIS 外掛為唯讀模式",
+    "EDT_TIMEOUT": "RIS 忙碌中沒有回應，未寫入，請再試一次",
+    "EDT_OUTCOME_UNKNOWN": "RIS 回應逾時，可能已寫入：請先在 RIS 確認 Exam 欄內容，勿直接重試",
+    "REPORT_CHANGED": "RIS Exam 欄內容在注入前已變動，已取消注入，請重新操作",
+    "REPORT_EDITOR_CHANGED": "RIS 畫面已切換（Exam 欄或報告分頁不同），已取消注入",
+    "ACCESSION_MISMATCH": "RIS 目前的檢查單號與核對時不同，已取消注入",
+    "MISSING_EXPECTED_TEXT": "RIS 外掛未收到核對內容，已取消注入",
+    "UNAUTHORIZED": "RIS 外掛連線驗證失敗，請重開 RIS",
+    "EMPTY_TEXT": "沒有可注入的報告內容",
+}
+
+
+@dataclass
+class InjectResult:
+    ok: bool
+    error: str = ""
+    message: str = ""
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "error": self.error,
+            "message": self.message,
+            "risPatientId": self.raw.get("actualPatientId", self.raw.get("patientId", "")),
+            "risAccession": self.raw.get("actualAccession", self.raw.get("accessionNo", "")),
+            "existingLen": self.raw.get("existingLen", 0),
+            "existingHash": self.raw.get("existingHash", ""),
+            "hasLine1": bool(self.raw.get("hasLine1", False)),
+            "hasBoilerplateAnchor": bool(self.raw.get("hasBoilerplateAnchor", False)),
+            "action": self.raw.get("action", ""),
+            "caption": self.raw.get("caption", ""),
+            "mode": self.raw.get("mode", ""),
+        }
+
+
+def normalize_pid(pid: Optional[str]) -> str:
+    """Match RisBridgeAgent.normalizePid: strip spaces/'-', uppercase, strip leading zeros on all-digit IDs."""
+    if not pid:
+        return ""
+    cleaned = "".join(ch for ch in str(pid).strip() if not ch.isspace() and ch != "-").upper()
+    if not cleaned:
+        return ""
+    if cleaned.isdigit():
+        return cleaned.lstrip("0") or "0"
+    return cleaned
+
+
+def _norm_boilerplate_line(line: str) -> str:
+    s = line.strip()
+    if s.startswith(">"):
+        s = s[1:].strip()
+    return " ".join(s.lower().split())
+
+
+def find_boilerplate_anchor(existing_text: str) -> Tuple[int, bool]:
+    """Locate the two-line mammography boilerplate anchor in existing_text.
+
+    Returns (line_index, matched_both_lines). If only Line 1 is present,
+    returns (line1_index, False). If neither is found, returns (-1, False).
+    """
+    normalized = (existing_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+
+    first_line1_idx = -1
+    for i, line in enumerate(lines):
+        if _norm_boilerplate_line(line) != _ANCHOR_LINE_1:
+            continue
+        if first_line1_idx < 0:
+            first_line1_idx = i
+        # Look for Line 2 as the next non-empty line (allow at most one blank line between)
+        limit = min(len(lines) - 1, i + 2)
+        for j in range(i + 1, limit + 1):
+            if lines[j].strip() == "":
+                continue
+            if _norm_boilerplate_line(lines[j]) == _ANCHOR_LINE_2:
+                return i, True
+            break
+
+    return first_line1_idx, False
+
+
+def replace_mammo_boilerplate(
+    existing_text: str, new_report: str
+) -> Tuple[Optional[str], str, int, bool]:
+    """Replace the two boilerplate lines and everything below them with new_report.
+
+    Returns (merged_text_or_None, status_or_action, anchor_idx, has_line1).
+    """
+    clean_new = (new_report or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not clean_new.strip():
+        return None, "EMPTY_TEXT", -1, False
+
+    norm_existing = (existing_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not norm_existing.strip():
+        return clean_new, "filled_empty", -1, False
+
+    idx, has_both = find_boilerplate_anchor(norm_existing)
+    if has_both:
+        lines = norm_existing.split("\n")
+        prefix = lines[:idx]
+        merged = ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
+        return merged, "replaced_boilerplate", idx, True
+
+    return None, "ANCHOR_NOT_FOUND", idx, (idx >= 0)
+
+
+def replace_from_line1(existing_text: str, new_report: str) -> Optional[str]:
+    """Replace from Line 1 of the boilerplate downward to the end of existing_text."""
+    clean_new = (new_report or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not clean_new.strip():
+        return None
+    norm_existing = (existing_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    idx, _ = find_boilerplate_anchor(norm_existing)
+    if idx < 0:
+        return None
+    prefix = norm_existing.split("\n")[:idx]
+    return ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
+
+
+def _selector_file_candidates() -> List[str]:
+    here = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    local_app = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    right_pc_dir = os.path.dirname(here)
+    cands = [
+        os.path.join(local_app, "MammoSoon", "ris_selectors.json"),
+        os.path.join(local_app, "MammoSoon-RisBridge", "ris_selectors.json"),
+        os.path.join(here, "ris_selectors.json"),
+        os.path.join(right_pc_dir, "ris_bridge", "ris_selectors.json"),
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cands.insert(2, os.path.join(meipass, "ris_selectors.json"))
+    return cands
+
+
+def load_selectors() -> Dict[str, str]:
+    """Return default selectors overridden by the first valid ris_selectors.json found."""
+    out = dict(_DEFAULT_SELECTORS)
+    for path in _selector_file_candidates():
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            for k in out:
+                v = data.get(k)
+                if isinstance(v, str) and v.strip():
+                    out[k] = v.strip()
+        break
+    return out
+
+
+def _request(cmd: str, timeout: float = 4.0, **params: Any) -> Dict[str, Any]:
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        st = json.load(f)
+    payload: Dict[str, Any] = {"cmd": cmd, "token": st["token"]}
+    payload.update({k: v for k, v in params.items() if v is not None})
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with socket.create_connection(("127.0.0.1", int(st["port"])), timeout=timeout) as s:
+        s.settimeout(timeout)
+        s.sendall(line)
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8"))
+
+
+def _fail(code: str, raw: Optional[Dict[str, Any]] = None, extra: str = "") -> InjectResult:
+    msg = ERROR_MESSAGES.get(code.split(":")[0], code)
+    if extra:
+        msg = f"{msg}（{extra}）"
+    return InjectResult(ok=False, error=code, message=msg, raw=raw or {})
+
+
+def _find_exam_path_via_inspect(exam_caption: str) -> Optional[str]:
+    """Fallback to inspect(mask=False) to locate an editable multiline component by caption."""
+    try:
+        insp = _request("inspect", timeout=3.0, mask=False)
+    except Exception:
+        return None
+    if not insp.get("ok"):
+        return None
+    comps = insp.get("components") or []
+    kw = (exam_caption or TARGET_CAPTION).strip().lower()
+    fallback_path: Optional[str] = None
+    for c in comps:
+        if not isinstance(c, dict):
+            continue
+        if not c.get("editable") or not c.get("isTextInput"):
+            continue
+        cls_name = str(c.get("class") or "")
+        # Skip single-line text fields
+        if "TextField" in cls_name:
+            continue
+        cap = str(c.get("caption") or "").strip().lower()
+        path = str(c.get("path") or "").strip()
+        if not path:
+            continue
+        if cap == kw:
+            return path
+        if fallback_path is None and kw in cap:
+            fallback_path = path
+    return fallback_path
+
+
+def _read_exam_state(sel: Dict[str, str]) -> Tuple[Dict[str, Any], str]:
+    """Read current RIS patient ID, accession, and Exam editor text."""
+    report_path = sel.get("reportPath") or ""
+    resp = _request(
+        "read_report",
+        timeout=3.0,
+        patientPath=sel.get("patientPath"),
+        accessionPath=sel.get("accessionPath"),
+        reportPath=report_path,
+    )
+    if resp.get("ok") and not resp.get("reportFound"):
+        discovered = _find_exam_path_via_inspect(sel.get("examCaption") or TARGET_CAPTION)
+        if discovered:
+            report_path = discovered
+            resp = _request(
+                "read_report",
+                timeout=3.0,
+                patientPath=sel.get("patientPath"),
+                accessionPath=sel.get("accessionPath"),
+                reportPath=report_path,
+            )
+    resolved_path = str(resp.get("reportPath") or report_path or "")
+    return resp, resolved_path
+
+
+def read_ris_state() -> Dict[str, Any]:
+    """Query current RIS connection status, Patient ID, and boilerplate status."""
+    try:
+        ping = _request("ping", timeout=1.5)
+    except Exception:
+        return {
+            "ok": False,
+            "bridgeRunning": False,
+            "agentVersion": 0,
+            "patientId": "",
+            "accessionNo": "",
+            "reportFound": False,
+            "reportLen": 0,
+            "hasBoilerplateAnchor": False,
+            "hasLine1": False,
+            "error": "BRIDGE_NOT_RUNNING",
+            "message": ERROR_MESSAGES["BRIDGE_NOT_RUNNING"],
+        }
+    if not ping.get("ok"):
+        code = str(ping.get("error") or "BRIDGE_NOT_RUNNING")
+        return {
+            "ok": False,
+            "bridgeRunning": False,
+            "agentVersion": int(ping.get("agentVersion") or 0),
+            "patientId": "",
+            "accessionNo": "",
+            "reportFound": False,
+            "reportLen": 0,
+            "hasBoilerplateAnchor": False,
+            "hasLine1": False,
+            "error": code,
+            "message": ERROR_MESSAGES.get(code, code),
+        }
+    agent_ver = int(ping.get("agentVersion") or 0)
+    if agent_ver < MIN_AGENT_VERSION:
+        return {
+            "ok": False,
+            "bridgeRunning": True,
+            "agentVersion": agent_ver,
+            "patientId": "",
+            "accessionNo": "",
+            "reportFound": False,
+            "reportLen": 0,
+            "hasBoilerplateAnchor": False,
+            "hasLine1": False,
+            "error": "AGENT_TOO_OLD",
+            "message": ERROR_MESSAGES["AGENT_TOO_OLD"],
+        }
+
+    sel = load_selectors()
+    try:
+        state, _ = _read_exam_state(sel)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "bridgeRunning": False,
+            "agentVersion": agent_ver,
+            "patientId": "",
+            "accessionNo": "",
+            "reportFound": False,
+            "reportLen": 0,
+            "hasBoilerplateAnchor": False,
+            "hasLine1": False,
+            "error": "BRIDGE_NOT_RUNNING",
+            "message": f"{ERROR_MESSAGES['BRIDGE_NOT_RUNNING']}（{exc}）",
+        }
+
+    if not state.get("ok"):
+        code = str(state.get("error") or "UNKNOWN")
+        return {
+            "ok": False,
+            "bridgeRunning": True,
+            "agentVersion": agent_ver,
+            "patientId": "",
+            "accessionNo": "",
+            "reportFound": False,
+            "reportLen": 0,
+            "hasBoilerplateAnchor": False,
+            "hasLine1": False,
+            "error": code,
+            "message": ERROR_MESSAGES.get(code, code),
+        }
+
+    rep_text = str(state.get("reportText") or state.get("text") or "")
+    idx, has_both = find_boilerplate_anchor(rep_text)
+    return {
+        "ok": True,
+        "bridgeRunning": True,
+        "agentVersion": agent_ver,
+        "patientId": str(state.get("patientId") or "").strip(),
+        "accessionNo": str(state.get("accessionNo") or "").strip(),
+        "reportFound": bool(state.get("reportFound")),
+        "reportLen": len(rep_text),
+        "hasBoilerplateAnchor": has_both,
+        "hasLine1": idx >= 0,
+        "error": "",
+        "message": "RIS 連線正常",
+    }
+
+
+def report_text_hash(text: str) -> str:
+    """Stable fingerprint of Exam text, used to bind a user's overwrite approval to it."""
+    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def inject_mammo_report(
+    text: str,
+    expected_patient_id: str,
+    mode: str = "mammo_replace",
+    expected_accession: Optional[str] = None,
+    expected_existing_hash: Optional[str] = None,
+) -> InjectResult:
+    """Inject structured mammo report into RIS Exam box after verifying Patient ID.
+
+    The write is pinned to what was verified: the agent re-checks, on the Swing thread
+    immediately before mutating, that the same editor still holds exactly the text read
+    here and that the accession is unchanged. ``expected_accession`` and
+    ``expected_existing_hash`` (from an earlier ``ANCHOR_NOT_FOUND`` reply) bind a user's
+    overwrite/append approval to the exam and contents they were shown.
+
+    Modes:
+      - ``mammo_replace`` (default): replace the 2 boilerplate lines and all text below them,
+        or fill directly if Exam box is empty; fails with ``ANCHOR_NOT_FOUND`` otherwise.
+      - ``replace_from_line1``: replace from Line 1 downward.
+      - ``replace_all``: overwrite entire Exam box.
+      - ``append``: append to end of Exam box.
+    """
+    clean_new = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not clean_new.strip():
+        return _fail("EMPTY_TEXT")
+
+    pid = (expected_patient_id or "").strip()
+    if not pid:
+        return _fail("PID_REQUIRED")
+
+    if mode not in ("mammo_replace", "replace_from_line1", "replace_all", "append"):
+        mode = "mammo_replace"
+
+    try:
+        ping = _request("ping", timeout=2.0)
+    except Exception:
+        return _fail("BRIDGE_NOT_RUNNING")
+    if not ping.get("ok"):
+        return _fail(str(ping.get("error") or "BRIDGE_NOT_RUNNING"), ping)
+    if int(ping.get("agentVersion") or 0) < MIN_AGENT_VERSION:
+        return _fail("AGENT_TOO_OLD", ping)
+
+    sel = load_selectors()
+    try:
+        state, resolved_report_path = _read_exam_state(sel)
+    except Exception as exc:
+        return _fail("BRIDGE_NOT_RUNNING", extra=str(exc))
+
+    if not state.get("ok"):
+        code = str(state.get("error") or "BRIDGE_NOT_RUNNING")
+        return _fail(code, state)
+
+    actual_pid = str(state.get("patientId") or "").strip()
+    if not normalize_pid(actual_pid) or normalize_pid(pid) != normalize_pid(actual_pid):
+        return _fail(
+            "PATIENT_MISMATCH",
+            {"actualPatientId": actual_pid, "actualAccession": state.get("accessionNo", "")},
+            extra=f"網頁 {pid} / RIS {actual_pid or '空白'}",
+        )
+
+    if not state.get("reportFound") or not resolved_report_path:
+        return _fail("REPORT_EDITOR_NOT_FOUND", state)
+
+    existing_text = str(state.get("reportText") or state.get("text") or "")
+    existing_hash = report_text_hash(existing_text)
+    actual_acc = str(state.get("accessionNo") or "").strip()
+    # A confirmed retry must still target the exam and contents the user approved
+    write_acc = (expected_accession or "").strip() or actual_acc
+    if expected_accession and actual_acc and expected_accession.strip().upper() != actual_acc.upper():
+        return _fail(
+            "ACCESSION_MISMATCH",
+            {"actualPatientId": actual_pid, "actualAccession": actual_acc},
+            extra=f"核對時 {expected_accession.strip()} / RIS {actual_acc}",
+        )
+    if expected_existing_hash and expected_existing_hash != existing_hash:
+        return _fail(
+            "REPORT_CHANGED",
+            {"actualPatientId": actual_pid, "actualAccession": actual_acc, "existingLen": len(existing_text)},
+        )
+    action = ""
+    ris_mode = "replace_all"
+    final_text = clean_new
+
+    if mode == "mammo_replace":
+        merged, status, _idx, has_line1 = replace_mammo_boilerplate(existing_text, clean_new)
+        if merged is None:
+            return _fail(
+                status,
+                {
+                    "actualPatientId": actual_pid,
+                    "actualAccession": actual_acc,
+                    "existingLen": len(existing_text),
+                    "existingHash": existing_hash,
+                    "hasLine1": has_line1,
+                    "hasBoilerplateAnchor": False,
+                },
+                extra=f"{len(existing_text)} 字",
+            )
+        final_text = merged
+        action = status
+        ris_mode = "replace_all"
+    elif mode == "replace_from_line1":
+        merged = replace_from_line1(existing_text, clean_new)
+        if merged is None:
+            return _fail(
+                "ANCHOR_NOT_FOUND",
+                {
+                    "actualPatientId": actual_pid,
+                    "actualAccession": actual_acc,
+                    "existingLen": len(existing_text),
+                    "existingHash": existing_hash,
+                    "hasLine1": False,
+                    "hasBoilerplateAnchor": False,
+                },
+                extra=f"{len(existing_text)} 字",
+            )
+        final_text = merged
+        action = "replaced_from_line1"
+        ris_mode = "replace_all"
+    elif mode == "replace_all":
+        final_text = clean_new
+        action = "replaced_all"
+        ris_mode = "replace_all"
+    else:  # append
+        final_text = clean_new
+        action = "appended"
+        ris_mode = "append"
+
+    try:
+        resp = _request(
+            "insert_text",
+            text=final_text,
+            mode=ris_mode,
+            confirmReplaceAll=(ris_mode == "replace_all"),
+            patientPath=sel.get("patientPath"),
+            accessionPath=sel.get("accessionPath"),
+            reportPath=resolved_report_path,
+            targetCaption=sel.get("examCaption") or TARGET_CAPTION,
+            expectedPatientId=pid,
+            expectedAccession=write_acc or None,
+            # Agent compares this with the editor on the Swing thread right before writing
+            expectedText=existing_text,
+            requireExpectedText=True,
+            requireIds=False,
+        )
+    except Exception as exc:
+        return _fail("BRIDGE_NOT_RUNNING", extra=str(exc))
+
+    if resp.get("ok"):
+        resp_copy = dict(resp)
+        resp_copy["action"] = action
+        resp_copy["existingLen"] = len(existing_text)
+        return InjectResult(
+            ok=True,
+            message="已注入 RIS Exam 欄，請在 RIS 確認後自行存檔／送出",
+            raw=resp_copy,
+        )
+
+    code = str(resp.get("error") or "UNKNOWN")
+    extra = ""
+    if code == "PATIENT_MISMATCH":
+        extra = f"網頁 {pid} / RIS {resp.get('actualPatientId') or '空白'}"
+    elif code == "REPORT_NOT_EMPTY":
+        extra = f"{resp.get('existingLen', 0)} 字"
+    elif code == "ACCESSION_MISMATCH":
+        extra = f"核對時 {write_acc} / RIS {resp.get('actualAccession') or '空白'}"
+    return _fail(code, resp, extra)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="測試或注入 Mammo 報告到 RIS Exam 欄（需核對病歷號）")
+    ap.add_argument("--state", action="store_true", help="讀取 RIS 連線與病歷號狀態")
+    ap.add_argument("--pid", default="", help="預期病歷號")
+    ap.add_argument(
+        "--mode",
+        default="mammo_replace",
+        choices=("mammo_replace", "replace_from_line1", "replace_all", "append"),
+    )
+    ap.add_argument("text", nargs="?", default="")
+    args = ap.parse_args()
+    if args.state:
+        print(json.dumps(read_ris_state(), ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(inject_mammo_report(args.text, args.pid, args.mode).to_dict(), ensure_ascii=False, indent=2))
