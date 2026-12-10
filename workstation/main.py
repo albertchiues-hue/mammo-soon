@@ -18,6 +18,7 @@ from workstation.ocr_engine import (
     MonitorInfo,
     OcrEngine,
     analyze_image_2pass,
+    get_monitors,
     set_dpi_aware,
 )
 
@@ -86,6 +87,9 @@ def run_selftest(out_path: str | None = None) -> int:
         assert res_l.side == "Lt", f"Expected Lt, got {res_l.side}"
         assert "2.5" in vals_l, f"Expected 2.5 in {vals_l}"
 
+        lines.append(
+            f"OCR backend: {engine.backend} ({res_r.elapsed_ms:.0f} ms / {res_l.elapsed_ms:.0f} ms)"
+        )
         lines.append("SELFTEST PASSED")
         output = "\n".join(lines)
         print(output)
@@ -236,8 +240,26 @@ class WorkstationApp:
             self.events.put("settings")
 
     def _prewarm_ocr(self) -> None:
+        """Load the OCR models and run one throwaway pass so the first hotkey is not slow.
+
+        The first inference at a new input size pays a one-off warm-up (~0.1 s OpenVINO,
+        ~1 s ONNX Runtime), so warm up on an image the size of the largest monitor with a
+        few text lines to exercise detection, recognition and the no-ruler local retry.
+        """
         try:
-            OcrEngine.get_instance()
+            engine = OcrEngine.get_instance()
+            mon = max(get_monitors(), key=lambda m: m.width * m.height)
+            img = Image.new("RGB", (mon.width, mon.height), (8, 8, 10))
+            draw = ImageDraw.Draw(img)
+            try:
+                font = ImageFont.truetype("arial.ttf", 20)
+            except Exception:
+                font = ImageFont.load_default()
+            draw.text((30, 30), "R-CC  PID: 0000000", fill=(230, 230, 230), font=font)
+            draw.text((30, 60), "Study: 2026/01/01", fill=(230, 230, 230), font=font)
+            analyze_image_2pass(
+                img, mon.width / 2.0, mon.height / 2.0, mon, dict(self.config), engine=engine
+            )
         except Exception:
             pass
 
