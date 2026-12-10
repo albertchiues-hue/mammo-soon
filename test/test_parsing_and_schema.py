@@ -16,6 +16,8 @@ from workstation.ocr_engine import (
     OcrBox,
     OcrEngine,
     _convert_to_cm,
+    _ocr_detect_once,
+    _ocr_local_retry,
     analyze_image_2pass,
     parse_laterality_from_boxes,
     parse_measurements_from_boxes,
@@ -480,10 +482,44 @@ def test_detect_once_recovers_small_dim_ruler_near_cursor(size: int, gray: int) 
     assert [m.value_cm for m in res.measurements] == ["4.8"]
 
 
+def test_local_retry_skips_text_the_main_pass_already_read() -> None:
+    """The no-ruler retry only recognises lines the main pass missed (keeps the retry cheap)."""
+    import numpy as np
+
+    w, h = 2048, 2560
+    img = Image.new("RGB", (w, h), (8, 8, 10))
+    ImageDraw.Draw(img).text(
+        (770, 700), "PID: 0291880", fill=(225, 225, 225), font=ImageFont.truetype("arial.ttf", 22)
+    )
+    full = np.asarray(img)
+    cfg = load_config()
+    engine = OcrEngine.get_instance()
+
+    main_boxes = _ocr_detect_once(full, engine, int(cfg["det_max_dim"]))
+    assert any("0291880" in b.text for b in main_boxes)
+    assert _ocr_local_retry(full, 800.0, 700.0, cfg, engine, main_boxes) == []
+    fresh = _ocr_local_retry(full, 800.0, 700.0, cfg, engine, [])
+    assert any("0291880" in b.text and b.source_pass == "local" for b in fresh)
+
+
+def test_fast_det_preprocess_matches_rapidocr() -> None:
+    """The cv2 blob det normalisation must be numerically identical to RapidOCR's own."""
+    import numpy as np
+    from rapidocr_onnxruntime.ch_ppocr_det.utils import DetPreProcess
+
+    det = OcrEngine.get_instance()._stage(OcrEngine.get_instance()._ocr, "text_det", "text_detector")
+    img = np.random.default_rng(3).integers(0, 256, (1600, 1280, 3), dtype=np.uint8)
+    ours = det.get_preprocess(1600)(img)
+    ref = DetPreProcess(det.limit_side_len, det.limit_type, det.mean, det.std)(img)
+    assert ours.shape == ref.shape and ours.dtype == np.float32
+    assert np.allclose(ours, ref, atol=1e-5)
+
+
 def test_default_config_uses_detect_once(tmp_path: Path) -> None:
     cfg = load_config(tmp_path / "missing.json")
     assert cfg["ocr_mode"] == "detect_once"
     assert cfg["det_max_dim"] == 1600
+    assert cfg["retry_crop_size"] == 640 and cfg["retry_upscale"] == 1.5
 
 
 def test_study_date_and_pid_parsing() -> None:

@@ -25,6 +25,7 @@ Set-Location $RootDir
     --paths $RootDir `
     --collect-all rapidocr_onnxruntime `
     --collect-binaries onnxruntime `
+    --collect-all openvino `
     --hidden-import pystray._win32 `
     --hidden-import pynput.keyboard._win32 `
     --hidden-import pynput.mouse._win32 `
@@ -52,6 +53,21 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+# OpenVINO only needs its core, the CPU plugin and the ONNX frontend here: drop the GPU / NPU
+# plugins, the other model-format frontends and link libraries (~170 MB of the package).
+$OvLibs = Join-Path $DistDir "MammoSoon\_internal\openvino\libs"
+if (Test-Path $OvLibs) {
+    $OvUnused = @(
+        "openvino_intel_npu_*", "openvino_intel_gpu_plugin.dll",
+        "openvino_tensorflow_frontend.dll", "openvino_tensorflow_lite_frontend.dll",
+        "openvino_pytorch_frontend.dll", "openvino_paddle_frontend.dll",
+        "openvino_jax_frontend.dll", "openvino_gguf_frontend.dll", "cache.json", "*.lib"
+    )
+    foreach ($pattern in $OvUnused) {
+        Get-ChildItem -Path $OvLibs -Filter $pattern -File | Remove-Item -Force
+    }
+}
+
 $OutExe = Join-Path $DistDir "MammoSoon\MammoSoon.exe"
 $SelftestOut = Join-Path $DistDir "MammoSoon\selftest_result.txt"
 if (Test-Path $SelftestOut) { Remove-Item $SelftestOut -Force }
@@ -64,4 +80,9 @@ if ($proc.ExitCode -ne 0) {
 }
 
 Get-Content $SelftestOut
+# The packaged OCR silently falls back to ONNX Runtime (~2-3x slower) if OpenVINO fails to load
+if ((Test-Path $OvLibs) -and -not (Select-String -Path $SelftestOut -SimpleMatch "OCR backend: openvino" -Quiet)) {
+    Write-Error "Packaged exe did not load the OpenVINO OCR backend"
+    exit 1
+}
 Write-Output "Build & selftest succeeded: $OutExe"
