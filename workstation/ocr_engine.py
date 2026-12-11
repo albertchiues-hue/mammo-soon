@@ -155,6 +155,8 @@ class CaptureResult:
     ocr_mode: str = ""
     ocr_backend: str = ""
     elapsed_ms: float = 0.0
+    # Screen grab time before OCR started (0 when analysing a supplied image)
+    capture_ms: float = 0.0
 
 
 def set_dpi_aware() -> None:
@@ -866,6 +868,10 @@ class _OpenVinoSession:
     On Intel CPUs OpenVINO runs the PP-OCR det model ~3-4x and the rec model ~1.5x faster
     than ONNX Runtime with numerically identical output. Everything except inference
     (character list lookup, etc.) is delegated to the original ORT session object.
+
+    Precision is pinned to f32: on CPUs with AVX-512 BF16 / AMX (Xeon, Zen 4/5) OpenVINO
+    otherwise defaults to bf16, which shifts the rec output by ~0.03 so the ORT match check
+    rejected the swap and the engine silently fell back to the ~3x slower ORT path.
     """
 
     def __init__(self, core: Any, ort_session: Any) -> None:
@@ -873,7 +879,11 @@ class _OpenVinoSession:
         if not model_path:
             raise RuntimeError("ONNX model path unavailable")
         self._ort = ort_session
-        compiled = core.compile_model(str(model_path), "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+        compiled = core.compile_model(
+            str(model_path),
+            "CPU",
+            {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": "f32"},
+        )
         self._request = compiled.create_infer_request()
 
     def __call__(self, input_content: np.ndarray) -> list[np.ndarray]:
@@ -1063,10 +1073,31 @@ def _transform_boxes(
     return transformed
 
 
-def _grab_pil(region: dict[str, int]) -> Image.Image:
+def _grab_rgb(region: dict[str, int]) -> np.ndarray:
+    """Grab a screen region as a contiguous HxWx3 uint8 RGB array.
+
+    One cv2 pass straight from mss's BGRA buffer (~1 ms on 3MP) instead of PIL frombytes plus
+    np.asarray (~10 ms on 3MP, more on 5MP). The GDI grab itself is unchanged.
+    """
     with mss.mss() as sct:
         shot = sct.grab(region)
-        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        bgra = np.frombuffer(shot.raw, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB)
+
+
+def _grab_pil(region: dict[str, int]) -> Image.Image:
+    return Image.fromarray(_grab_rgb(region))
+
+
+def _image_size(img: Image.Image | np.ndarray) -> tuple[int, int]:
+    """(width, height) of a PIL image or an HxWxC array."""
+    if isinstance(img, np.ndarray):
+        return int(img.shape[1]), int(img.shape[0])
+    return img.size
+
+
+def _as_pil(img: Image.Image | np.ndarray) -> Image.Image:
+    return Image.fromarray(img) if isinstance(img, np.ndarray) else img
 
 
 def _build_annotated_preview(
@@ -1284,7 +1315,7 @@ def _ocr_local_crop(
 
 def _finalize_capture(
     all_boxes: list[OcrBox],
-    monitor_img: Image.Image,
+    monitor_img: Image.Image | np.ndarray,
     cursor_x: float,
     cursor_y: float,
     monitor: MonitorInfo,
@@ -1292,7 +1323,7 @@ def _finalize_capture(
     include_preview: bool,
 ) -> CaptureResult:
     """Parse laterality, rulers, study date and chart number out of the final OCR boxes."""
-    w, h = monitor_img.size
+    w, h = _image_size(monitor_img)
     lat_match = parse_laterality_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
     side = lat_match.side
     side_source = lat_match.source
@@ -1332,7 +1363,7 @@ def _finalize_capture(
     preview = None
     if include_preview:
         preview = _build_annotated_preview(
-            monitor_img, all_boxes, lat_boxes, meas_boxes, cursor_x, cursor_y
+            _as_pil(monitor_img), all_boxes, lat_boxes, meas_boxes, cursor_x, cursor_y
         )
 
     return CaptureResult(
@@ -1353,7 +1384,7 @@ def _finalize_capture(
 
 
 def analyze_image_2pass(
-    monitor_img: Image.Image,
+    monitor_img: Image.Image | np.ndarray,
     cursor_x: float,
     cursor_y: float,
     monitor: MonitorInfo,
@@ -1367,18 +1398,22 @@ def analyze_image_2pass(
       - "detect_once" (default): one detection on a downscaled monitor + native-res recognition.
       - "legacy_2pass": the original local-crop + full-monitor (+ viewport) passes.
     The name is kept for backwards compatibility with callers and the packaged selftest.
+    monitor_img is a PIL image or an HxWx3 uint8 RGB array (as _grab_rgb returns).
     """
     ocr = engine or OcrEngine.get_instance()
     mode = str(config.get("ocr_mode", OCR_MODE_DETECT_ONCE))
     t0 = time.perf_counter()
     if mode == OCR_MODE_LEGACY:
         res = _analyze_legacy_passes(
-            monitor_img, cursor_x, cursor_y, monitor, config, ocr, include_preview
+            _as_pil(monitor_img), cursor_x, cursor_y, monitor, config, ocr, include_preview
         )
     else:
         mode = OCR_MODE_DETECT_ONCE
-        rgb = monitor_img if monitor_img.mode == "RGB" else monitor_img.convert("RGB")
-        full = np.ascontiguousarray(np.asarray(rgb))
+        if isinstance(monitor_img, np.ndarray):
+            full = np.ascontiguousarray(monitor_img)
+        else:
+            rgb = monitor_img if monitor_img.mode == "RGB" else monitor_img.convert("RGB")
+            full = np.ascontiguousarray(np.asarray(rgb))
         boxes = _ocr_detect_once(full, ocr, int(config.get("det_max_dim", 1600)))
         res = _finalize_capture(
             boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
@@ -1492,14 +1527,18 @@ def analyze_at_cursor(
         if mon is None:
             return CaptureResult(side=None, side_source="找不到螢幕", error="No monitor detected")
 
-        mon_img = _grab_pil(
+        t0 = time.perf_counter()
+        mon_img = _grab_rgb(
             {"left": mon.left, "top": mon.top, "width": mon.width, "height": mon.height}
         )
+        capture_ms = (time.perf_counter() - t0) * 1000.0
         rel_x = float(max(0, min(mon.width - 1, mx - mon.left)))
         rel_y = float(max(0, min(mon.height - 1, my - mon.top)))
-        return analyze_image_2pass(
+        res = analyze_image_2pass(
             mon_img, rel_x, rel_y, mon, config, include_preview=include_preview
         )
+        res.capture_ms = capture_ms
+        return res
     except Exception as exc:
         return CaptureResult(side=None, side_source="擷取失敗", error=str(exc))
 
