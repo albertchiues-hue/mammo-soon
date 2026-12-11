@@ -446,7 +446,7 @@ class CalibrateDialog(QDialog):
             self._preview_lbl.setText(f"無法產生預覽：{res.error or '未知錯誤'}")
 
         lines = [
-            f"OCR 模式: {res.ocr_mode or '-'} ({res.ocr_backend or '-'}) · OCR 耗時 {res.elapsed_ms:.0f} ms",
+            f"OCR 模式: {res.ocr_mode or '-'} ({res.ocr_backend or '-'}) · 擷取 {res.capture_ms:.0f} ms · OCR 耗時 {res.elapsed_ms:.0f} ms",
             f"游標螢幕座標: ({mx}, {my})",
             f"相對螢幕座標: ({int(res.cursor_rel_x)}, {int(res.cursor_rel_y)})",
             f"判讀側別: {res.side or '未知'}",

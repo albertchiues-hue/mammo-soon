@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from workstation import ocr_engine
 from workstation.config import DEFAULT_CONFIG, HOTKEY_CHOICES, load_config
 from workstation.main import parse_hotkey_win32
 from workstation.ocr_engine import (
@@ -427,6 +430,62 @@ def test_detect_once_5mp_small_text_reads_header_and_rulers() -> None:
     res_l = analyze_image_2pass(img, 1500.0, 650.0, mon, cfg, engine=engine)
     assert res_l.side == "Lt"
     assert [m.value_cm for m in res_l.measurements] == ["2.5"]
+
+
+@pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
+def test_array_input_matches_pil_input(ocr_mode: str) -> None:
+    """analyze_at_cursor now passes the grabbed RGB array straight in; results must not change."""
+    img = _make_5mp_4up_screen()
+    arr = np.asarray(img).copy()
+    mon = MonitorInfo(index=1, left=0, top=0, width=2048, height=2560)
+    cfg = dict(load_config(), ocr_mode=ocr_mode)
+    engine = OcrEngine.get_instance()
+
+    res_pil = analyze_image_2pass(img, 800.0, 1890.0, mon, cfg, engine=engine, include_preview=True)
+    res_arr = analyze_image_2pass(arr, 800.0, 1890.0, mon, cfg, engine=engine, include_preview=True)
+    assert [b.text for b in res_arr.all_boxes] == [b.text for b in res_pil.all_boxes]
+    assert [m.value_cm for m in res_arr.measurements] == [m.value_cm for m in res_pil.measurements]
+    assert (res_arr.side, res_arr.study_date) == (res_pil.side, res_pil.study_date)
+    assert res_arr.preview_image is not None and res_arr.preview_image.size == res_pil.preview_image.size
+
+
+def test_grab_rgb_converts_bgra_to_rgb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """mss returns BGRA; _grab_rgb must hand OCR a contiguous RGB array with the right channel order."""
+    w, h = 3, 2
+    bgra = np.zeros((h, w, 4), dtype=np.uint8)
+    bgra[..., 0], bgra[..., 1], bgra[..., 2], bgra[..., 3] = 10, 20, 30, 255  # B, G, R, X
+
+    class _Shot:
+        width, height = w, h
+        raw = bytearray(bgra.tobytes())
+
+    class _Sct:
+        def __enter__(self) -> "_Sct":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def grab(self, region: dict[str, int]) -> _Shot:
+            return _Shot()
+
+    monkeypatch.setattr(ocr_engine.mss, "mss", _Sct)
+    out = ocr_engine._grab_rgb({"left": 0, "top": 0, "width": w, "height": h})
+    assert out.shape == (h, w, 3) and out.dtype == np.uint8 and out.flags["C_CONTIGUOUS"]
+    assert out[0, 0].tolist() == [30, 20, 10]
+    assert ocr_engine._grab_pil({"left": 0, "top": 0, "width": w, "height": h}).getpixel((0, 0)) == (30, 20, 10)
+
+
+def test_openvino_backend_engages_when_installed() -> None:
+    """With OpenVINO installed the engine must use it, not silently fall back to ONNX Runtime.
+
+    Regression: on AVX-512 BF16 / AMX CPUs (Xeon, Ryzen 9000) OpenVINO defaulted to bf16, the
+    rec output drifted ~0.03 from ORT and the match check refused the ~3x faster backend.
+    """
+    pytest.importorskip("openvino")
+    if os.environ.get("MAMMO_OCR_BACKEND", "").strip().lower() == "onnxruntime":
+        pytest.skip("ONNX Runtime forced by MAMMO_OCR_BACKEND")
+    assert OcrEngine.get_instance().backend == "openvino"
 
 
 @pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
