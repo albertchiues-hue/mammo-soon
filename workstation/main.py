@@ -13,6 +13,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from workstation import __version__
 from workstation.config import load_config
 from workstation.ocr_engine import (
     MonitorInfo,
@@ -32,7 +33,7 @@ def get_cursor_pos() -> tuple[int, int]:
 
 def run_selftest(out_path: str | None = None) -> int:
     """Run an offline end-to-end synthetic 5MP 4-up mammogram OCR verification."""
-    lines: list[str] = []
+    lines: list[str] = [f"Mammo Soon v{__version__}"]
     try:
         set_dpi_aware()
         img = Image.new("RGB", (1400, 1750), (12, 12, 16))
@@ -210,7 +211,7 @@ class WorkstationApp:
         self._mouse_listener = None
 
         self._tray = QSystemTrayIcon(_create_tray_qicon(), self.qt_app)
-        self._tray.setToolTip(f"乳攝結構化小工具 ({self.config.get('hotkey', 'Ctrl+S')})")
+        self._tray.setToolTip(f"乳攝結構化小工具 v{__version__} ({self.config.get('hotkey', 'Ctrl+S')})")
         menu = QMenu()
         act_open = QAction("立即開啟輸入視窗", menu)
         act_open.triggered.connect(lambda: self.events.put("trigger"))
@@ -348,7 +349,7 @@ class WorkstationApp:
         self.config = dict(new_cfg)
         self._bind_listeners()
         self.popup.apply_config(self.config)
-        self._tray.setToolTip(f"乳攝結構化小工具 ({self.config.get('hotkey', 'Ctrl+S')})")
+        self._tray.setToolTip(f"乳攝結構化小工具 v{__version__} ({self.config.get('hotkey', 'Ctrl+S')})")
 
     def _shutdown(self) -> None:
         self._poll_timer.stop()

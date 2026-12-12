@@ -40,7 +40,7 @@ from bridge import ris_bridge_setup
 
 
 APP_NAME = "Mammo Soon RIS Bridge"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 RUN_VALUE_NAME = "MammoSoonRisBridge"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MammoSoonRisBridge"
 NATIVE_HOST_NAME = "com.pohai.mammo_soon_bridge"
