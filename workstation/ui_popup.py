@@ -94,6 +94,8 @@ class PopupWindow(QWidget):
         self._side_source: str = "待機中"
         self._measurements: list[MeasurementCandidate] = []
         self._pid_user_edited: bool = False
+        self._ocr_pending = False
+        self._pid_detected = False
         self._queue: list[dict[str, Any]] = []
         self._last_cursor_phys: tuple[int, int] = (200, 200)
         self._capture_seq: int = 0
@@ -581,6 +583,8 @@ class PopupWindow(QWidget):
         self._other_pid_menu.clear()
         self._other_pid_btn.hide()
         self._pid_user_edited = False
+        self._ocr_pending = True
+        self._pid_detected = False
         self._date_field.setText("")
         self._pid_field.setText("")
         self._update_pid_badge("")
@@ -605,6 +609,8 @@ class PopupWindow(QWidget):
     def _apply_capture_result(self, seq: int, res: CaptureResult) -> None:
         if seq != self._capture_seq:
             return
+        self._ocr_pending = False
+        self._pid_detected = bool(res.pid_candidates)
         if res.error:
             self._set_side_banner(res.side, res.side_source)
             self._set_footer_status("OCR 警示", "warning")
@@ -928,7 +934,12 @@ class PopupWindow(QWidget):
                 return
             findings_to_send.append(cur)
 
-        typed_pid = self._pid_field.text()
+        typed_pid = self._pid_field.text().strip()
+        # A blank PID bypasses the single-tab mismatch check in the extension.
+        if not typed_pid and (self._ocr_pending or self._pid_detected):
+            self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
+            self._pid_field.edit.setFocus()
+            return
         # The extension treats every transmitted PID as eligible for automatic tab matching.
         payload = encode_payload(
             findings_to_send,

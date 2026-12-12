@@ -519,6 +519,24 @@ def test_pid_candidates_prefer_cursor_viewport(ocr_mode: str) -> None:
     assert res_ll.viewport_pid_candidates == []
 
 
+def test_pid_layout_and_label_priority() -> None:
+    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
+    mon = MonitorInfo(1, 0, 0, 2048, 2560)
+    boxes = [_box(80, 40, "PID: 1111111"), _box(1200, 40, "MRN: 2222222")]
+
+    def capture(layout, x):
+        return ocr_engine._finalize_capture(boxes, img, x, 2000, mon, {"pid_layout": layout}, False)
+
+    assert capture("2up", 400).viewport_pid_candidates == ["1111111"]
+    assert capture("2up", 1400).viewport_pid_candidates == ["2222222"]
+    assert capture("4up", 400).viewport_pid_candidates == []
+    boxes.append(_box(300, 1600, "9876543"))
+    assert capture("4up", 400).viewport_pid_candidates == []
+    assert capture("2up", 400).viewport_pid_candidates == ["1111111"]
+    boxes[:] = boxes[-1:]
+    assert capture("4up", 400).viewport_pid_candidates == ["9876543"]
+
+
 def test_pid_candidate_ranking_is_order_independent() -> None:
     w, h = 2048.0, 2560.0
     boxes = [
@@ -571,6 +589,7 @@ def test_retry_targets_only_unresolved_rulers_near_cursor(monkeypatch: pytest.Mo
         _box(800, 790, "Thick: 52 mm", source_pass="native"),
         _box(140, 100, "30 mm", source_pass="native"),
         _box(1080, 700, "25 mm", source_pass="native"),
+        _box(800, 850, "25 mm", source_pass="native"),
     ]
     monkeypatch.setattr(ocr_engine, "_ocr_detect_once", lambda *args: boxes)
     calls = []
@@ -589,6 +608,25 @@ def test_retry_targets_only_unresolved_rulers_near_cursor(monkeypatch: pytest.Mo
     result = analyze_image_2pass(img, 800, 700, mon, DEFAULT_CONFIG)
     assert result.ocr_mode == "detect_once"
     assert len(calls) == 1
+
+
+def test_retry_rereads_both_parts_of_split_act(monkeypatch: pytest.MonkeyPatch) -> None:
+    boxes = [
+        _box(800, 700, "48 mm", source_pass="native"),
+        _box(855, 700, "(Aot)", score=0.6, source_pass="native"),
+        _box(800, 740, "12 mm (Act)", source_pass="native"),
+    ]
+    monkeypatch.setattr(ocr_engine, "_ocr_detect_once", lambda *args: boxes)
+
+    def retry(full, x, y, config, engine, known):
+        assert known == [boxes[2]]
+        return [_box(800, 700, "48 mm", source_pass="local"),
+                _box(855, 700, "(Act)", source_pass="local")]
+
+    monkeypatch.setattr(ocr_engine, "_ocr_local_retry", retry)
+    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
+    result = analyze_image_2pass(img, 800, 700, MonitorInfo(1, 0, 0, 2048, 2560), DEFAULT_CONFIG)
+    assert [m.value_cm for m in result.measurements] == ["4.8", "1.2"]
 
 
 def test_local_retry_skips_text_the_main_pass_already_read() -> None:

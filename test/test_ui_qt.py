@@ -303,16 +303,28 @@ def test_popup_only_sends_the_selected_pid(monkeypatch, tmp_path) -> None:
         result.viewport_pid_candidates = []
         popup._apply_capture_result(0, result)
         assert popup._pid_field.text() == ""
-        assert send_pids() == []
+        popup._queue.append({"type": "asym", "side": "Rt", "distance": "2.5"})
+        popup._send_to_clipboard()
+        assert not captured and len(popup._queue) == 1
         assert not popup._other_pid_btn.isHidden()
         popup._other_pid_menu.actions()[0].trigger()
         assert popup._pid_badge.text() == "PID 2222222"
-        assert send_pids() == ["2222222"]
+        popup._send_to_clipboard()
+        assert decode_payload_meta(captured.pop())["pidCandidates"] == ["2222222"]
 
         popup._pid_field.setText("3333333")
         popup._on_pid_edited()
         popup._apply_capture_result(0, result)
         assert send_pids() == ["3333333"]
+        popup._pid_field.setText(" ")
+        popup._ocr_pending = True
+        popup._pid_detected = False
+        popup._queue.append({"type": "asym", "side": "Rt", "distance": "2.5"})
+        popup._send_to_clipboard()
+        assert not captured
+        popup._apply_capture_result(0, CaptureResult(side="Rt", side_source="R-CC"))
+        popup._send_to_clipboard()
+        assert decode_payload_meta(captured.pop())["pidCandidates"] == []
     finally:
         popup.close()
         app.processEvents()
@@ -332,6 +344,8 @@ def test_qt_calibrate_dialog_zero_clipping(tmp_path) -> None:
         )
         dlg.show()
         app.processEvents()
+        dlg._pid_layout_cb.setCurrentIndex(dlg._pid_layout_cb.findData("2up"))
+        assert dlg._collect_config()["pid_layout"] == "2up"
         g = dlg.geometry()
         assert avail.contains(g), f"CalibrateDialog {g} escaped {avail}"
         save_br = dlg._save_btn.mapTo(dlg, dlg._save_btn.rect().bottomRight())

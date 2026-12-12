@@ -42,6 +42,8 @@ _RE_ACT_MEASUREMENT = re.compile(
     r"(?:[\(\[\{Il1\|]\s*Act\.?(?![A-Za-z])[\)\]\}]*|Act\.?[\)\]\}])",
     re.IGNORECASE,
 )
+# Loose shape for retry only. Recovered text must still pass the strict ACT parser.
+_RE_POSSIBLE_ACT = re.compile(r"(?:[\[({]\s*[a-z01|]{2,4}\s*[\])}]?|a[cot]t\b)", re.IGNORECASE)
 _RE_STANDALONE_ACT = re.compile(
     r"^\s*(?:[\(\[\{Il1\|]\s*Act\.?[\)\]\}]*|Act\.?[\)\]\}])\s*$",
     re.IGNORECASE,
@@ -398,6 +400,7 @@ def _has_adjacent_act_box(
     img_w: float = 0.0,
     img_h: float = 0.0,
     used_act_ids: set[int] | None = None,
+    min_score: float = 0.65,
 ) -> OcrBox | None:
     """Return an immediately adjacent unused standalone (ACT) box on the same line/quadrant."""
     if not act_tag_boxes:
@@ -415,7 +418,7 @@ def _has_adjacent_act_box(
             continue
         if used_act_ids is not None and id(tag) in used_act_ids:
             continue
-        if tag.score < 0.65:
+        if tag.score < min_score:
             continue
         if img_w > 0 and img_h > 0:
             if _half_x(tag.cx, img_w) != box_hx or _half_y(tag.cy, img_h) != box_hy:
@@ -771,6 +774,8 @@ def parse_pid_candidates_from_boxes(
     cursor_y: float | None = None,
     img_w: float = 0.0,
     img_h: float = 0.0,
+    *,
+    labeled_only: bool = False,
 ) -> list[str]:
     """Extract likely patient chart IDs from DICOM overlay text.
 
@@ -812,7 +817,7 @@ def parse_pid_candidates_from_boxes(
                 seen.add(val)
                 labeled.append(val)
 
-        if _RE_DOB_CUE.search(text) or _RE_NON_PID_CUE.search(text):
+        if labeled_only or _RE_DOB_CUE.search(text) or _RE_NON_PID_CUE.search(text):
             continue
 
         for m in _RE_NUMERIC_PID.finditer(text):
@@ -1241,6 +1246,7 @@ def _unresolved_rulers(result: CaptureResult, w: int, h: int, crop_size: int) ->
     x, y = result.cursor_rel_x, result.cursor_rel_y
     x0, y0, x1, y1 = _local_window(w, h, x, y, crop_size)
     unresolved = []
+    possible_tags = [b for b in result.all_boxes if _RE_POSSIBLE_ACT.fullmatch(b.text.strip())]
     for box in result.all_boxes:
         if not (x0 <= box.cx < x1 and y0 <= box.cy < y1):
             continue
@@ -1248,11 +1254,16 @@ def _unresolved_rulers(result: CaptureResult, w: int, h: int, crop_size: int) ->
             continue
         if box in result.measurement_boxes or _RE_TECH_KEYWORDS.search(box.text):
             continue
-        if any(
-            _extract_valid_measurement_cm(box, match, w, h, check_scale_bar=True)
-            for match in _RE_MEASUREMENT.finditer(box.text)
-        ):
-            unresolved.append(box)
+        for match in _RE_MEASUREMENT.finditer(box.text):
+            if not _extract_valid_measurement_cm(box, match, w, h, check_scale_bar=True):
+                continue
+            tag = _has_adjacent_act_box(box, possible_tags, w, h, min_score=0.0)
+            suffix = box.text[match.end():].strip()
+            if tag or _RE_POSSIBLE_ACT.match(suffix) or box.score < 0.65:
+                unresolved.append(box)
+                if tag:
+                    unresolved.append(tag)
+                break
     return unresolved
 
 
@@ -1368,12 +1379,22 @@ def _finalize_capture(
     study_date, study_date_source = parse_study_date_from_boxes(
         all_boxes, cursor_x, cursor_y, w, h
     )
-    pid_candidates = parse_pid_candidates_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
+    # A bare number may be an accession. Only use those when the entire screen lacks labels.
+    labeled_only = any(_RE_LABELED_PID.search(b.text) for b in all_boxes)
+    pid_candidates = parse_pid_candidates_from_boxes(
+        all_boxes, cursor_x, cursor_y, w, h, labeled_only=labeled_only
+    )
+    # Two full-height columns and four quadrants can share the same laterality
+    # mapping, so use the configured layout rather than inferring it from R/L.
+    two_up = config.get("pid_layout") == "2up"
     viewport_boxes = [
         b for b in all_boxes
-        if _half_x(b.cx, w) == _half_x(cursor_x, w) and _half_y(b.cy, h) == _half_y(cursor_y, h)
+        if _half_x(b.cx, w) == _half_x(cursor_x, w)
+        and (two_up or _half_y(b.cy, h) == _half_y(cursor_y, h))
     ]
-    viewport_pids = parse_pid_candidates_from_boxes(viewport_boxes, cursor_x, cursor_y, w, h)
+    viewport_pids = parse_pid_candidates_from_boxes(
+        viewport_boxes, cursor_x, cursor_y, w, h, labeled_only=labeled_only
+    )
 
     lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
     act_tag_boxes = [

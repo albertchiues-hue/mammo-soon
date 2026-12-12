@@ -52,6 +52,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ui_scale": "auto",
     # OCR pipeline: "detect_once" (fast) or "legacy_2pass" (original multi-pass)
     "ocr_mode": "detect_once",
+    "pid_layout": "4up",
     # detect_once: longest side of the downscaled image used to *find* text (recognition stays native)
     "det_max_dim": 1600,
     # Retry near the cursor for missing rulers or unresolved mm/cm lines.
