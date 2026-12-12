@@ -9,7 +9,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
 
 from PySide6.QtCore import QRect
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from workstation.config import load_config
 from workstation.ocr_engine import CaptureResult, MeasurementCandidate
@@ -323,6 +323,11 @@ def test_popup_only_sends_the_selected_pid(monkeypatch, tmp_path) -> None:
         popup._send_to_clipboard()
         assert not captured
         popup._apply_capture_result(0, CaptureResult(side="Rt", side_source="R-CC"))
+        assert popup._error_banner.isHidden()
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+        popup._send_to_clipboard()
+        assert not captured and len(popup._queue) == 1
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
         popup._send_to_clipboard()
         assert decode_payload_meta(captured.pop())["pidCandidates"] == []
     finally:

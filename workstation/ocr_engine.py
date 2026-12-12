@@ -43,7 +43,7 @@ _RE_ACT_MEASUREMENT = re.compile(
     re.IGNORECASE,
 )
 # Loose shape for retry only. Recovered text must still pass the strict ACT parser.
-_RE_POSSIBLE_ACT = re.compile(r"(?:[\[({]\s*[a-z01|]{2,4}\s*[\])}]?|a[cot]t\b)", re.IGNORECASE)
+_RE_POSSIBLE_ACT = re.compile(r"[\[({|Il1]?\s*a[a-z01|]{1,2}t\.?\s*[\])}]?", re.IGNORECASE)
 _RE_STANDALONE_ACT = re.compile(
     r"^\s*(?:[\(\[\{Il1\|]\s*Act\.?[\)\]\}]*|Act\.?[\)\]\}])\s*$",
     re.IGNORECASE,
@@ -80,11 +80,11 @@ _MONTH_MAP = {
 }
 
 _RE_LABELED_PID = re.compile(
-    r"(?:\b(?:pid|pat(?:ient)?\s*id|id|mrn|chart(?:\s*no\.?)?)\b|病歷號|病例號)\s*[:=#]?\s*([0-9]{5,10})\b",
+    r"(?:\b(?:pid|pat(?:ient)?\s*id|mrn|chart(?:\s*no\.?)?)\b|病歷號|病例號)\s*[:=#]?\s*([0-9]{5,10})\b",
     re.IGNORECASE,
 )
 _RE_NON_PID_CUE = re.compile(
-    r"\b(?:acc(?:ession)?(?:\s*no\.?)?|study\s*id|series|instance|uid)\b|申請單號|檢查單號",
+    r"\b(?:acc(?:ession)?(?:\s*no\.?)?|id|study\s*id|series|instance|uid)\b|申請單號|檢查單號",
     re.IGNORECASE,
 )
 _RE_NUMERIC_PID = re.compile(r"\b(\d{5,10})\b")
@@ -1241,11 +1241,14 @@ def _local_window(w: int, h: int, cursor_x: float, cursor_y: float, crop_sz: int
     return x0, y0, x1, y1
 
 
-def _unresolved_rulers(result: CaptureResult, w: int, h: int, crop_size: int) -> list[OcrBox]:
+def _ruler_retry_targets(
+    result: CaptureResult, w: int, h: int, crop_size: int
+) -> tuple[list[OcrBox], list[OcrBox]]:
     """Find nearby measurement lines whose unit was read but whose ACT check failed."""
     x, y = result.cursor_rel_x, result.cursor_rel_y
     x0, y0, x1, y1 = _local_window(w, h, x, y, crop_size)
     unresolved = []
+    bare = []
     possible_tags = [b for b in result.all_boxes if _RE_POSSIBLE_ACT.fullmatch(b.text.strip())]
     for box in result.all_boxes:
         if not (x0 <= box.cx < x1 and y0 <= box.cy < y1):
@@ -1259,12 +1262,41 @@ def _unresolved_rulers(result: CaptureResult, w: int, h: int, crop_size: int) ->
                 continue
             tag = _has_adjacent_act_box(box, possible_tags, w, h, min_score=0.0)
             suffix = box.text[match.end():].strip()
-            if tag or _RE_POSSIBLE_ACT.match(suffix) or box.score < 0.65:
+            if tag or _RE_POSSIBLE_ACT.fullmatch(suffix) or box.score < 0.65:
                 unresolved.append(box)
                 if tag:
                     unresolved.append(tag)
                 break
-    return unresolved
+            if _RE_MEASUREMENT.fullmatch(box.text.strip()) and not _has_adjacent_act_box(
+                box, result.all_boxes, w, h, min_score=0.0
+            ):
+                bare.append(box)
+    return unresolved, bare
+
+
+def _read_extended_rulers(full: np.ndarray, bare: list[OcrBox], ocr: OcrEngine) -> list[OcrBox]:
+    """Check for a missed ACT suffix with one recognition batch and no new detection."""
+    crops = []
+    targets = []
+    for box in bare:
+        left, top, right, bottom, height = _box_bounds(box)
+        # Keep the extension inside the same viewport.
+        width = full.shape[1]
+        edge = width // 2 if box.cx < width / 2 else width
+        end = min(edge, int(right + height * 3))
+        row = full[max(0, int(top)):int(bottom)]
+        suffix = row[:, int(right):end]
+        if not suffix.size or np.ptp(suffix) < 12:
+            continue
+        crops.append(row[:, max(0, int(left)):end])
+        targets.append(box)
+    recovered = []
+    for box, (text, score) in zip(targets, ocr.recognize_crops(crops)):
+        original = _RE_MEASUREMENT.fullmatch(box.text.strip())
+        match = _RE_ACT_MEASUREMENT.fullmatch(text.strip())
+        if match and original and score >= 0.65 and match.groups() == original.groups():
+            recovered.append(OcrBox(box.quad, text, score, box.cx, box.cy, "local"))
+    return recovered
 
 
 def _ocr_local_retry(
@@ -1386,15 +1418,20 @@ def _finalize_capture(
     )
     # Two full-height columns and four quadrants can share the same laterality
     # mapping, so use the configured layout rather than inferring it from R/L.
-    two_up = config.get("pid_layout") == "2up"
+    layout = config.get("pid_layout", "auto")
+    column = [b for b in all_boxes if _half_x(b.cx, w) == _half_x(cursor_x, w)]
     viewport_boxes = [
-        b for b in all_boxes
-        if _half_x(b.cx, w) == _half_x(cursor_x, w)
-        and (two_up or _half_y(b.cy, h) == _half_y(cursor_y, h))
+        b for b in column if layout == "2up" or _half_y(b.cy, h) == _half_y(cursor_y, h)
     ]
     viewport_pids = parse_pid_candidates_from_boxes(
         viewport_boxes, cursor_x, cursor_y, w, h, labeled_only=labeled_only
     )
+    if layout == "auto" and not viewport_pids and labeled_only and len(pid_candidates) == 1:
+        sides = {match[0] for b in column if (match := _classify_laterality_box(b, w, h))}
+        zone = (config.get("monitor_zones") or {}).get(str(monitor.index), "auto")
+        split = zone in ("split_x_rl", "split_x_lr") or (zone == "auto" and monitor.is_5mp_portrait)
+        if len(sides) == 1 or (not sides and split):
+            viewport_pids = parse_pid_candidates_from_boxes(column, labeled_only=True)
 
     lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
     act_tag_boxes = [
@@ -1471,16 +1508,19 @@ def analyze_image_2pass(
             boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
         )
         h, w = full.shape[:2]
-        unresolved = _unresolved_rulers(res, w, h, int(config.get("retry_crop_size", 640)))
+        unresolved, bare = _ruler_retry_targets(res, w, h, int(config.get("retry_crop_size", 640)))
+        local_boxes = []
         if unresolved or not any(m.scope == "viewport" for m in res.measurements):
-            known = [b for b in boxes if b not in unresolved]
+            known = [b for b in boxes if b not in unresolved and b not in bare]
             local_boxes = _ocr_local_retry(full, cursor_x, cursor_y, config, ocr, known)
-            if local_boxes:
-                res = _finalize_capture(
-                    boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
-                    include_preview,
-                )
             mode = f"{OCR_MODE_DETECT_ONCE}+local_retry"
+        elif bare:
+            local_boxes = _read_extended_rulers(full, bare, ocr)
+        if local_boxes:
+            res = _finalize_capture(
+                boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
+                include_preview,
+            )
     res.ocr_mode = mode
     res.ocr_backend = getattr(ocr, "backend", "")
     res.elapsed_ms = (time.perf_counter() - t0) * 1000.0

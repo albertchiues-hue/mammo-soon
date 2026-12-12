@@ -537,6 +537,30 @@ def test_pid_layout_and_label_priority() -> None:
     assert capture("4up", 400).viewport_pid_candidates == ["9876543"]
 
 
+@pytest.mark.parametrize("label", ["Study ID", "Operator ID", "Station ID", "Device ID"])
+def test_other_ids_do_not_hide_bare_pid(label):
+    boxes = [_box(100, 100, "0291880"), _box(1200, 50, f"{label}: 7654321")]
+    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
+    mon = MonitorInfo(1, 0, 0, 2048, 2560)
+    res = ocr_engine._finalize_capture(boxes, img, 400, 200, mon, DEFAULT_CONFIG, False)
+    assert res.viewport_pid_candidates == res.pid_candidates == ["0291880"]
+
+
+def test_auto_pid_scope_uses_only_unambiguous_column():
+    boxes = [_box(80, 40, "PID: 0291880")]
+    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
+    mon = MonitorInfo(1, 0, 0, 2048, 2560)
+
+    def capture():
+        return ocr_engine._finalize_capture(boxes, img, 400, 1800, mon, DEFAULT_CONFIG, False)
+
+    assert capture().viewport_pid_candidates == ["0291880"]
+    boxes.extend([_box(300, 40, "R-CC"), _box(300, 1400, "R-MLO")])
+    assert capture().viewport_pid_candidates == ["0291880"]
+    boxes.append(_box(380, 1500, "L-MLO"))
+    assert capture().viewport_pid_candidates == []
+
+
 def test_pid_candidate_ranking_is_order_independent() -> None:
     w, h = 2048.0, 2560.0
     boxes = [
@@ -602,12 +626,26 @@ def test_retry_targets_only_unresolved_rulers_near_cursor(monkeypatch: pytest.Mo
     img = np.zeros((2560, 2048, 3), dtype=np.uint8)
     mon = MonitorInfo(1, 0, 0, 2048, 2560)
     result = analyze_image_2pass(img, 800, 700, mon, DEFAULT_CONFIG)
-    assert calls == [boxes[1:]]
+    assert calls == [boxes[1:-1]]
     assert [m.value_cm for m in result.measurements] == ["4.8", "1.2"]
     boxes.pop(0)
     result = analyze_image_2pass(img, 800, 700, mon, DEFAULT_CONFIG)
     assert result.ocr_mode == "detect_once"
     assert len(calls) == 1
+
+
+def test_missing_tag_uses_extended_line_only(monkeypatch):
+    img = Image.new("RGB", (2048, 2560), "black")
+    draw = ImageDraw.Draw(img)
+    draw.text((770, 700), "48 mm (Act)", font=ImageFont.truetype("arial.ttf", 20), fill="white")
+    bare = OcrBox([[767, 700], [834, 700], [834, 724], [767, 724]], "48 mm", .98, 800, 712, "native")
+    boxes = [bare, _box(800, 760, "12 mm (Act)", source_pass="native")]
+    for i, suffix in enumerate(["(CC)", "(MLO)", "(Pixel)", "(Mag 1.5x)"]):
+        boxes.append(_box(800, 820 + i * 40, "25 mm " + suffix, source_pass="native"))
+    monkeypatch.setattr(ocr_engine, "_ocr_detect_once", lambda *args: boxes)
+    res = analyze_image_2pass(img, 800, 700, MonitorInfo(1, 0, 0, *img.size), DEFAULT_CONFIG)
+    assert res.ocr_mode == "detect_once"
+    assert [m.value_cm for m in res.measurements] == ["4.8", "1.2"]
 
 
 def test_retry_rereads_both_parts_of_split_act(monkeypatch: pytest.MonkeyPatch) -> None:

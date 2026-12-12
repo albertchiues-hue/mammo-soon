@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -96,6 +97,7 @@ class PopupWindow(QWidget):
         self._pid_user_edited: bool = False
         self._ocr_pending = False
         self._pid_detected = False
+        self._pid_error = False
         self._queue: list[dict[str, Any]] = []
         self._last_cursor_phys: tuple[int, int] = (200, 200)
         self._capture_seq: int = 0
@@ -611,6 +613,8 @@ class PopupWindow(QWidget):
             return
         self._ocr_pending = False
         self._pid_detected = bool(res.pid_candidates)
+        if self._pid_error:
+            self._set_error("", relayout=False)
         if res.error:
             self._set_side_banner(res.side, res.side_source)
             self._set_footer_status("OCR 警示", "warning")
@@ -938,8 +942,19 @@ class PopupWindow(QWidget):
         # A blank PID bypasses the single-tab mismatch check in the extension.
         if not typed_pid and (self._ocr_pending or self._pid_detected):
             self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
+            self._pid_error = True
             self._pid_field.edit.setFocus()
             return
+        if not typed_pid:
+            seq = self._capture_seq
+            answer = QMessageBox.question(
+                self, "未取得病歷號",
+                "無法核對病歷號，單一報告分頁可能直接寫入。已確認報告頁的病人正確，要繼續傳送嗎？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes or seq != self._capture_seq:
+                return
         # The extension treats every transmitted PID as eligible for automatic tab matching.
         payload = encode_payload(
             findings_to_send,
@@ -1013,6 +1028,7 @@ class PopupWindow(QWidget):
             self._fit_and_position(preserve_pos=True)
 
     def _set_error(self, text: str, *, relayout: bool = True) -> None:
+        self._pid_error = False
         self._error_banner.set_message(text)
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
@@ -1027,6 +1043,8 @@ class PopupWindow(QWidget):
 
     def _on_pid_edited(self) -> None:
         self._pid_user_edited = True
+        if self._pid_error and self._pid_field.text().strip():
+            self._set_error("")
         self._update_pid_badge(self._pid_field.text())
 
     def _update_pid_badge(self, pid_text: str) -> None:

@@ -184,8 +184,9 @@ class CalibrateDialog(QDialog):
             grid, 2, 0, "OCR 模式", OCR_MODE_CHOICES, self._config.get("ocr_mode", "detect_once"), body
         )
         self._pid_layout_cb = self._make_labeled_combo(
-            grid, 2, 1, "PID 辨識範圍", [("4up", "4-up（四象限）"), ("2up", "2-up（左右）")],
-            self._config.get("pid_layout", "4up"), body
+            grid, 2, 1, "PID 辨識範圍",
+            [("auto", "自動"), ("4up", "4-up（四象限）"), ("2up", "2-up（左右）")],
+            self._config.get("pid_layout", "auto"), body
         )
         self._theme_cb.currentIndexChanged.connect(self._on_theme_combo_changed)
         self._scale_cb.currentIndexChanged.connect(self._on_scale_combo_changed)
@@ -500,7 +501,7 @@ class CalibrateDialog(QDialog):
         cfg["theme"] = str(self._theme_cb.currentData() or "dark")
         cfg["ui_scale"] = str(self._scale_cb.currentData() or "auto")
         cfg["ocr_mode"] = str(self._ocr_mode_cb.currentData() or "detect_once")
-        cfg["pid_layout"] = str(self._pid_layout_cb.currentData() or "4up")
+        cfg["pid_layout"] = str(self._pid_layout_cb.currentData() or "auto")
         zones = dict(cfg.get("monitor_zones", {}) or {})
         for idx_str, cb in self._zone_combos.items():
             zones[idx_str] = str(cb.currentData() or "auto")
