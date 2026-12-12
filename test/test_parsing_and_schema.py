@@ -506,11 +506,17 @@ def test_pid_candidates_prefer_cursor_viewport(ocr_mode: str) -> None:
     cfg = dict(load_config(), ocr_mode=ocr_mode)
     engine = OcrEngine.get_instance()
 
-    # The popup pre-fills candidate 0, so it must be the ID in the cursor's viewport.
+    # Keep the full ranking for review but only pre-fill from the current viewport.
     res_ul = analyze_image_2pass(img, 450.0, 705.0, mon, cfg, engine=engine)
     assert res_ul.pid_candidates == ["1111111", "2222222"]
+    assert res_ul.viewport_pid_candidates == ["1111111"]
     res_lr = analyze_image_2pass(img, 1500.0, 2005.0, mon, cfg, engine=engine)
     assert res_lr.pid_candidates == ["2222222", "1111111"]
+    assert res_lr.viewport_pid_candidates == ["2222222"]
+
+    res_ll = analyze_image_2pass(img, 450.0, 2005.0, mon, cfg, engine=engine)
+    assert res_ll.pid_candidates == ["1111111", "2222222"]
+    assert res_ll.viewport_pid_candidates == []
 
 
 def test_pid_candidate_ranking_is_order_independent() -> None:
@@ -539,6 +545,50 @@ def test_detect_once_recovers_small_dim_ruler_near_cursor(size: int, gray: int) 
     cfg = dict(load_config(), ocr_mode="detect_once")
     res = analyze_image_2pass(img, 800.0, 700.0, mon, cfg, engine=OcrEngine.get_instance())
     assert [m.value_cm for m in res.measurements] == ["4.8"]
+
+
+@pytest.mark.parametrize("second_line", ["R-CC", "12 mm (Act)"])
+def test_retry_recovers_misread_act_beside_another_line(second_line: str) -> None:
+    # The downscaled detector can place the box correctly but read "48 mm (Aot)".
+    img = Image.new("RGB", (2048, 2560), (8, 8, 10))
+    draw = ImageDraw.Draw(img)
+    small = ImageFont.truetype("arial.ttf", 9)
+    large = ImageFont.truetype("arial.ttf", 22)
+    draw.text((40, 40), "PID: 0291880", fill=(150, 150, 150), font=small)
+    draw.text((1100, 40), "PID: 2222222", fill=(240, 240, 240), font=large)
+    draw.text((770, 700), "48 mm (Act)", fill=(150, 150, 150), font=small)
+    draw.text((750, 740), second_line, fill=(240, 240, 240), font=large)
+    mon = MonitorInfo(1, 0, 0, *img.size)
+    result = analyze_image_2pass(img, 800, 700, mon, DEFAULT_CONFIG)
+    expected = ["4.8"] if second_line == "R-CC" else ["4.8", "1.2"]
+    assert [m.value_cm for m in result.measurements] == expected
+
+
+def test_retry_targets_only_unresolved_rulers_near_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    boxes = [
+        _box(800, 700, "48 mm (Aot)", source_pass="native"),
+        _box(800, 740, "12 mm (Act)", source_pass="native"),
+        _box(800, 790, "Thick: 52 mm", source_pass="native"),
+        _box(140, 100, "30 mm", source_pass="native"),
+        _box(1080, 700, "25 mm", source_pass="native"),
+    ]
+    monkeypatch.setattr(ocr_engine, "_ocr_detect_once", lambda *args: boxes)
+    calls = []
+
+    def retry(full, x, y, config, engine, known):
+        calls.append(known)
+        return [_box(800, 700, "48 mm (Act)", source_pass="local")]
+
+    monkeypatch.setattr(ocr_engine, "_ocr_local_retry", retry)
+    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
+    mon = MonitorInfo(1, 0, 0, 2048, 2560)
+    result = analyze_image_2pass(img, 800, 700, mon, DEFAULT_CONFIG)
+    assert calls == [boxes[1:]]
+    assert [m.value_cm for m in result.measurements] == ["4.8", "1.2"]
+    boxes.pop(0)
+    result = analyze_image_2pass(img, 800, 700, mon, DEFAULT_CONFIG)
+    assert result.ocr_mode == "detect_once"
+    assert len(calls) == 1
 
 
 def test_local_retry_skips_text_the_main_pass_already_read() -> None:

@@ -157,6 +157,8 @@ class CaptureResult:
     elapsed_ms: float = 0.0
     # Screen grab time before OCR started (0 when analysing a supplied image)
     capture_ms: float = 0.0
+    # None for callers predating viewport tracking. An empty list means no local PID was read.
+    viewport_pid_candidates: list[str] | None = None
 
 
 def set_dpi_aware() -> None:
@@ -656,13 +658,17 @@ def parse_measurements_from_boxes(
             -c.score,
         )
     )
+
+    def same_location(a: MeasurementCandidate, b: MeasurementCandidate) -> bool:
+        distance = math.hypot(a.cx - b.cx, a.cy - b.cy)
+        # The wide legacy tolerance would merge adjacent native and retry lines.
+        if a.source_pass == b.source_pass or {a.source_pass, b.source_pass} == {"native", "local"}:
+            return distance < 22.0
+        return distance < 55.0
+
     spatial_unique: list[MeasurementCandidate] = []
     for cand in raw_candidates:
-        if any(
-            (cand.source_pass != k.source_pass and math.hypot(cand.cx - k.cx, cand.cy - k.cy) < 55.0)
-            or math.hypot(cand.cx - k.cx, cand.cy - k.cy) < 22.0
-            for k in spatial_unique
-        ):
+        if any(same_location(cand, k) for k in spatial_unique):
             continue
         spatial_unique.append(cand)
 
@@ -771,8 +777,8 @@ def parse_pid_candidates_from_boxes(
     Labeled IDs come before bare numbers. When the cursor position is given, boxes are
     ranked cursor viewport -> same half -> rest; within each scope sharper OCR passes come
     before the downscaled monitor pass (so a blurred duplicate reading of the same ID cannot
-    win), then reading order. The first candidate, which the popup pre-fills, therefore
-    belongs to the image being reported rather than to whatever order OCR returned.
+    win), then reading order. Callers must restrict the input to the cursor viewport
+    when choosing an ID for automatic entry.
     """
     if cursor_x is not None and cursor_y is not None and img_w > 0 and img_h > 0:
         cur_hx = _half_x(cursor_x, img_w)
@@ -1230,6 +1236,26 @@ def _local_window(w: int, h: int, cursor_x: float, cursor_y: float, crop_sz: int
     return x0, y0, x1, y1
 
 
+def _unresolved_rulers(result: CaptureResult, w: int, h: int, crop_size: int) -> list[OcrBox]:
+    """Find nearby measurement lines whose unit was read but whose ACT check failed."""
+    x, y = result.cursor_rel_x, result.cursor_rel_y
+    x0, y0, x1, y1 = _local_window(w, h, x, y, crop_size)
+    unresolved = []
+    for box in result.all_boxes:
+        if not (x0 <= box.cx < x1 and y0 <= box.cy < y1):
+            continue
+        if _half_x(box.cx, w) != _half_x(x, w) or _half_y(box.cy, h) != _half_y(y, h):
+            continue
+        if box in result.measurement_boxes or _RE_TECH_KEYWORDS.search(box.text):
+            continue
+        if any(
+            _extract_valid_measurement_cm(box, match, w, h, check_scale_bar=True)
+            for match in _RE_MEASUREMENT.finditer(box.text)
+        ):
+            unresolved.append(box)
+    return unresolved
+
+
 def _ocr_local_retry(
     full: np.ndarray,
     cursor_x: float,
@@ -1240,9 +1266,8 @@ def _ocr_local_retry(
 ) -> list[OcrBox]:
     """Re-detect an upscaled crop around the cursor and read only the text the main pass missed.
 
-    Catches ruler labels too small / dim for the downscaled monitor detection. Lines whose
-    centre falls inside a box the main pass already read are not recognised again, so the
-    retry costs one detection plus a handful of recognitions instead of a full OCR pass.
+    known_boxes excludes unresolved ruler lines so they can be recognised again even
+    when the first detection was correctly positioned.
     """
     h, w = full.shape[:2]
     x0, y0, x1, y1 = _local_window(w, h, cursor_x, cursor_y, int(config.get("retry_crop_size", 640)))
@@ -1344,6 +1369,11 @@ def _finalize_capture(
         all_boxes, cursor_x, cursor_y, w, h
     )
     pid_candidates = parse_pid_candidates_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
+    viewport_boxes = [
+        b for b in all_boxes
+        if _half_x(b.cx, w) == _half_x(cursor_x, w) and _half_y(b.cy, h) == _half_y(cursor_y, h)
+    ]
+    viewport_pids = parse_pid_candidates_from_boxes(viewport_boxes, cursor_x, cursor_y, w, h)
 
     lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
     act_tag_boxes = [
@@ -1373,6 +1403,7 @@ def _finalize_capture(
         study_date=study_date,
         study_date_source=study_date_source,
         pid_candidates=pid_candidates,
+        viewport_pid_candidates=viewport_pids,
         all_boxes=all_boxes,
         laterality_boxes=lat_boxes,
         measurement_boxes=meas_boxes,
@@ -1418,10 +1449,11 @@ def analyze_image_2pass(
         res = _finalize_capture(
             boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
         )
-        # Tiny or dim ruler labels can be missed by the downscaled detection. If the cursor's
-        # viewport produced no ruler, retry once with the upscaled local crop around the cursor.
-        if not any(m.scope == "viewport" for m in res.measurements):
-            local_boxes = _ocr_local_retry(full, cursor_x, cursor_y, config, ocr, boxes)
+        h, w = full.shape[:2]
+        unresolved = _unresolved_rulers(res, w, h, int(config.get("retry_crop_size", 640)))
+        if unresolved or not any(m.scope == "viewport" for m in res.measurements):
+            known = [b for b in boxes if b not in unresolved]
+            local_boxes = _ocr_local_retry(full, cursor_x, cursor_y, config, ocr, known)
             if local_boxes:
                 res = _finalize_capture(
                     boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,

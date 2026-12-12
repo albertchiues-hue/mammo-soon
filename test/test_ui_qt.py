@@ -278,6 +278,46 @@ def test_qt_popup_zero_clipping_and_contracts(monkeypatch, tmp_path) -> None:
         app.processEvents()
 
 
+def test_popup_only_sends_the_selected_pid(monkeypatch, tmp_path) -> None:
+    app = _get_qapp()
+    captured = []
+    monkeypatch.setattr("workstation.ui_popup.set_clipboard_text", captured.append)
+    cfg = load_config(tmp_path / "missing.json")
+    popup = PopupWindow(config_getter=lambda: cfg, on_open_settings=lambda: None)
+    result = CaptureResult(
+        side="Rt", side_source="R-CC",
+        pid_candidates=["1111111", "2222222"], viewport_pid_candidates=["1111111"],
+    )
+
+    def send_pids():
+        popup._queue.append({"type": "asym", "side": "Rt", "distance": "2.5"})
+        popup._send_to_clipboard()
+        return decode_payload_meta(captured.pop())["pidCandidates"]
+
+    try:
+        popup._apply_capture_result(0, result)
+        assert popup._pid_field.text() == "1111111"
+        assert send_pids() == ["1111111"]
+
+        result.pid_candidates = ["2222222"]
+        result.viewport_pid_candidates = []
+        popup._apply_capture_result(0, result)
+        assert popup._pid_field.text() == ""
+        assert send_pids() == []
+        assert not popup._other_pid_btn.isHidden()
+        popup._other_pid_menu.actions()[0].trigger()
+        assert popup._pid_badge.text() == "PID 2222222"
+        assert send_pids() == ["2222222"]
+
+        popup._pid_field.setText("3333333")
+        popup._on_pid_edited()
+        popup._apply_capture_result(0, result)
+        assert send_pids() == ["3333333"]
+    finally:
+        popup.close()
+        app.processEvents()
+
+
 def test_qt_calibrate_dialog_zero_clipping(tmp_path) -> None:
     app = _get_qapp()
     cfg = load_config(tmp_path / "missing.json")
