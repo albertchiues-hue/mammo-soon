@@ -52,10 +52,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ui_scale": "auto",
     # OCR pipeline: "detect_once" (fast) or "legacy_2pass" (original multi-pass)
     "ocr_mode": "detect_once",
+    "pid_layout": "auto",
     # detect_once: longest side of the downscaled image used to *find* text (recognition stays native)
     "det_max_dim": 1600,
-    # detect_once: when the cursor viewport has no ruler, re-detect this square around the
-    # cursor upscaled by retry_upscale to catch tiny / dim labels (640 @ 1.5x ~= 90 ms)
+    # Retry near the cursor for missing rulers or unresolved mm/cm lines.
     "retry_crop_size": 640,
     "retry_upscale": 1.5,
     # legacy_2pass tuning

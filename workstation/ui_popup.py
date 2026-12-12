@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -92,8 +94,10 @@ class PopupWindow(QWidget):
         self._detected_side: str | None = None
         self._side_source: str = "待機中"
         self._measurements: list[MeasurementCandidate] = []
-        self._pid_candidates: list[str] = []
         self._pid_user_edited: bool = False
+        self._ocr_pending = False
+        self._pid_detected = False
+        self._pid_error = False
         self._queue: list[dict[str, Any]] = []
         self._last_cursor_phys: tuple[int, int] = (200, 200)
         self._capture_seq: int = 0
@@ -205,6 +209,13 @@ class PopupWindow(QWidget):
 
         self._pid_badge = RsBadge("PID 未偵測", tone="warning", mono=True, parent=self._header)
         row2.addWidget(self._pid_badge)
+        self._other_pid_btn = QPushButton("其他視窗 PID", self._header)
+        self._other_pid_btn.setProperty("variant", "link")
+        self._other_pid_menu = QMenu(self._other_pid_btn)
+        self._other_pid_menu.triggered.connect(lambda action: self._select_pid(action.text()))
+        self._other_pid_btn.setMenu(self._other_pid_menu)
+        self._other_pid_btn.hide()
+        row2.addWidget(self._other_pid_btn)
         row2.addStretch(1)
         hdr_lay.addLayout(row2)
 
@@ -571,8 +582,11 @@ class PopupWindow(QWidget):
 
         self._reset_current_fields(keep_side=False, relayout=False)
         self._measurements = []
-        self._pid_candidates = []
+        self._other_pid_menu.clear()
+        self._other_pid_btn.hide()
         self._pid_user_edited = False
+        self._ocr_pending = True
+        self._pid_detected = False
         self._date_field.setText("")
         self._pid_field.setText("")
         self._update_pid_badge("")
@@ -597,6 +611,10 @@ class PopupWindow(QWidget):
     def _apply_capture_result(self, seq: int, res: CaptureResult) -> None:
         if seq != self._capture_seq:
             return
+        self._ocr_pending = False
+        self._pid_detected = bool(res.pid_candidates)
+        if self._pid_error:
+            self._set_error("", relayout=False)
         if res.error:
             self._set_side_banner(res.side, res.side_source)
             self._set_footer_status("OCR 警示", "warning")
@@ -609,13 +627,18 @@ class PopupWindow(QWidget):
         self._measurements = list(res.measurements)
         if res.study_date:
             self._date_field.setText(res.study_date)
-        if res.pid_candidates:
-            self._pid_candidates = list(res.pid_candidates)
-            if not self._pid_user_edited:
-                self._pid_field.setText(self._pid_candidates[0])
-                self._update_pid_badge(self._pid_candidates[0])
-        elif not self._pid_user_edited:
-            self._update_pid_badge(self._pid_field.text())
+        viewport_pids = res.viewport_pid_candidates
+        if viewport_pids is None:
+            viewport_pids = res.pid_candidates
+        self._other_pid_menu.clear()
+        for pid in res.pid_candidates:
+            if pid not in viewport_pids:
+                self._other_pid_menu.addAction(pid)
+        self._other_pid_btn.setVisible(not self._other_pid_menu.isEmpty())
+        if not self._pid_user_edited:
+            pid = viewport_pids[0] if viewport_pids else ""
+            self._pid_field.setText(pid)
+            self._update_pid_badge(pid)
         self._render_chips(relayout=False)
         self._auto_fill_measurements()
         if self.isVisible():
@@ -915,18 +938,28 @@ class PopupWindow(QWidget):
                 return
             findings_to_send.append(cur)
 
-        typed_pid = self._pid_field.text()
-        if self._pid_user_edited:
-            out_pids = [typed_pid] if typed_pid else None
-        elif typed_pid:
-            out_pids = [typed_pid] + [p for p in self._pid_candidates if p != typed_pid]
-        else:
-            out_pids = None
-
+        typed_pid = self._pid_field.text().strip()
+        # A blank PID bypasses the single-tab mismatch check in the extension.
+        if not typed_pid and (self._ocr_pending or self._pid_detected):
+            self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
+            self._pid_error = True
+            self._pid_field.edit.setFocus()
+            return
+        if not typed_pid:
+            seq = self._capture_seq
+            answer = QMessageBox.question(
+                self, "未取得病歷號",
+                "無法核對病歷號，單一報告分頁可能直接寫入。已確認報告頁的病人正確，要繼續傳送嗎？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes or seq != self._capture_seq:
+                return
+        # The extension treats every transmitted PID as eligible for automatic tab matching.
         payload = encode_payload(
             findings_to_send,
             study_date=self._date_field.text() or None,
-            pid_candidates=out_pids,
+            pid_candidates=[typed_pid] if typed_pid else None,
         )
         try:
             set_clipboard_text(payload)
@@ -995,6 +1028,7 @@ class PopupWindow(QWidget):
             self._fit_and_position(preserve_pos=True)
 
     def _set_error(self, text: str, *, relayout: bool = True) -> None:
+        self._pid_error = False
         self._error_banner.set_message(text)
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
@@ -1003,8 +1037,14 @@ class PopupWindow(QWidget):
         self._status_lbl.setText(text)
         self._status_dot.set_status(tone, self._theme)
 
+    def _select_pid(self, pid: str) -> None:
+        self._pid_field.setText(pid)
+        self._on_pid_edited()
+
     def _on_pid_edited(self) -> None:
         self._pid_user_edited = True
+        if self._pid_error and self._pid_field.text().strip():
+            self._set_error("")
         self._update_pid_badge(self._pid_field.text())
 
     def _update_pid_badge(self, pid_text: str) -> None:

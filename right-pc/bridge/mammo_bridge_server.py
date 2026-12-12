@@ -39,7 +39,7 @@ else:
     from . import mammo_ris_inject, ris_bridge_setup
 
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_TITLE = "Mammo Soon RIS Bridge"
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = 18766
