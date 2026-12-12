@@ -537,7 +537,20 @@ def test_pid_layout_and_label_priority() -> None:
     assert capture("4up", 400).viewport_pid_candidates == ["9876543"]
 
 
-@pytest.mark.parametrize("label", ["Study ID", "Operator ID", "Station ID", "Device ID"])
+def test_plain_id_is_preserved_next_to_qualified_ids():
+    boxes = [
+        _box(50, 50, "Study ID: 7654321"),
+        _box(50, 90, "ID: 0291880"),
+        _box(50, 130, "9876543"),
+    ]
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    mon = MonitorInfo(1, 0, 0, 640, 480)
+    res = ocr_engine._finalize_capture(boxes, img, 100, 100, mon, DEFAULT_CONFIG, False)
+    assert res.viewport_pid_candidates == res.pid_candidates == ["0291880"]
+    assert parse_pid_candidates_from_boxes([_box(50, 50, "Study ID: 7654321 | ID: 0291880")]) == ["0291880"]
+
+
+@pytest.mark.parametrize("label", ["Study ID", "Operator ID", "Station ID", "Device ID", "Series ID", "Accession ID"])
 def test_other_ids_do_not_hide_bare_pid(label):
     boxes = [_box(100, 100, "0291880"), _box(1200, 50, f"{label}: 7654321")]
     img = np.zeros((2560, 2048, 3), dtype=np.uint8)
@@ -606,9 +619,10 @@ def test_retry_recovers_misread_act_beside_another_line(second_line: str) -> Non
     assert [m.value_cm for m in result.measurements] == expected
 
 
-def test_retry_targets_only_unresolved_rulers_near_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tag", ["Aot", "4ct", "Hct", "Aci"])
+def test_retry_targets_only_unresolved_rulers_near_cursor(monkeypatch: pytest.MonkeyPatch, tag: str) -> None:
     boxes = [
-        _box(800, 700, "48 mm (Aot)", source_pass="native"),
+        _box(800, 700, f"48 mm ({tag})", source_pass="native"),
         _box(800, 740, "12 mm (Act)", source_pass="native"),
         _box(800, 790, "Thick: 52 mm", source_pass="native"),
         _box(140, 100, "30 mm", source_pass="native"),
@@ -644,8 +658,14 @@ def test_missing_tag_uses_extended_line_only(monkeypatch):
         boxes.append(_box(800, 820 + i * 40, "25 mm " + suffix, source_pass="native"))
     monkeypatch.setattr(ocr_engine, "_ocr_detect_once", lambda *args: boxes)
     res = analyze_image_2pass(img, 800, 700, MonitorInfo(1, 0, 0, *img.size), DEFAULT_CONFIG)
-    assert res.ocr_mode == "detect_once"
+    assert res.ocr_mode == "detect_once+line_reread"
     assert [m.value_cm for m in res.measurements] == ["4.8", "1.2"]
+
+    # A rejected reread still cost time, and a changed value must not be accepted.
+    monkeypatch.setattr(OcrEngine, "recognize_crops", lambda self, crops: [("49 mm (Act)", .99)])
+    res = analyze_image_2pass(img, 800, 700, MonitorInfo(1, 0, 0, *img.size), DEFAULT_CONFIG)
+    assert res.ocr_mode == "detect_once+line_reread"
+    assert [m.value_cm for m in res.measurements] == ["1.2"]
 
 
 def test_retry_rereads_both_parts_of_split_act(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -43,7 +43,9 @@ _RE_ACT_MEASUREMENT = re.compile(
     re.IGNORECASE,
 )
 # Loose shape for retry only. Recovered text must still pass the strict ACT parser.
-_RE_POSSIBLE_ACT = re.compile(r"[\[({|Il1]?\s*a[a-z01|]{1,2}t\.?\s*[\])}]?", re.IGNORECASE)
+_RE_POSSIBLE_ACT = re.compile(
+    r"[\[({|Il1]?\s*(?:a[a-z01|]{1,2}t|[4h@]ct|ac[i1l|])\.?\s*[\])}]?", re.IGNORECASE
+)
 _RE_STANDALONE_ACT = re.compile(
     r"^\s*(?:[\(\[\{Il1\|]\s*Act\.?[\)\]\}]*|Act\.?[\)\]\}])\s*$",
     re.IGNORECASE,
@@ -79,8 +81,10 @@ _MONTH_MAP = {
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 
+# Plain ID must start a field so qualified labels like "Study ID" cannot match.
 _RE_LABELED_PID = re.compile(
-    r"(?:\b(?:pid|pat(?:ient)?\s*id|mrn|chart(?:\s*no\.?)?)\b|病歷號|病例號)\s*[:=#]?\s*([0-9]{5,10})\b",
+    r"(?:\b(?:pid|pat(?:ient)?\s*id|mrn|chart(?:\s*no\.?)?)\b|病歷號|病例號|(?:^|[|;,])\s*id\b)"
+    r"\s*[:=#]?\s*([0-9]{5,10})\b",
     re.IGNORECASE,
 )
 _RE_NON_PID_CUE = re.compile(
@@ -1274,8 +1278,8 @@ def _ruler_retry_targets(
     return unresolved, bare
 
 
-def _read_extended_rulers(full: np.ndarray, bare: list[OcrBox], ocr: OcrEngine) -> list[OcrBox]:
-    """Check for a missed ACT suffix with one recognition batch and no new detection."""
+def _read_extended_rulers(full: np.ndarray, bare: list[OcrBox], ocr: OcrEngine) -> list[OcrBox] | None:
+    """Return None if no crop required recognition, or the recovered boxes after a reread."""
     crops = []
     targets = []
     for box in bare:
@@ -1290,6 +1294,8 @@ def _read_extended_rulers(full: np.ndarray, bare: list[OcrBox], ocr: OcrEngine) 
             continue
         crops.append(row[:, max(0, int(left)):end])
         targets.append(box)
+    if not crops:
+        return None
     recovered = []
     for box, (text, score) in zip(targets, ocr.recognize_crops(crops)):
         original = _RE_MEASUREMENT.fullmatch(box.text.strip())
@@ -1516,6 +1522,8 @@ def analyze_image_2pass(
             mode = f"{OCR_MODE_DETECT_ONCE}+local_retry"
         elif bare:
             local_boxes = _read_extended_rulers(full, bare, ocr)
+            if local_boxes is not None:
+                mode = f"{OCR_MODE_DETECT_ONCE}+line_reread"
         if local_boxes:
             res = _finalize_capture(
                 boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
