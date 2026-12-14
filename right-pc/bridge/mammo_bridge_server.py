@@ -34,9 +34,9 @@ if __package__ in (None, ""):
     _RIGHT_PC_DIR = os.path.dirname(_BRIDGE_DIR)
     if _RIGHT_PC_DIR not in sys.path:
         sys.path.insert(0, _RIGHT_PC_DIR)
-    from bridge import mammo_ris_inject, ris_bridge_setup
+    from bridge import mammo_ris_inject, ris_bridge_setup, prior_sync
 else:
-    from . import mammo_ris_inject, ris_bridge_setup
+    from . import mammo_ris_inject, ris_bridge_setup, prior_sync
 
 
 APP_VERSION = "1.3.2"
@@ -403,6 +403,7 @@ class Win32TrayApp:
     _CMD_TEST = 1001
     _CMD_REPAIR_JAVA = 1002
     _CMD_QUIT = 1003
+    _CMD_PRIORS = 1004
 
     def __init__(self, http_server: BridgeHttpServer) -> None:
         self.http_server = http_server
@@ -413,6 +414,40 @@ class Win32TrayApp:
         self._wndproc = WNDPROC(self._proc)
         self._closing = False
         self._ris_bridge_status = "檢查中..."
+        self._prior_status = "未設定"
+        self._prior_window = threading.Lock()
+        self._prior_scan = 0
+
+    def refresh_priors(self):
+        self._prior_scan += 1
+        scan = self._prior_scan
+        def worker():
+            try:
+                folder = prior_sync.configured_folder()
+                status = f"索引 {len(prior_sync.index(folder))} 筆" if folder else "未設定"
+            except (OSError, ValueError):
+                status = "無法讀取，請檢查資料夾"
+            if self._prior_scan == scan:
+                self._prior_status = status
+        self._prior_status = "載入中"
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_priors(self):
+        if not self._prior_window.acquire(blocking=False):
+            return
+        try:
+            args = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                args.append(os.path.abspath(__file__))
+            subprocess.run(args + ["--prior-sync"], check=True,
+                           env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        except (OSError, subprocess.CalledProcessError):
+            user32.MessageBoxW(None, "無法啟動舊片同步。", APP_TITLE, 0x10)
+        finally:
+            self._prior_window.release()
+            self.refresh_priors()
+
 
     def create(self) -> None:
         hinst = kernel32.GetModuleHandleW(None)
@@ -487,6 +522,8 @@ class Win32TrayApp:
                 hmenu, MF_STRING | MF_GRAYED, 0, f"Java 橋接：{self._ris_bridge_status}"
             )
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            label = "舊片同步視窗已開啟" if self._prior_window.locked() else f"舊片同步…（{self._prior_status}）"
+            user32.AppendMenuW(hmenu, MF_STRING, self._CMD_PRIORS, label)
             user32.AppendMenuW(hmenu, MF_STRING, self._CMD_TEST, "測試 RIS 連線與病歷號讀取")
             user32.AppendMenuW(hmenu, MF_STRING, self._CMD_REPAIR_JAVA, "安裝／修復 Java RIS 外掛")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -503,6 +540,8 @@ class Win32TrayApp:
                 threading.Thread(target=self._test_ris_popup, daemon=True).start()
             elif cmd == self._CMD_REPAIR_JAVA:
                 threading.Thread(target=self._repair_java_popup, daemon=True).start()
+            elif cmd == self._CMD_PRIORS:
+                threading.Thread(target=self._open_priors, daemon=True).start()
             elif cmd == self._CMD_QUIT:
                 user32.PostQuitMessage(0)
         finally:
@@ -678,7 +717,13 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--native-host", action="store_true", help="Edge/Chrome Native Messaging 喚醒進入點")
     parser.add_argument("--install-ris-bridge", action="store_true", help="安裝／更新 Java RIS 外掛後結束")
     parser.add_argument("--self-test", action="store_true", help="自我測試 HTTP Bridge 與系統匣後結束")
+    parser.add_argument("--prior-sync", action="store_true", help="僅開啟舊片同步，不啟動 RIS 橋接")
     args = parser.parse_args(argv)
+
+    if args.prior_sync:
+        from bridge import prior_window
+        prior_window.main()
+        return 0
 
     if args.install_ris_bridge:
         res = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
@@ -701,6 +746,7 @@ def main(argv: Optional[list] = None) -> int:
     try:
         srv.start()
         tray.create()
+        tray.refresh_priors()
         if ris_bridge_setup.ris_agent_auto_install_enabled(_settings_dir()):
             threading.Thread(target=tray.ris_bridge_install_loop, daemon=True).start()
         else:

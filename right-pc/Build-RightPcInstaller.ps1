@@ -66,7 +66,6 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $BridgeExe)) {
         --exclude-module PySide6 `
         --exclude-module rapidocr_onnxruntime `
         --exclude-module onnxruntime `
-        --exclude-module tkinter `
         "$BridgeEntryPy"
 
     if ($LASTEXITCODE -ne 0) {

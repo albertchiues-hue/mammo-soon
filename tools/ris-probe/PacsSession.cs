@@ -68,10 +68,10 @@ class PacsSession
     }
 
     // The query screen, worklist and column order must stay as they were at start.
-    void CheckLayout()
+    protected void CheckLayout()
     {
         Check(Automation.Compare(PacsLocate.ActiveChild(mdiClient), child));
-        Check(!list.Current.IsOffscreen);
+        Check(!list.Current.IsOffscreen && Automation.Compare(list, PacsLocate.List(child, Needed)));
         Check(PacsLocate.SameColumns(PacsLocate.Columns(list, Needed), columns));
     }
 
@@ -120,6 +120,8 @@ class PacsSession
             rows.Add(new KeyValuePair<string,AutomationElement>(acc, items[i]));
         }
         Check(grid.Current.RowCount == n && (expected == null || expected.SetEquals(seen)));
+        CheckLayout();
+        Check(Id(Field()) == patient && (expected == null || n == expected.Count));
         return rows;
     }
 
@@ -176,8 +178,10 @@ class PacsSession
     }
 
     // The report under the list shows this accession, stably, with both readings equal.
+    protected string stableText;
     protected bool ReadStable(string acc)
     {
+        stableText = null;
         var doc = Document();
         var timer = Stopwatch.StartNew();
         string previous = "";
@@ -193,7 +197,9 @@ class PacsSession
             sawSelected = true; sawText |= text.Length > 0; sawAcc |= hasAcc; sawEqual |= equal;
             bool ok = hasAcc && equal;
             if (ok && previous == text) {
-                Check(Selected(Snapshot()) == acc);
+                Check(Selected(Snapshot()) == acc && Automation.Compare(Document(), doc));
+                Check(((TextPattern)doc.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(-1).Trim() == text);
+                stableText = text;
                 return true;
             }
             previous = ok ? text : "";
@@ -224,7 +230,7 @@ class PacsSession
         if (ReadStable(acc)) return true;
         var rows = Rows();
         int at = rows.FindIndex(r => r.Key == acc);
-        Check(at >= 0 && rows.Count > 1);
+        Check(at >= 0 && rows.Count > 1 && Selected(Snapshot()) == acc);
         bool down = at < rows.Count - 1;
         Arrow(down);
         Check(Selected(Snapshot()) != acc);
@@ -248,7 +254,8 @@ class PacsSession
     // The patient-ID edit box, checked to belong to G3PACS, holding `id`.
     protected IntPtr PatientBox(AutomationElement edit, string id)
     {
-        Check(Id(edit) == id);
+        CheckLayout();
+        Check(Automation.Compare(edit, Field()) && Id(edit) == id);
         var handle = new IntPtr(edit.Current.NativeWindowHandle);
         int owner;
         Check(handle != IntPtr.Zero && GetWindowThreadProcessId(handle, out owner) != 0 && owner == pid);

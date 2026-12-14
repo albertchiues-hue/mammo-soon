@@ -113,13 +113,13 @@ static class PacsLocate
     }
 
     // Each query group is a field-key combo (no edit box) followed by its value combo
-    // (with an edit box) in the same container as the worklist. Pick a group whose key
-    // is 病例號; if several are, the first is used and the row check guards the result.
+    // (with an edit box) in the same container as the worklist. Only accept one unambiguous patient field.
     public static AutomationElement PatientField(AutomationElement list)
     {
         var container = Raw.GetParent(list);
         if (container == null) throw Fail("QUERY_CONTAINER");
         int pid = list.Current.ProcessId;
+        AutomationElement found = null;
         for (var key = Raw.GetFirstChild(container); key != null; key = Raw.GetNextSibling(key)) {
             if (key.Current.ControlType != ControlType.ComboBox || key.Current.IsOffscreen || EditOf(key) != null) continue;
             object sp;
@@ -127,13 +127,15 @@ static class PacsLocate
             var chosen = ((SelectionPattern)sp).Current.GetSelection();
             if (chosen.Length != 1 || (chosen[0].Current.Name ?? "").Trim().TrimStart('*').Trim() != PatientKey) continue;
             var value = Raw.GetNextSibling(key);
-            if (value == null || value.Current.ControlType != ControlType.ComboBox) throw Fail("PATIENT_VALUE");
+            if (value == null || value.Current.IsOffscreen || !value.Current.IsEnabled || value.Current.ControlType != ControlType.ComboBox) throw Fail("PATIENT_VALUE");
             var edit = EditOf(value);
             if (edit == null || !edit.Current.IsEnabled || edit.Current.IsOffscreen || edit.Current.ProcessId != pid)
                 throw Fail("PATIENT_VALUE");
-            return edit;
+            if (found != null) throw Fail("PATIENT_AMBIGUOUS");
+            found = edit;
         }
-        throw Fail("PATIENT_KEY");
+        if (found == null) throw Fail("PATIENT_KEY");
+        return found;
     }
 
     // The one visible report text area in the active child.

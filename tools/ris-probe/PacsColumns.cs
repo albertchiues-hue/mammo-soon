@@ -25,7 +25,7 @@ class PacsColumns
             CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed);
     }
 
-    static int Report(AutomationElement list, AutomationElement child)
+    static int Report(AutomationElement list, AutomationElement child, IntPtr mdiClient)
     {
         var selection = (SelectionPattern)list.GetCurrentPattern(SelectionPattern.Pattern);
         var before = selection.Current.GetSelection();
@@ -40,7 +40,9 @@ class PacsColumns
             .DocumentRange.GetText(-1).Trim();
         string value = ((ValuePattern)target.GetCurrentPattern(ValuePattern.Pattern)).Current.Value.Trim();
         var after = selection.Current.GetSelection();
-        if (after.Length != 1 || !Automation.Compare(before[0], after[0])) return 5;
+        if (after.Length != 1 || !Automation.Compare(before[0], after[0]) ||
+            !Automation.Compare(PacsLocate.ActiveChild(mdiClient), child) ||
+            !Automation.Compare(PacsLocate.Report(child), target)) return 5;
         if (Regex.Replace(text, @"\s", "") != Regex.Replace(value, @"\s", "")) return 9;
         if (text.Length == 0) return 10;
         bool multi = text.Contains("\n") || text.Contains("\r");
@@ -81,7 +83,7 @@ class PacsColumns
             if (positions == null) return 3;
             if (rows < 1) return 4;
 
-            if (report) return Report(list, child);
+            if (report) return Report(list, child, mdiClient);
             int limit = Math.Min(rows, 100);
             var counts = new int[Fields.Length];
             int dates = 0, codes = 0;

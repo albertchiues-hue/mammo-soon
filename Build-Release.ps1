@@ -2,8 +2,7 @@
 # then puts the installers in 安裝檔\workstation\ and 安裝檔\右邊電腦用\, replacing older versions there.
 #
 # The version comes only from the VERSION file at the repo root. Every program's own version
-# constant must match it, and a version that already has a dist\v<VERSION> folder or a git tag
-# on another commit is refused: one version number always means one build.
+# constant must match it, and a version that already has a dist\v<VERSION> folder or an existing git tag is refused: one version number always means one build.
 #
 # To release: bump VERSION and the constants listed in $VersionSources, commit, then run
 #   powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1
@@ -39,8 +38,8 @@ if (Test-Path -LiteralPath $OutDir) {
 $Commit = (& git -C $RootDir rev-parse HEAD).Trim()
 $Dirty = [bool](& git -C $RootDir status --porcelain --untracked-files=no)
 $TagCommit = & git -C $RootDir rev-parse -q --verify "refs/tags/v$Version^{commit}" 2>$null
-if ($TagCommit -and $TagCommit.Trim() -ne $Commit) {
-    throw "Tag v$Version already points at another commit ($TagCommit). Bump VERSION."
+if ($TagCommit) {
+    throw "Tag v$Version already exists ($TagCommit). Do not rebuild a published version."
 }
 
 # 3. Windows version resources, so the exe's Properties > Details tab shows the version
@@ -105,7 +104,9 @@ $WsDir = Join-Path $InstallerRoot 'workstation'
 $RightDir = Join-Path $InstallerRoot '右邊電腦用'
 foreach ($d in @($WsDir, $RightDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
-    Get-ChildItem -LiteralPath $d -File | Remove-Item -Force
+    # Never sweep unrelated files out of these user-visible directories.
+    $pattern = if ($d -eq $WsDir) { '^MammoSoon-Workstation-v\d+\.\d+\.\d+\.zip$' } else { '^MammoSoon-RightPC-Setup-v\d+\.\d+\.\d+\.exe$' }
+    Get-ChildItem -LiteralPath $d -File | Where-Object { $_.Name -match $pattern } | Remove-Item -Force
 }
 Copy-Item -LiteralPath (Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip") -Destination $WsDir
 Copy-Item -LiteralPath (Join-Path $OutDir "MammoSoon-RightPC-Setup-v$Version.exe") -Destination $RightDir

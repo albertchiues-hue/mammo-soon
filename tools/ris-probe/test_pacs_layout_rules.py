@@ -6,7 +6,7 @@ from unittest import TestCase
 HERE = Path(__file__).resolve().parent
 SOURCES = ["PacsLocate.cs", "PacsSession.cs", "PacsTrial.cs", "PacsColumns.cs", "PacsSwitch.cs"]
 FORBIDDEN = {
-    "screen geometry": r"BoundingRectangle|\.Left\b|\.Top\b|\.Bottom\b|\.Right\b",
+    "screen geometry": r"BoundingRectangle|GetWindowRect|GetClientRect|\.(?:Left|Top|Bottom|Right|X|Y)\b",
     "fixed column count": r"[!=]=\s*16\b",
     "fixed column index": r"headers\[\d+\]|GetItem\(\s*\w+\s*,\s*\d+\s*\)",
     "slot AutomationId": r"\"26[3-9]\"|\"27[0-2]\"",
@@ -18,7 +18,7 @@ class PacsLayoutRulesTest(TestCase):
         self.assertTrue((HERE / "PacsLocate.cs").is_file())
 
     def test_no_geometry_or_slot_rules(self):
-        for name in SOURCES:
+        for name in sorted(set(SOURCES) | {p.name for p in HERE.glob("Pacs*.cs")}):
             path = HERE / name
             if not path.is_file():
                 continue

@@ -35,7 +35,7 @@ sealed class PacsSwitch : PacsSession
         original = Selected(map);
         Check(original.Length >= 5 && ReadStable(original));
         foreach (var c in cands)
-            if (c.Key != patient) { targetId = c.Key; targetAcc = c.Value; break; }
+            if (c.Key.TrimStart('0') != patient.TrimStart('0')) { targetId = c.Key; targetAcc = c.Value; break; }
         Check(targetId != null);
         Console.WriteLine("READY rows={0} patient_match=true original_report_verified=true target_selected=true", map.Count);
     }
@@ -46,11 +46,14 @@ sealed class PacsSwitch : PacsSession
     List<KeyValuePair<string,AutomationElement>> QueryFor(string id, HashSet<string> avoid,
                                                           string mustContain, HashSet<string> exact)
     {
+        CheckLayout();
         var edit = Field();
+        Check(Id(edit) == patient);
         ((ValuePattern)edit.GetCurrentPattern(ValuePattern.Pattern)).SetValue(id);
         var handle = PatientBox(edit, id);
         patient = id;
         expected = exact;
+        allowAmbiguous = exact == null;
         PressEnter(handle);
         var timer = Stopwatch.StartNew();
         string last = "none";
@@ -58,7 +61,7 @@ sealed class PacsSwitch : PacsSession
             Thread.Sleep(300);
             try {
                 var rows = Rows();
-                bool ok = rows.Exists(r => r.Key == mustContain);
+                bool ok = rows.FindAll(r => r.Key == mustContain).Count == 1;
                 if (avoid != null) foreach (var r in rows) if (avoid.Contains(r.Key)) ok = false;
                 if (ok) return rows;
                 last = "set_mismatch";
@@ -79,7 +82,8 @@ sealed class PacsSwitch : PacsSession
     {
         bool switched = false, reportOk = false, noneOther = false, restored = false;
         // Other patients' lists may repeat or omit an accession (seen live).
-        allowAmbiguous = true;
+        // READY can remain open for minutes. Never overwrite a changed screen.
+        Check(Selected(Snapshot()) == original && ReadStable(original));
         try {
             var rows = QueryFor(targetId, originalSet, targetAcc, null);
             switched = true;
@@ -108,6 +112,7 @@ sealed class PacsSwitch : PacsSession
                 Thread.Sleep(wait);
                 Rows();
                 Check(Selected(Snapshot()) == original);
+                report = report && ReadStable(original);
                 restored = report;
                 Console.WriteLine("RESTORE report_verified={0} still_original_after_ms={1}", report, wait);
             } catch (Exception e) {

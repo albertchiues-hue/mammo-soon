@@ -31,6 +31,14 @@ def load_candidates(path):
 
 
 def main(argv):
+    try:
+        return _run(argv)
+    except (OSError, EOFError, UnicodeError):
+        print("STOP PACS 工具通訊中斷，請確認目前病人與報告。")
+        return 1
+
+
+def _run(argv):
     if len(argv) != 2:
         print("usage: pacs_switch.py <worklist.xls>")
         return 2
