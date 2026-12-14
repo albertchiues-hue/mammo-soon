@@ -31,6 +31,10 @@ class PacsSession
     protected string patient;
     protected HashSet<string> expected;
     protected int minRows = 1;
+    // PacsSwitch: other patients' lists may repeat or omit an accession. Such rows are
+    // still checked for the patient ID but are never selected or used as keys.
+    protected bool allowAmbiguous;
+    protected int readMs = 5000;
 
     protected static void Check(bool ok, [CallerMemberName] string member = "", [CallerLineNumber] int line = 0)
     {
@@ -111,7 +115,8 @@ class PacsSession
             var acc = Cell(i, AccessionColumn);
             var cell = grid.GetItem(i, columns[AccessionColumn]);
             Check(Automation.Compare(TreeWalker.RawViewWalker.GetParent(cell), items[i]));
-            Check(acc.Length >= 5 && seen.Add(acc));
+            bool fresh = seen.Add(acc);
+            if (!allowAmbiguous) Check(acc.Length >= 5 && fresh);
             rows.Add(new KeyValuePair<string,AutomationElement>(acc, items[i]));
         }
         Check(grid.Current.RowCount == n && (expected == null || expected.SetEquals(seen)));
@@ -137,10 +142,18 @@ class PacsSession
         }
     }
 
+    // Rows that can be selected safely: accession present and listed once, in list order.
+    protected static List<KeyValuePair<string,AutomationElement>> Selectable(List<KeyValuePair<string,AutomationElement>> rows)
+    {
+        var counts = new Dictionary<string,int>();
+        foreach (var r in rows) { int c; counts.TryGetValue(r.Key, out c); counts[r.Key] = c + 1; }
+        return rows.FindAll(r => r.Key.Length >= 5 && counts[r.Key] == 1);
+    }
+
     protected Dictionary<string,AutomationElement> Snapshot()
     {
         var map = new Dictionary<string,AutomationElement>();
-        foreach (var row in Rows()) map.Add(row.Key, row.Value);
+        foreach (var row in Selectable(Rows())) map.Add(row.Key, row.Value);
         return map;
     }
 
@@ -151,6 +164,7 @@ class PacsSession
         Check(current.Length == 1);
         foreach (var pair in map)
             if (Automation.Compare(current[0], pair.Value)) return pair.Key;
+        if (allowAmbiguous) return "*";
         throw new InvalidOperationException("CHECK_Selected_unknown_row");
     }
 
@@ -168,13 +182,16 @@ class PacsSession
         var timer = Stopwatch.StartNew();
         string previous = "";
         var map = Snapshot();
-        while (timer.ElapsedMilliseconds < 5000) {
+        bool sawSelected = false, sawText = false, sawAcc = false, sawEqual = false;
+        while (timer.ElapsedMilliseconds < readMs) {
             Check(Selected(map) == acc);
             var text = ((TextPattern)doc.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(-1).Trim();
             string value = ((ValuePattern)doc.GetCurrentPattern(ValuePattern.Pattern)).Current.Value.Trim();
-            bool ok = text.Length > acc.Length && Regex.IsMatch(text,
-                @"(?<![0-9A-Za-z])" + Regex.Escape(acc) + @"(?![0-9A-Za-z])") &&
-                Regex.Replace(text, @"\s", "") == Regex.Replace(value, @"\s", "");
+            bool hasAcc = text.Length > acc.Length && Regex.IsMatch(text,
+                @"(?<![0-9A-Za-z])" + Regex.Escape(acc) + @"(?![0-9A-Za-z])");
+            bool equal = Regex.Replace(text, @"\s", "") == Regex.Replace(value, @"\s", "");
+            sawSelected = true; sawText |= text.Length > 0; sawAcc |= hasAcc; sawEqual |= equal;
+            bool ok = hasAcc && equal;
             if (ok && previous == text) {
                 Check(Selected(Snapshot()) == acc);
                 return true;
@@ -182,6 +199,8 @@ class PacsSession
             previous = ok ? text : "";
             Thread.Sleep(220);
         }
+        Console.WriteLine("READ timeout selected={0} has_text={1} has_accession={2} readings_equal={3}",
+                          sawSelected, sawText, sawAcc, sawEqual);
         return false;
     }
 

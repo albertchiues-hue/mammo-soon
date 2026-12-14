@@ -16,7 +16,11 @@ sealed class PacsSwitch : PacsSession
     string originalPatient, original, targetId, targetAcc;
     HashSet<string> originalSet;
 
-    PacsSwitch(IntPtr client) : base(client) { }
+    PacsSwitch(IntPtr client) : base(client)
+    {
+        allowAmbiguous = true;
+        readMs = 10000;
+    }
 
     void Prepare(List<KeyValuePair<string,string>> cands)
     {
@@ -74,9 +78,11 @@ sealed class PacsSwitch : PacsSession
         try {
             var rows = QueryFor(targetId, originalSet, targetAcc, null);
             switched = true;
-            Console.WriteLine("SWITCH rows={0} patient_match=true old_rows_gone=true xls_accession_found=true", rows.Count);
+            var usable = Selectable(rows);
+            Console.WriteLine("SWITCH rows={0} selectable={1} patient_match=true old_rows_gone=true xls_accession_found=true",
+                              rows.Count, usable.Count);
             int tried = 0;
-            foreach (var r in rows) {
+            foreach (var r in usable) {
                 if (r.Key == targetAcc) continue;
                 if (tried == TriesForReport) break;
                 ++tried;
