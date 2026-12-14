@@ -73,7 +73,7 @@ sealed class PacsTrial
 
     string Cell(int row, int column)
     {
-        return grid.GetItem(row, column).Current.Name.Trim();
+        return PacsLocate.CellText(grid, row, columns[column], Needed[column]);
     }
 
     // Do not select anything unless the entire result set still matches.
@@ -88,10 +88,10 @@ sealed class PacsTrial
         Check(items.Count == n);
         var map = new Dictionary<string,AutomationElement>();
         for (int i = 0; i < n; ++i) {
-            Check(Cell(i, columns[PatientColumn]) == patient);
+            Check(Cell(i, PatientColumn) == patient);
+            var acc = Cell(i, AccessionColumn);
             var cell = grid.GetItem(i, columns[AccessionColumn]);
             Check(Automation.Compare(TreeWalker.RawViewWalker.GetParent(cell), items[i]));
-            var acc = cell.Current.Name.Trim();
             Check(acc.Length >= 5 && !map.ContainsKey(acc));
             map.Add(acc, items[i]);
         }

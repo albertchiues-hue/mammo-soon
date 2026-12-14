@@ -89,9 +89,9 @@ class PacsColumns
             {
                 for (int k = 0; k < positions.Length; ++k)
                 {
-                    var cell = grid.GetItem(r, positions[k]);
-                    if (cell == null) continue;
-                    string value = (cell.Current.Name ?? "").Trim();
+                    string value;
+                    try { value = PacsLocate.CellText(grid, r, positions[k], Fields[k]); }
+                    catch (InvalidOperationException) { return 3; }
                     if (value.Length == 0) continue;
                     ++counts[k];
                     if (k == 0 && Regex.IsMatch(value, @"^[A-Za-z]{2,5}$")) ++codes;

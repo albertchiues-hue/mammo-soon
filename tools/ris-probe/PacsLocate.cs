@@ -11,8 +11,12 @@ static class PacsLocate
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int max);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
         IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
 
-    const uint WM_MDIGETACTIVE = 0x0229;
+    const uint WM_MDIGETACTIVE = 0x0229, GW_HWNDNEXT = 2, GW_CHILD = 5;
     public const string PatientKey = "病例號";
     static readonly TreeWalker Raw = TreeWalker.RawViewWalker;
 
@@ -31,7 +35,25 @@ static class PacsLocate
         IntPtr active;
         if (SendMessageTimeoutW(mdiClient, WM_MDIGETACTIVE, IntPtr.Zero, IntPtr.Zero, 2, 500, out active) == IntPtr.Zero ||
             active == IntPtr.Zero) throw Fail("ACTIVE_CHILD");
+        // A maximized active child covers its siblings. Otherwise several query
+        // screens may be visible at once, and the active one need not be the one
+        // the user is looking at: stop unless every other child is hidden or minimized.
+        if (!IsZoomed(active))
+            for (var c = GetWindow(mdiClient, GW_CHILD); c != IntPtr.Zero; c = GetWindow(c, GW_HWNDNEXT))
+                if (c != active && IsWindowVisible(c) && !IsIconic(c)) throw Fail("SEVERAL_SCREENS");
         return AutomationElement.FromHandle(active);
+    }
+
+    // The cell must report the expected column header itself, so header order and
+    // cell order can never silently disagree (e.g. after a column was dragged).
+    public static string CellText(GridPattern grid, int row, int column, string header)
+    {
+        var cell = grid.GetItem(row, column);
+        object raw;
+        if (cell == null || !cell.TryGetCurrentPattern(TableItemPattern.Pattern, out raw)) throw Fail("CELL");
+        var owners = ((TableItemPattern)raw).Current.GetColumnHeaderItems();
+        if (owners.Length != 1 || (owners[0].Current.Name ?? "").Trim() != header) throw Fail("COLUMN_MISMATCH");
+        return (cell.Current.Name ?? "").Trim();
     }
 
     static string[] HeaderNames(AutomationElement list)
