@@ -329,6 +329,35 @@ def test_measurement_parsing_and_filtering() -> None:
     assert [c.value_cm for c in res_snip] == ["1"]
 
 
+@pytest.mark.parametrize("text", ["7mm(ACT)", "32.5 mm (Act)", "2,7 cm (Act)"])
+def test_zoom_scale_uses_position_not_value(text: str) -> None:
+    interior = _box(500, 2000, text, source_pass="native")
+    boxes = [
+        interior,
+        _box(500, 2440, text, source_pass="native"),
+        _box(1024, 2340, "37 mm (ACT)", source_pass="local"),
+        _box(1970, 2370, "14.6 mm"), _box(2025, 2370, "(Act)"),
+        _box(470, 2480, "28 mm (Aot)", source_pass="native"),
+        _box(470, 2520, "31 mm", source_pass="native"),
+    ]
+    img = Image.new("RGB", (2048, 2560))
+    mon = MonitorInfo(1, 0, 0, *img.size)
+    result = ocr_engine._finalize_capture(boxes, img, 500, 2380, mon, DEFAULT_CONFIG, False)
+    assert [(m.cx, m.cy) for m in result.measurements] == [(500, 2000)]
+    assert result.measurement_boxes == [interior]
+    assert ocr_engine._ruler_retry_targets(result, *img.size, 640) == ([], [])
+    snip = _box(500, 2440, text, source_pass="snip")
+    assert parse_measurements_from_boxes([snip], 500, 2440, *img.size, require_act=False)
+
+
+def test_zoom_scale_at_upper_row_footer_requires_two_rows() -> None:
+    mid = _box(510, 1240, "37 mm (Act)", source_pass="native")
+    boxes = [_box(50, 40, "R-CC"), _box(1100, 40, "L-CC"), mid]
+    assert [m.value_cm for m in parse_measurements_from_boxes(boxes, 510, 1240, 2048, 2560)] == ["3.7"]
+    boxes.append(_box(50, 1320, "R-MLO"))
+    assert not parse_measurements_from_boxes(boxes, 510, 1240, 2048, 2560)
+
+
 def test_hotkey_defaults_and_win32_parser() -> None:
     assert DEFAULT_CONFIG["hotkey"] == "Ctrl+S"
     assert parse_hotkey_win32("Ctrl+S") == (0x4002, 0x53)
@@ -400,8 +429,9 @@ def _make_5mp_4up_screen() -> Image.Image:
             draw.text((x0 + 14, y0 + 12 + i * 22), line, fill=(225, 225, 225), font=font)
         draw.text((x0 + (x1 - x0) // 2 - 40, y0 + 14), tag, fill=(245, 245, 245), font=font_tag)
         draw.text((x0 + 14, y1 - 56), "Thick: 52 mm  29 kVp", fill=(210, 210, 210), font=font)
-        # fixed PACS calibration scale bar along the bottom edge
-        draw.text((x0 + (x1 - x0) // 2 - 40, y1 - 40), "10 mm (Act)", fill=(200, 200, 200), font=font)
+        # Scale labels change independently as each view is zoomed.
+        tick = (17, 10, 32, 27)[2 * iy + ix]
+        draw.text((x0 + (x1 - x0) // 2 - 40, y1 - 40), f"{tick} mm (Act)", fill=(200, 200, 200), font=font)
 
     draw.text((770, 1890), "48 mm (Act)", fill=(255, 255, 255), font=font)  # R-MLO
     draw.text((420, 700), "12 mm (Act)", fill=(255, 255, 255), font=font)  # R-CC
@@ -418,8 +448,7 @@ def test_detect_once_5mp_small_text_reads_header_and_rulers() -> None:
     res = analyze_image_2pass(img, 800.0, 1890.0, mon, cfg, engine=engine)
     vals = [m.value_cm for m in res.measurements]
     assert res.side == "Rt" and "R-MLO" in res.side_source
-    # Exact set: excludes the contralateral L-CC 2.5, the bottom 10 mm scale bar (would be
-    # normalised to "1"), and the 52 mm compression thickness.
+    # Exclude contralateral L-CC, both zoom-dependent scales and compression thickness.
     assert set(vals) == {"4.8", "1.2"}
     assert res.study_date == "2026-12-01"
     assert res.pid_candidates[:1] == ["0291880"]
@@ -814,3 +843,21 @@ def test_extension_mv3_structure() -> None:
         and "pid_mismatch" in content_js
     )
 
+
+
+def test_every_program_reports_the_version_file() -> None:
+    """VERSION is the single release number: each program's own constant must match it."""
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    version = (root / "VERSION").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+
+    from workstation import __version__
+
+    assert __version__ == version
+    manifest = json.loads((root / "right-pc" / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == version
+    for rel in ("right-pc/installer/installer.py", "right-pc/bridge/mammo_bridge_server.py"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert f'APP_VERSION = "{version}"' in text, rel

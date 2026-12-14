@@ -1,13 +1,20 @@
 param(
     [switch]$SkipPyInstaller,
-    [switch]$RebuildJava
+    [switch]$RebuildJava,
+    [string]$DistDir,
+    [string]$BridgeVersionFile,
+    [string]$SetupVersionFile
 )
 
 $ErrorActionPreference = 'Stop'
 $RightPcDir = $PSScriptRoot
 $RootDir = Split-Path -Parent $RightPcDir
 $VenvPython = Join-Path $RootDir '.venv\Scripts\python.exe'
-$DistDir = Join-Path $RootDir 'dist'
+if (-not $DistDir) { $DistDir = Join-Path $RootDir 'dist' }
+$BridgeVersionArgs = @()
+if ($BridgeVersionFile) { $BridgeVersionArgs = @('--version-file', $BridgeVersionFile) }
+$SetupVersionArgs = @()
+if ($SetupVersionFile) { $SetupVersionArgs = @('--version-file', $SetupVersionFile) }
 $BuildDir = Join-Path $RootDir 'build\right_pc_installer'
 $PyWorkDir = Join-Path $BuildDir 'pyinstaller_work'
 $PySpecDir = Join-Path $BuildDir 'spec'
@@ -46,6 +53,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $BridgeExe)) {
         --noconsole `
         --name MammoRisBridge `
         --icon "$IcoPath" `
+        @BridgeVersionArgs `
         --distpath "$DistDir" `
         --workpath "$PyWorkDir" `
         --specpath "$PySpecDir" `
@@ -83,6 +91,7 @@ $SetupExe = Join-Path $DistDir 'MammoSoon-RightPC-Setup.exe'
     --noconsole `
     --name MammoSoon-RightPC-Setup `
     --icon "$IcoPath" `
+    @SetupVersionArgs `
     --distpath "$DistDir" `
     --workpath "$PyWorkDir" `
     --specpath "$PySpecDir" `

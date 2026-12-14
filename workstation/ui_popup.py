@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from workstation import __version__
 from workstation.clipboard_win import set_clipboard_text
 from workstation.config import save_config
 from workstation.ocr_engine import (
@@ -113,7 +114,7 @@ class PopupWindow(QWidget):
         self._type_frames: dict[str, QWidget] = {}
         self._snip_overlay: SnipOverlay | None = None
 
-        self.setWindowTitle("Mammo Helper")
+        self.setWindowTitle(f"Mammo Soon v{__version__}")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint

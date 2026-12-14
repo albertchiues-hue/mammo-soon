@@ -1,10 +1,18 @@
+param(
+    [string]$DistDir,
+    [string]$BuildDir,
+    [string]$VersionFile
+)
+
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
 $VenvPython = Join-Path $RootDir ".venv\Scripts\python.exe"
 $WorkDir = Join-Path $RootDir "workstation"
-$DistDir = Join-Path $RootDir "dist"
-$BuildDir = Join-Path $RootDir "build"
+if (-not $DistDir) { $DistDir = Join-Path $RootDir "dist" }
+if (-not $BuildDir) { $BuildDir = Join-Path $RootDir "build" }
+$VersionArgs = @()
+if ($VersionFile) { $VersionArgs = @("--version-file", $VersionFile) }
 
 if (-not (Test-Path $VenvPython)) {
     throw "Virtualenv python not found at $VenvPython"
@@ -19,6 +27,7 @@ Set-Location $RootDir
     --noconsole `
     --name "MammoSoon" `
     --icon "$WorkDir\mammo_soon.ico" `
+    @VersionArgs `
     --distpath $DistDir `
     --workpath $BuildDir `
     --specpath $BuildDir `
@@ -72,7 +81,7 @@ $OutExe = Join-Path $DistDir "MammoSoon\MammoSoon.exe"
 $SelftestOut = Join-Path $DistDir "MammoSoon\selftest_result.txt"
 if (Test-Path $SelftestOut) { Remove-Item $SelftestOut -Force }
 
-$proc = Start-Process -FilePath $OutExe -ArgumentList "--selftest", "--selftest-out", "`"$SelftestOut`"" -Wait -PassThru
+$proc = Start-Process -WindowStyle Hidden -FilePath $OutExe -ArgumentList "--selftest", "--selftest-out", "`"$SelftestOut`"" -Wait -PassThru
 if ($proc.ExitCode -ne 0) {
     if (Test-Path $SelftestOut) { Get-Content $SelftestOut }
     Write-Error "Packaged exe selftest failed with exit code $($proc.ExitCode)"
