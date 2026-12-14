@@ -10,71 +10,58 @@ using System.Windows.Automation;
 
 sealed class PacsTrial
 {
-    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flag);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr key, IntPtr flags);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
         IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr count);
 
-    readonly IntPtr hwnd;
-    readonly AutomationElement list, root;
+    static readonly string[] Needed = { PacsLocate.PatientKey, "流水單號", "檢查日期" };
+    const int PatientColumn = 0, AccessionColumn = 1;
+
+    readonly IntPtr top, hwnd;
+    readonly AutomationElement child, list;
     readonly GridPattern grid;
     readonly SelectionPattern selection;
     readonly int pid;
+    readonly int[] columns;
     string patient, original;
     HashSet<string> expected;
     int changes;
 
-    static void Check(bool ok)
+    static void Check(bool ok, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
-        if (!ok) throw new InvalidOperationException();
+        if (!ok) throw new InvalidOperationException("CHECK_" + line);
     }
 
-    PacsTrial(IntPtr handle)
+    PacsTrial(IntPtr window)
     {
-        hwnd = handle;
-        list = AutomationElement.FromHandle(handle);
-        pid = list.Current.ProcessId;
-        using (var p = Process.GetProcessById(pid))
+        top = window;
+        int owner;
+        Check(GetWindowThreadProcessId(top, out owner) != 0);
+        using (var p = Process.GetProcessById(owner))
             Check(String.Equals(p.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase));
-        Check(list.Current.ClassName == "SysListView32");
-        root = AutomationElement.FromHandle(GetAncestor(handle, 2));
+        child = PacsLocate.ActiveChild(top);
+        list = PacsLocate.List(child, Needed);
+        pid = list.Current.ProcessId;
+        Check(pid == owner);
+        hwnd = new IntPtr(list.Current.NativeWindowHandle);
+        Check(hwnd != IntPtr.Zero);
+        columns = PacsLocate.Columns(list, Needed);
         grid = (GridPattern)list.GetCurrentPattern(GridPattern.Pattern);
         selection = (SelectionPattern)list.GetCurrentPattern(SelectionPattern.Pattern);
     }
 
+    // The query screen, worklist and column order must stay as they were at start.
+    void CheckLayout()
+    {
+        Check(Automation.Compare(PacsLocate.ActiveChild(top), child));
+        Check(!list.Current.IsOffscreen);
+        Check(PacsLocate.SameColumns(PacsLocate.Columns(list, Needed), columns));
+    }
+
     AutomationElement Field()
     {
-        var rect = list.Current.BoundingRectangle;
-        Check(!list.Current.IsOffscreen && !rect.IsEmpty);
-        var boxes = root.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
-            new PropertyCondition(AutomationElement.ProcessIdProperty, pid)));
-        AutomationElement key = null, field = null;
-        foreach (AutomationElement box in boxes)
-        {
-            var b = box.Current.BoundingRectangle;
-            if (box.Current.IsOffscreen || b.Left < rect.Left || b.Right > rect.Right ||
-                b.Top < rect.Top - 120 || b.Bottom > rect.Top + 2) continue;
-            if (box.Current.AutomationId == "265") {
-                var chosen = ((SelectionPattern)box.GetCurrentPattern(SelectionPattern.Pattern)).Current.GetSelection();
-                if (chosen.Length == 1 && chosen[0].Current.Name.TrimStart('*') == "病例號") {
-                    Check(key == null);
-                    key = box;
-                }
-            }
-            if (box.Current.AutomationId == "266") {
-                var edit = box.FindFirst(TreeScope.Children,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
-                if (edit == null || !edit.Current.IsEnabled || edit.Current.IsOffscreen) continue;
-                if (Math.Abs(b.Left - rect.Left - 163) > 4 || Math.Abs(b.Top - rect.Top + 31) > 4) continue;
-                Check(field == null);
-                field = edit;
-            }
-        }
-        Check(key != null && field != null && field.Current.ProcessId == pid &&
-            Math.Abs(key.Current.BoundingRectangle.Left - field.Current.BoundingRectangle.Left) <= 10);
-        return field;
+        return PacsLocate.PatientField(list);
     }
 
     static string Id(AutomationElement field)
@@ -92,10 +79,8 @@ sealed class PacsTrial
     // Do not select anything unless the entire result set still matches.
     Dictionary<string,AutomationElement> Snapshot()
     {
+        CheckLayout();
         Check(Id(Field()) == patient);
-        var headers = ((TablePattern)list.GetCurrentPattern(TablePattern.Pattern)).Current.GetColumnHeaders();
-        Check(headers.Length == 16 && headers[5].Current.Name == "病例號" &&
-            headers[13].Current.Name == "流水單號" && headers[12].Current.Name == "檢查日期");
         int n = grid.Current.RowCount;
         Check(n >= 2 && n <= 100);
         var items = list.FindAll(TreeScope.Children,
@@ -103,8 +88,8 @@ sealed class PacsTrial
         Check(items.Count == n);
         var map = new Dictionary<string,AutomationElement>();
         for (int i = 0; i < n; ++i) {
-            Check(Cell(i, 5) == patient);
-            var cell = grid.GetItem(i, 13);
+            Check(Cell(i, columns[PatientColumn]) == patient);
+            var cell = grid.GetItem(i, columns[AccessionColumn]);
             Check(Automation.Compare(TreeWalker.RawViewWalker.GetParent(cell), items[i]));
             var acc = cell.Current.Name.Trim();
             Check(acc.Length >= 5 && !map.ContainsKey(acc));
@@ -126,19 +111,8 @@ sealed class PacsTrial
 
     AutomationElement Document()
     {
-        var r = list.Current.BoundingRectangle;
-        AutomationElement doc = null;
-        foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ProcessIdProperty, pid),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
-            new PropertyCondition(AutomationElement.ClassNameProperty, "RICHEDIT50W")))) {
-            var b = e.Current.BoundingRectangle;
-            if (e.Current.IsOffscreen || b.IsEmpty || b.Top < r.Bottom || b.Top > r.Bottom + 150 ||
-                Math.Abs(b.Left - r.Left) > 8 || Math.Abs(b.Width - r.Width) > 8) continue;
-            Check(doc == null);
-            doc = e;
-        }
-        Check(doc != null);
+        var doc = PacsLocate.Report(child);
+        Check(doc.Current.ProcessId == pid);
         return doc;
     }
 
@@ -268,7 +242,10 @@ sealed class PacsTrial
             if (Console.ReadLine() != "RUN" || timer.Elapsed.TotalSeconds > 180) return 3;
             return t.Run();
         } catch (Exception e) {
-            Console.WriteLine("STOP " + e.GetType().Name);
+            // Only our own fixed codes are printed; never other exception text.
+            string code = e.Message ?? "";
+            Console.WriteLine("STOP " + e.GetType().Name +
+                (code.StartsWith("LOCATE_") || code.StartsWith("CHECK_") ? " " + code : ""));
             return 4;
         }
     }

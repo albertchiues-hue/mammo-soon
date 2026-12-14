@@ -60,6 +60,7 @@ def g3_window_classes(targets=None):
         return None
 
     result = []
+    tops = []
     lists = {}
     headers = {}
 
@@ -79,6 +80,7 @@ def g3_window_classes(targets=None):
     @callback
     def top(hwnd, unused):
         if visible(hwnd) and not minimized(hwnd) and is_g3(hwnd):
+            tops.append(hwnd)
             result.append([])
             children(hwnd, child, 0)
         return True
@@ -86,7 +88,9 @@ def g3_window_classes(targets=None):
     if not enumerate_windows(top, 0):
         raise OSError()
     if targets is not None:
-        targets.extend(hwnd for hwnd in lists if headers.get(hwnd) == 16)
+        # Hand over the G3PACS main window; the reader finds the active query
+        # screen, worklist and fields by structure (PacsLocate.cs), never by layout.
+        targets.extend(tops)
     return result, [(rows, headers.get(hwnd)) for hwnd, rows in lists.items()]
 
 
@@ -153,7 +157,7 @@ def inspect_columns(report=False):
         targets = []
         g3_window_classes(targets)
         if len(targets) != 1:
-            return "請只開啟一個符合 16 欄配置的 G3PACS 查詢清單。"
+            return "請只開啟一個 G3PACS 視窗，並保持查詢畫面未最小化。"
         folder = (Path(sys._MEIPASS) if getattr(sys, "frozen", False)
                   else Path(__file__).resolve().parents[2] / "build" / "ris-probe")
         command = [str(folder / "PacsColumns.exe"), str(targets[0])]
@@ -164,7 +168,7 @@ def inspect_columns(report=False):
         if result.returncode == 0:
             return summarize_report(result.stdout) if report else summarize_columns(result.stdout)
         return {
-            3: "欄位與已確認的 PACS 配置不同，無法檢查。",
+            3: "找不到作用中的 PACS 查詢清單，或清單缺少儀器、檢查日期、檢查描述、檢查名稱欄。",
             4: "目前清單為空，無法驗證欄位內容。",
             5: "檢查期間清單或選取列改變，請待載入完成再試。",
             7: "請只選取一筆檢查，等下方報告載入後再試。",

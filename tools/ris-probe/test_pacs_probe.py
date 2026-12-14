@@ -66,3 +66,12 @@ class PacsProbeTest(TestCase):
             self.assertIn("選取列改變", probe.inspect_columns())
             self.assertNotIn("report", run.call_args.args[0])
 
+
+    def test_column_error_messages_are_structural(self):
+        with patch.object(probe, "g3_window_classes", side_effect=lambda t: t.append(10)), \
+                patch.object(probe.subprocess, "run") as run:
+            run.return_value.returncode = 3
+            self.assertIn("找不到作用中的 PACS 查詢清單", probe.inspect_columns())
+        for handles in [[], [1, 2]]:
+            with patch.object(probe, "g3_window_classes", side_effect=lambda t: t.extend(handles)):
+                self.assertNotIn("16 欄", probe.inspect_columns())

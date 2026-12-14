@@ -10,19 +10,11 @@ class PacsColumns
     // Restrict the probe to the verified layout. Never fall back to guessed indices.
     static readonly string[] Fields = { "儀器", "檢查日期", "檢查描述", "檢查名稱" };
 
-    static int[] Columns(TablePattern table)
+    // Column positions by header name only; null if any is missing or repeated.
+    static int[] Columns(AutomationElement list)
     {
-        var headers = table.Current.GetColumnHeaders();
-        if (headers.Length != 16) return null;
-        int[] positions = { -1, -1, -1, -1 };
-        for (int i = 0; i < headers.Length; ++i)
-        {
-            int k = Array.IndexOf(Fields, (headers[i].Current.Name ?? "").Trim());
-            if (k < 0) continue;
-            if (positions[k] != -1) return null;
-            positions[k] = i;
-        }
-        return Array.IndexOf(positions, -1) < 0 ? positions : null;
+        try { return PacsLocate.Columns(list, Fields); }
+        catch (InvalidOperationException) { return null; }
     }
 
     static bool IsDate(string value)
@@ -33,33 +25,17 @@ class PacsColumns
             CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed);
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-
-    static int Report(AutomationElement list, IntPtr hwnd)
+    static int Report(AutomationElement list, AutomationElement child)
     {
         var selection = (SelectionPattern)list.GetCurrentPattern(SelectionPattern.Pattern);
         var before = selection.Current.GetSelection();
         if (before.Length != 1) return 7;
-        var rectangle = list.Current.BoundingRectangle;
-        if (rectangle.IsEmpty || list.Current.IsOffscreen) return 8;
-        var root = AutomationElement.FromHandle(GetAncestor(hwnd, 2)); // GA_ROOT
-        var docs = root.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ProcessIdProperty, list.Current.ProcessId),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
-            new PropertyCondition(AutomationElement.ClassNameProperty, "RICHEDIT50W")));
-        // A second, narrower RichEdit exists in the preview pane. Never guess.
-        AutomationElement target = null;
-        foreach (AutomationElement doc in docs)
-        {
-            var b = doc.Current.BoundingRectangle;
-            if (doc.Current.IsOffscreen || b.IsEmpty || b.Top < rectangle.Bottom ||
-                b.Top > rectangle.Bottom + 150 || Math.Abs(b.X - rectangle.X) > 8 ||
-                Math.Abs(b.Width - rectangle.Width) > 8) continue;
-            if (target != null) return 8;
-            target = doc;
-        }
-        if (target == null) return 8;
+        if (list.Current.IsOffscreen) return 8;
+        // Exactly one visible report area in the active query screen. Never guess.
+        AutomationElement target;
+        try { target = PacsLocate.Report(child); }
+        catch (InvalidOperationException) { return 8; }
+        if (target.Current.ProcessId != list.Current.ProcessId) return 8;
         string text = ((TextPattern)target.GetCurrentPattern(TextPattern.Pattern))
             .DocumentRange.GetText(-1).Trim();
         string value = ((ValuePattern)target.GetCurrentPattern(ValuePattern.Pattern)).Current.Value.Trim();
@@ -81,24 +57,31 @@ class PacsColumns
             long id;
             bool report = args.Length == 2 && args[1] == "report";
             if ((!report && args.Length != 1) || !long.TryParse(args[0], out id)) return 2;
-            var list = AutomationElement.FromHandle(new IntPtr(id));
-            using (var process = Process.GetProcessById(list.Current.ProcessId))
+            var top = new IntPtr(id);
+            var window = AutomationElement.FromHandle(top);
+            using (var process = Process.GetProcessById(window.Current.ProcessId))
             {
-                if (list.Current.ClassName != "SysListView32" ||
-                    !String.Equals(process.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase))
+                if (!String.Equals(process.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase))
                     return 2;
             }
+            AutomationElement child, list;
+            try
+            {
+                child = PacsLocate.ActiveChild(top);
+                list = PacsLocate.List(child, Fields);
+            }
+            catch (InvalidOperationException) { return 3; }
+            if (list.Current.ProcessId != window.Current.ProcessId) return 2;
             object raw;
             if (!list.TryGetCurrentPattern(TablePattern.Pattern, out raw)) return 3;
             var table = (TablePattern)raw;
             var grid = (GridPattern)table;
             int rows = grid.Current.RowCount;
-            if (grid.Current.ColumnCount != 16) return 3;
-            int[] positions = Columns(table);
+            int[] positions = Columns(list);
             if (positions == null) return 3;
             if (rows < 1) return 4;
 
-            if (report) return Report(list, new IntPtr(id));
+            if (report) return Report(list, child);
             int limit = Math.Min(rows, 100);
             var counts = new int[Fields.Length];
             int dates = 0, codes = 0;
@@ -115,7 +98,7 @@ class PacsColumns
                     if (k == 1 && IsDate(value)) ++dates;
                 }
             }
-            int[] after = Columns(table);
+            int[] after = Columns(list);
             if (grid.Current.RowCount != rows || after == null) return 5;
             for (int k = 0; k < positions.Length; ++k)
                 if (positions[k] != after[k]) return 5;

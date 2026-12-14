@@ -10,7 +10,7 @@ def main():
     targets = []
     g3_window_classes(targets)
     if len(targets) != 1:
-        print("STOP expected one G3PACS worklist")
+        print("STOP expected one visible G3PACS window")
         return 1
     exe = Path(__file__).resolve().parents[2] / "build" / "ris-probe" / "PacsTrial.exe"
     return subprocess.run([str(exe), str(targets[0])]).returncode
