@@ -46,6 +46,7 @@ sealed class PacsSwitch : PacsSession
         expected = exact;
         PressEnter(handle);
         var timer = Stopwatch.StartNew();
+        string last = "none";
         while (true) {
             Thread.Sleep(300);
             try {
@@ -53,10 +54,17 @@ sealed class PacsSwitch : PacsSession
                 bool ok = rows.Exists(r => r.Key == mustContain);
                 if (avoid != null) foreach (var r in rows) if (avoid.Contains(r.Key)) ok = false;
                 if (ok) return rows;
-            } catch (InvalidOperationException) {
+                last = "set_mismatch";
+            } catch (InvalidOperationException e) {
                 // List not updated yet, or still showing the previous patient.
-            } catch (ElementNotAvailableException) { }
-            Check(timer.ElapsedMilliseconds < SettleMs);
+                last = (e.Message ?? "").StartsWith("CHECK_") ? e.Message : "other";
+            } catch (ElementNotAvailableException) {
+                last = "element_gone";
+            }
+            if (timer.ElapsedMilliseconds >= SettleMs) {
+                Console.WriteLine("WAIT timeout {0} last={1}", Tally(id, avoid ?? exact, mustContain), last);
+                Check(false);
+            }
         }
     }
 
@@ -72,8 +80,7 @@ sealed class PacsSwitch : PacsSession
                 if (r.Key == targetAcc) continue;
                 if (tried == TriesForReport) break;
                 ++tried;
-                Select(r.Key);
-                if (ReadStable(r.Key)) { reportOk = true; break; }
+                if (ShowReport(r.Key)) { reportOk = true; break; }
             }
             noneOther = tried == 0;
             Console.WriteLine("REPORT tried={0} verified={1} none_other={2}", tried, reportOk, noneOther);
@@ -82,8 +89,7 @@ sealed class PacsSwitch : PacsSession
         } finally {
             try {
                 QueryFor(originalPatient, null, original, originalSet);
-                Select(original);
-                restored = ReadStable(original);
+                restored = ShowReport(original);
                 Console.WriteLine("RESTORE patient=true set_match=true report_verified={0}", restored);
             } catch (Exception) {
                 Console.WriteLine("RESTORE unconfirmed: check which patient G3PACS shows");

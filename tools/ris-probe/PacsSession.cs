@@ -118,6 +118,25 @@ class PacsSession
         return rows;
     }
 
+    // Counts only, for diagnostics: never IDs or accessions.
+    protected string Tally(string id, ICollection<string> old, string must)
+    {
+        try {
+            int n = grid.Current.RowCount, mine = 0, others = 0, stale = 0;
+            bool found = false;
+            for (int i = 0; i < n && i < 100; ++i) {
+                if (Cell(i, PatientColumn) == id) ++mine; else ++others;
+                var acc = Cell(i, AccessionColumn);
+                if (old != null && old.Contains(acc)) ++stale;
+                if (acc == must) found = true;
+            }
+            return String.Format("rows={0} target_id_rows={1} other_id_rows={2} original_acc_rows={3} xls_acc_found={4} box_matches={5}",
+                                 n, mine, others, stale, found, Id(Field()) == id);
+        } catch (Exception e) {
+            return "unreadable " + e.GetType().Name;
+        }
+    }
+
     protected Dictionary<string,AutomationElement> Snapshot()
     {
         var map = new Dictionary<string,AutomationElement>();
@@ -175,6 +194,24 @@ class PacsSession
         ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
         Thread.Sleep(220);
         Check(Selected(Snapshot()) == acc);
+    }
+
+    // Select `acc` and verify its report. After a new query G3PACS may keep the row
+    // selected without loading its report, so if needed click another row and back.
+    protected bool ShowReport(string acc)
+    {
+        Select(acc);
+        if (ReadStable(acc)) return true;
+        string other = null;
+        foreach (var pair in Snapshot())
+            if (pair.Key != acc && pair.Value.Current.IsEnabled && !pair.Value.Current.IsOffscreen) {
+                other = pair.Key;
+                break;
+            }
+        if (other == null) return false;
+        Select(other);
+        Select(acc);
+        return ReadStable(acc);
     }
 
     // The patient-ID edit box, checked to belong to G3PACS, holding `id`.
