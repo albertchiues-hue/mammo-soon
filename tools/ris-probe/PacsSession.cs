@@ -15,6 +15,10 @@ class PacsSession
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr key, IntPtr flags);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint to, bool on);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] protected static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] protected static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
         IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr count);
@@ -225,7 +229,7 @@ class PacsSession
         if (ReadStable(acc)) return true;
         // Writing the patient box leaves keyboard focus there; G3PACS seems to load
         // the report of the focused row, so make it active and focus the row (no mouse).
-        Activate();
+        Console.WriteLine("ACTIVE reload pacs_foreground={0}", Activate());
         Focus(acc);
         if (ReadStable(acc)) {
             Console.WriteLine("SHOW reload=focus");
@@ -256,9 +260,18 @@ class PacsSession
     {
         var root = GetAncestor(mdiClient, 2);
         Check(root != IntPtr.Zero);
+        if (GetForegroundWindow() == root) return true;
+        // Windows refuses a background process; share the foreground thread's input
+        // state for this call only (no simulated mouse or keys).
+        int ignored;
+        uint mine = GetCurrentThreadId(), front = GetWindowThreadProcessId(GetForegroundWindow(), out ignored);
+        bool attached = front != 0 && front != mine && AttachThreadInput(mine, front, true);
         try {
-            AutomationElement.FromHandle(root).SetFocus();
-        } catch (InvalidOperationException) { }
+            SetForegroundWindow(root);
+            BringWindowToTop(root);
+        } finally {
+            if (attached) AttachThreadInput(mine, front, false);
+        }
         Thread.Sleep(300);
         return GetForegroundWindow() == root;
     }
