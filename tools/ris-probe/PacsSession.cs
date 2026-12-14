@@ -221,37 +221,34 @@ class PacsSession
         Check(Selected(Snapshot()) == acc);
     }
 
-    // Select `acc` and verify its report. After a new query G3PACS may keep the row
-    // selected without loading its report, so if needed click another row and back.
+    // Select `acc` and verify its report. After a patient change G3PACS ignores a
+    // selection set through UI Automation but follows keyboard navigation in the list
+    // (seen live), so if the report does not load, arrow away and back to the row.
     protected bool ShowReport(string acc)
     {
         Select(acc);
         if (ReadStable(acc)) return true;
-        // Writing the patient box leaves keyboard focus there; G3PACS seems to load
-        // the report of the focused row, so make it active and focus the row (no mouse).
-        Console.WriteLine("ACTIVE reload pacs_foreground={0}", Activate());
-        Focus(acc);
-        if (ReadStable(acc)) {
-            Console.WriteLine("SHOW reload=focus");
-            return true;
-        }
-        string other = null;
-        foreach (var pair in Snapshot())
-            if (pair.Key != acc && pair.Value.Current.IsEnabled && !pair.Value.Current.IsOffscreen) {
-                other = pair.Key;
-                break;
-            }
-        if (other == null) return false;
-        // Let G3PACS finish loading the other report first: it drops a click that
-        // arrives while a report is still loading.
-        Select(other);
-        Focus(other);
-        ReadStable(other);
-        Select(acc);
-        Focus(acc);
+        var rows = Rows();
+        int at = rows.FindIndex(r => r.Key == acc);
+        Check(at >= 0 && rows.Count > 1);
+        bool down = at < rows.Count - 1;
+        Arrow(down);
+        Check(Selected(Snapshot()) != acc);
+        Arrow(!down);
+        Check(Selected(Snapshot()) == acc);
         bool ok = ReadStable(acc);
-        if (ok) Console.WriteLine("SHOW reload=reclick");
+        if (ok) Console.WriteLine("SHOW reload=arrow");
         return ok;
+    }
+
+    // One arrow key to the list window only (no global input), then let it settle.
+    void Arrow(bool down)
+    {
+        int vk = down ? 0x28 : 0x26, scan = down ? 0x50 : 0x48;
+        int flags = 1 | (scan << 16) | (1 << 24);
+        Check(PostMessageW(hwnd, 0x100, new IntPtr(vk), new IntPtr(flags)));
+        Check(PostMessageW(hwnd, 0x101, new IntPtr(vk), new IntPtr(unchecked(flags | (3 << 30)))));
+        Thread.Sleep(400);
     }
 
     // Bring the G3PACS top-level window (the query area's root) to the foreground, as a
@@ -274,17 +271,6 @@ class PacsSession
         }
         Thread.Sleep(300);
         return GetForegroundWindow() == root;
-    }
-
-    // Keyboard focus to this row through UI Automation, then check it is still the selection.
-    protected void Focus(string acc)
-    {
-        var map = Snapshot();
-        var item = map[acc];
-        Check(item.Current.IsEnabled && !item.Current.IsOffscreen);
-        item.SetFocus();
-        Thread.Sleep(220);
-        Check(Selected(Snapshot()) == acc);
     }
 
     // The patient-ID edit box, checked to belong to G3PACS, holding `id`.
