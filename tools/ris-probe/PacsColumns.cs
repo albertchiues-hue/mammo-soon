@@ -57,9 +57,9 @@ class PacsColumns
             long id;
             bool report = args.Length == 2 && args[1] == "report";
             if ((!report && args.Length != 1) || !long.TryParse(args[0], out id)) return 2;
-            var top = new IntPtr(id);
-            var window = AutomationElement.FromHandle(top);
-            using (var process = Process.GetProcessById(window.Current.ProcessId))
+            var mdiClient = new IntPtr(id);
+            var area = AutomationElement.FromHandle(mdiClient);
+            using (var process = Process.GetProcessById(area.Current.ProcessId))
             {
                 if (!String.Equals(process.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase))
                     return 2;
@@ -67,11 +67,11 @@ class PacsColumns
             AutomationElement child, list;
             try
             {
-                child = PacsLocate.ActiveChild(top);
+                child = PacsLocate.ActiveChild(mdiClient);
                 list = PacsLocate.List(child, Fields);
             }
             catch (InvalidOperationException) { return 3; }
-            if (list.Current.ProcessId != window.Current.ProcessId) return 2;
+            if (list.Current.ProcessId != area.Current.ProcessId) return 2;
             object raw;
             if (!list.TryGetCurrentPattern(TablePattern.Pattern, out raw)) return 3;
             var table = (TablePattern)raw;

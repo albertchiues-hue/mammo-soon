@@ -2,15 +2,12 @@
 // Never by screen position, column/slot index or slot AutomationIds: screens and
 // query-field order differ between PCs. Every failure throws; nothing is guessed.
 using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Automation;
 
 static class PacsLocate
 {
-    delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
-    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int max);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
         IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
@@ -24,18 +21,15 @@ static class PacsLocate
         return new InvalidOperationException("LOCATE_" + what);
     }
 
-    // The query screen the user is looking at: the active MDI child of G3PACS.
-    public static AutomationElement ActiveChild(IntPtr top)
+    // The query screen the user is looking at: the active child of the G3PACS
+    // MDI client handed over by the caller.
+    public static AutomationElement ActiveChild(IntPtr mdiClient)
     {
-        var clients = new List<IntPtr>();
-        EnumChildWindows(top, delegate(IntPtr h, IntPtr unused) {
-            var name = new StringBuilder(64);
-            if (GetClassNameW(h, name, name.Capacity) > 0 && name.ToString() == "MDIClient") clients.Add(h);
-            return true;
-        }, IntPtr.Zero);
-        if (clients.Count != 1) throw Fail("MDICLIENT");
+        var name = new StringBuilder(64);
+        if (GetClassNameW(mdiClient, name, name.Capacity) == 0 || name.ToString() != "MDIClient")
+            throw Fail("MDICLIENT");
         IntPtr active;
-        if (SendMessageTimeoutW(clients[0], WM_MDIGETACTIVE, IntPtr.Zero, IntPtr.Zero, 2, 500, out active) == IntPtr.Zero ||
+        if (SendMessageTimeoutW(mdiClient, WM_MDIGETACTIVE, IntPtr.Zero, IntPtr.Zero, 2, 500, out active) == IntPtr.Zero ||
             active == IntPtr.Zero) throw Fail("ACTIVE_CHILD");
         return AutomationElement.FromHandle(active);
     }

@@ -40,7 +40,7 @@ class PacsProbeTest(TestCase):
         for handles in [[], [1, 2]]:
             with patch.object(probe, "g3_window_classes", side_effect=lambda t: t.extend(handles)), \
                     patch.object(probe.subprocess, "run") as reader:
-                self.assertIn("請只開啟", probe.inspect_columns())
+                self.assertIn("找不到唯一的 G3PACS 查詢區", probe.inspect_columns())
                 reader.assert_not_called()
 
     def test_reader_failure_never_echoes_details(self):

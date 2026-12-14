@@ -18,7 +18,7 @@ sealed class PacsTrial
     static readonly string[] Needed = { PacsLocate.PatientKey, "流水單號", "檢查日期" };
     const int PatientColumn = 0, AccessionColumn = 1;
 
-    readonly IntPtr top, hwnd;
+    readonly IntPtr mdiClient, hwnd;
     readonly AutomationElement child, list;
     readonly GridPattern grid;
     readonly SelectionPattern selection;
@@ -33,14 +33,14 @@ sealed class PacsTrial
         if (!ok) throw new InvalidOperationException("CHECK_" + line);
     }
 
-    PacsTrial(IntPtr window)
+    PacsTrial(IntPtr client)
     {
-        top = window;
+        mdiClient = client;
         int owner;
-        Check(GetWindowThreadProcessId(top, out owner) != 0);
+        Check(GetWindowThreadProcessId(mdiClient, out owner) != 0);
         using (var p = Process.GetProcessById(owner))
             Check(String.Equals(p.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase));
-        child = PacsLocate.ActiveChild(top);
+        child = PacsLocate.ActiveChild(mdiClient);
         list = PacsLocate.List(child, Needed);
         pid = list.Current.ProcessId;
         Check(pid == owner);
@@ -54,7 +54,7 @@ sealed class PacsTrial
     // The query screen, worklist and column order must stay as they were at start.
     void CheckLayout()
     {
-        Check(Automation.Compare(PacsLocate.ActiveChild(top), child));
+        Check(Automation.Compare(PacsLocate.ActiveChild(mdiClient), child));
         Check(!list.Current.IsOffscreen);
         Check(PacsLocate.SameColumns(PacsLocate.Columns(list, Needed), columns));
     }
