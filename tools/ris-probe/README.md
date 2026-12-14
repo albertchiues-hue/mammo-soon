@@ -84,7 +84,9 @@ py -3.11 -B tools/ris-probe/pacs_trial.py
    - 確認每一列都是新病人、原病人的檢查一筆都不在，而且 XLS 那一列的檢單號在 PACS 清單上（RIS 檢單號即 PACS 流水單號）。
    - 依清單順序最多試讀 3 筆非本次檢查的報告。
    - 換回原病人，確認整組檢查和原本那筆報告。
-4. 若看到 `RESTORE unconfirmed`，請自行確認 PACS 目前停在哪位病人。
+4. 換回原病人後，若報告沒有更新，程式會在清單上按一次方向鍵離開再回來（只送給清單本身），並在數秒後再確認一次仍是原病人。
+5. 輸入 `RUN` 之後按 Ctrl+C 不會中斷換回原病人的步驟；請等程式自行結束。若看到 `RESTORE unconfirmed`，請自行確認 PACS 目前停在哪位病人。
+6. XLS 中病歷號或檢單號若存成數字格式（可能已遺失前導零），該列會被略過。
 
 ```powershell
 .\tools\ris-probe\Build-Switch.ps1

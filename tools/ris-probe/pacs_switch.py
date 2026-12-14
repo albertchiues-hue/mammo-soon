@@ -53,7 +53,16 @@ def main(argv):
         proc.stdin.write(f"CAND {pid} {acc}\n")
     proc.stdin.write("END\n")
     proc.stdin.flush()
-    for line in proc.stdout:
+    lines = iter(proc.stdout)
+    while True:
+        try:
+            line = next(lines)
+        except StopIteration:
+            break
+        except KeyboardInterrupt:
+            # The exe ignores Ctrl+C after RUN so that it always switches PACS back.
+            print("仍在執行：程式會先換回原病人再結束，請稍候。", flush=True)
+            continue
         print(line, end="", flush=True)
         if line.startswith("READY"):
             answer = input("確認畫面後輸入大寫 RUN 開始，其他輸入取消：").strip()

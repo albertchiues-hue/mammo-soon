@@ -64,8 +64,9 @@ class CandidatesTest(unittest.TestCase):
         from worklist_xls import candidates
         sheet = Sheet(["private-title"], ["檢查名稱", "病歷號", "檢單號"],
                       ["x", "abc", "A12345"], ["x", "", "A12345"], ["x", "0000", "A12345"],
-                      ["x", "500001", "A1"], ["x", "700003", "A 12345"], ["x", 291880.0, "D44444"], ["x", "600002", 77777.0])
-        self.assertEqual(candidates(sheet), [("291880", "D44444"), ("600002", "77777")])
+                      ["x", "500001", "A1"], ["x", "700003", "A 12345"], ["x", 291880.0, "D44444"], ["x", "600002", 77777.0], ["x", "600003", "E55555"])
+        # Numeric cells may have lost leading zeros (0291880 -> 291880.0): skipped.
+        self.assertEqual(candidates(sheet), [("600003", "E55555")])
 
     def test_candidates_requires_unique_columns(self):
         from worklist_xls import candidates

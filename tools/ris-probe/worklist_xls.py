@@ -110,10 +110,13 @@ def candidates(sheet, limit=2):
     pid_col, acc_col = columns["病歷號"][0], columns["檢查單號"][0]
     found, seen = [], set()
     for row in range(header + 1, sheet.nrows):
-        values = sheet.row_values(row)
-        if max(pid_col, acc_col) >= len(values):
+        cells = sheet.row(row)
+        if max(pid_col, acc_col) >= len(cells):
             continue
-        pid, acc = _text(values[pid_col]), _text(values[acc_col])
+        # A numeric cell may have lost leading zeros (0291880 -> 291880.0): skip it.
+        if cells[pid_col].ctype != xlrd.XL_CELL_TEXT or cells[acc_col].ctype != xlrd.XL_CELL_TEXT:
+            continue
+        pid, acc = _text(cells[pid_col].value), _text(cells[acc_col].value)
         if not PATIENT_ID.match(pid) or not pid.strip("0") or not ACCESSION.match(acc) or pid in seen:
             continue
         seen.add(pid)

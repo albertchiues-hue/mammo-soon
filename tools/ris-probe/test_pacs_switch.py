@@ -61,3 +61,34 @@ class PacsSwitchTest(TestCase):
         code, out, popen = self.run_main([10], cands=[])
         popen.assert_not_called()
         self.assertIn("STOP worklist", out)
+
+
+class Interrupted:
+    """stdout that raises Ctrl+C once, then keeps delivering the exe's lines."""
+    def __init__(self, lines):
+        self.lines, self.fired = list(lines), False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self.fired:
+            self.fired = True
+            raise KeyboardInterrupt
+        if not self.lines:
+            raise StopIteration
+        return self.lines.pop(0)
+
+
+class InterruptTest(TestCase):
+    def test_ctrl_c_keeps_relaying_until_restore(self):
+        proc = fake_process([])
+        proc.stdout = Interrupted(["READY rows=3\n", "RESTORE patient=true\n"])
+        out = io.StringIO()
+        with patch.object(switch, "load_candidates", return_value=list(CANDS)), \
+                patch.object(switch, "g3_window_classes", side_effect=lambda t: t.extend([10])), \
+                patch.object(switch.subprocess, "Popen", return_value=proc), \
+                patch("builtins.input", return_value="RUN"), redirect_stdout(out):
+            switch.main(["pacs_switch.py", "list.xls"])
+        self.assertIn("RESTORE patient=true", out.getvalue())
+        self.assertIn("換回原病人", out.getvalue())

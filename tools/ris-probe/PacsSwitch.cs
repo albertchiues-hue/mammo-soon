@@ -12,13 +12,16 @@ using System.Windows.Automation;
 sealed class PacsSwitch : PacsSession
 {
     const int SettleMs = 8000, TriesForReport = 3;
+    // After switching back, look again this long later: a slow query for the other
+    // patient could still land after the original list was matched.
+    const int RecheckMs = 2500, RecheckAfterTimeoutMs = 6000;
 
     string originalPatient, original, targetId, targetAcc;
     HashSet<string> originalSet;
 
     PacsSwitch(IntPtr client) : base(client)
     {
-        allowAmbiguous = true;
+        // Strict for the original patient; lenient only after RUN (see Run).
         readMs = 10000;
     }
 
@@ -30,7 +33,7 @@ sealed class PacsSwitch : PacsSession
         originalSet = new HashSet<string>(map.Keys);
         expected = originalSet;
         original = Selected(map);
-        Check(original.Length > 0 && ReadStable(original));
+        Check(original.Length >= 5 && ReadStable(original));
         foreach (var c in cands)
             if (c.Key != patient) { targetId = c.Key; targetAcc = c.Value; break; }
         Check(targetId != null);
@@ -75,6 +78,8 @@ sealed class PacsSwitch : PacsSession
     int Run()
     {
         bool switched = false, reportOk = false, noneOther = false, restored = false;
+        // Other patients' lists may repeat or omit an accession (seen live).
+        allowAmbiguous = true;
         try {
             var rows = QueryFor(targetId, originalSet, targetAcc, null);
             switched = true;
@@ -88,17 +93,26 @@ sealed class PacsSwitch : PacsSession
                 ++tried;
                 if (ShowReport(r.Key)) { reportOk = true; break; }
             }
-            noneOther = tried == 0;
-            Console.WriteLine("REPORT tried={0} verified={1} none_other={2}", tried, reportOk, noneOther);
+            // Only the pending exam is listed: nothing older to read, which is fine.
+            noneOther = !rows.Exists(r => r.Key != targetAcc);
+            Console.WriteLine("REPORT tried={0} verified={1} none_other={2} none_selectable={3}",
+                              tried, reportOk, noneOther, tried == 0 && !noneOther);
         } catch (Exception e) {
             Console.WriteLine(StopLine(e));
         } finally {
             try {
                 QueryFor(originalPatient, null, original, originalSet);
-                restored = ShowReport(original);
-                Console.WriteLine("RESTORE patient=true set_match=true report_verified={0}", restored);
-            } catch (Exception) {
+                Console.WriteLine("RESTORE patient=true set_match=true target_query_timed_out={0}", !switched);
+                bool report = ShowReport(original);
+                int wait = switched ? RecheckMs : RecheckAfterTimeoutMs;
+                Thread.Sleep(wait);
+                Rows();
+                Check(Selected(Snapshot()) == original);
+                restored = report;
+                Console.WriteLine("RESTORE report_verified={0} still_original_after_ms={1}", report, wait);
+            } catch (Exception e) {
                 Console.WriteLine("RESTORE unconfirmed: check which patient G3PACS shows");
+                Console.WriteLine(StopLine(e));
             }
         }
         return switched && (reportOk || noneOther) && restored ? 0 : 5;
@@ -132,6 +146,8 @@ sealed class PacsSwitch : PacsSession
                 Console.WriteLine("CANCELLED no PACS action taken");
                 return 3;
             }
+            // From here on Ctrl+C must not skip switching PACS back.
+            Console.CancelKeyPress += (s, e) => { e.Cancel = true; };
             return t.Run();
         } catch (Exception e) {
             Console.WriteLine(StopLine(e));
