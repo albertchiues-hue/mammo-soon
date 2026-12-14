@@ -81,6 +81,7 @@ try {
     if (-not (Select-String -LiteralPath $Selftest -SimpleMatch "Mammo Soon v$Version" -Quiet)) {
         throw "Packaged workstation does not report v$Version"
     }
+    Copy-Item -LiteralPath (Join-Path $RootDir 'workstation\Check-MammoOCR.cmd') -Destination (Join-Path $OutDir 'MammoSoon')
     Compress-Archive -Path (Join-Path $OutDir 'MammoSoon') -DestinationPath (Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip")
 
     # 5. Right PC
@@ -108,6 +109,7 @@ foreach ($d in @($WsDir, $RightDir)) {
 }
 Copy-Item -LiteralPath (Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip") -Destination $WsDir
 Copy-Item -LiteralPath (Join-Path $OutDir "MammoSoon-RightPC-Setup-v$Version.exe") -Destination $RightDir
+Copy-Item -LiteralPath (Join-Path $OutDir 'MammoSoon\Check-MammoOCR.cmd') -Destination $InstallerRoot -Force
 Copy-Item -LiteralPath (Join-Path $OutDir 'BUILD_INFO.txt') -Destination (Join-Path $InstallerRoot 'BUILD_INFO.txt') -Force
 
 Write-Host ""

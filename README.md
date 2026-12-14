@@ -9,6 +9,7 @@
 > 安裝檔都在 `安裝檔\`，只放最新版：`安裝檔\workstation\`（左邊工作站）與 `安裝檔\右邊電腦用\`，`安裝檔\BUILD_INFO.txt` 記錄版本、打包時間與 commit。
 
 - `安裝檔\workstation\MammoSoon-Workstation-v<版本>.zip`（解壓後為 `MammoSoon\`）：**左邊離線 Workstation 專用免安裝執行包**（內含 Python + RapidOCR 離線模型，直接複製整包過去即可執行，不需網路）。
+- `安裝檔\Check-MammoOCR.cmd`：離線比較目前 OCR 引擎和 ONNX Runtime。工作站 ZIP 內也有同一份測試檔，解壓後雙擊 `MammoSoon.exe` 旁的測試檔即可。它使用 1400 × 1750 合成圖，包含底部刻度和影像內同為 20 mm 的量測，不截取螢幕。實際 5MP 耗時請用設定中的截圖測試。
 - `安裝檔\右邊電腦用\MammoSoon-RightPC-Setup-v<版本>.exe`：**右邊報告電腦一鍵安裝程式**（內附 `RisBridgeAgent.jar` Java 1.4.2 橋接模組、`MammoRisBridge.exe` 本機橋接服務與最新版 Edge 擴充功能）。
 - `right-pc\chrome-extension\`：右邊報告電腦的 **Edge / Chrome 擴充功能（MV3 全自動寫入＋多分頁病歷號防呆＋RIS 自動注入版）**。
 - `right-pc\bridge\` & `right-pc\ris_bridge\` & `right-pc\installer\`：右邊報告電腦的本地 RIS 橋接服務、Java 1.4.2 `RisBridgeAgent` 與 GUI 安裝程式原始碼（編譯腳本：`right-pc\Build-RightPcInstaller.ps1`）。
@@ -93,6 +94,7 @@
 ## 五、快速操作與多病灶量測規則
 
 - **啟動熱鍵**：預設 **`Ctrl+S`**（可在設定改成 `F2`、滑鼠側鍵等）；完成選取後直接按 **`Enter`** 送出並複製到剪貼簿，Edge 擴充功能會在背景自動寫入 `mammo.html`。
+- **底部校正尺標** 隨縮放改變，程式依畫面底部的位置排除不同刻度，包含 10、20 mm 及小數值。若下排有攝影角度標示，也會檢查上排視窗底部。若實際量測文字恰好落在尺標區而被略過，可用手動框選辨識。
 - **單位自動換算（`mm → cm`）**：SecurView 畫面上的 `xx mm(Act)` 尺標會自動除以 `10` 四捨五入到小數第 1 位（例如 `12 mm → 1.2 cm`、`45.5 mm → 4.6 cm`），與 `mammo.html` 的 `cm` 欄位完全對應。
 - **Mass / 非 Mass 自動填入規則**：
   - **Mass**：偵測到 **2 個以上**量測值時，較小值自動填入 `Size`、**較大值自動填入 `Distance from nipple`**；若只有 **1 個**量測值則**不預設大小**，可於尺標膠囊旁一鍵點選 **`大小`** 或 **`距離`**（或按 **`互換`**）。

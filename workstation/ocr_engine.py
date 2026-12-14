@@ -443,36 +443,36 @@ def _is_scale_bar_measurement(
     unit: str,
     img_w: float,
     img_h: float,
+    screen_boxes: list[OcrBox],
 ) -> bool:
-    """Detect fixed PACS calibration scale-bar labels (e.g. 10 mm (Act) along bottom edges)."""
+    """SecurView changes the scale value with zoom but keeps the label at the footer."""
     if box.source_pass == "snip" or img_w < 400.0 or img_h < 400.0:
         return False
 
+    rx, ry = box.cx / img_w, box.cy / img_h
+    # Across the very bottom, or higher up at a column centre / edge.
+    # Do not extend the full 12% exclusion band to arbitrary lesion lengths.
+    column_x = (rx * 2) % 1.0
+    aligned = min(column_x, 1 - column_x, abs(column_x - 0.5)) <= 0.16
+    if ry >= 0.95 or (ry >= 0.88 and aligned):
+        return True
+
+    # Keep the older 10 mm border rule for side scales and incomplete headers.
     mm_val = raw_val if unit.lower() == "mm" else raw_val * 10.0
-    is_10mm_tick = abs(mm_val - 10.0) < 0.05
-    is_other_scale_tick = any(
-        abs(mm_val - t) < 0.05 for t in (5.0, 20.0, 50.0, 100.0)
-    )
-    if not is_10mm_tick and not is_other_scale_tick:
-        return False
+    if abs(mm_val - 10.0) < 0.05:
+        return (ry >= 0.88 or rx <= 0.05 or rx >= 0.95
+                or (0.46 <= ry < 0.5)
+                or (0.44 <= ry < 0.5 and (column_x <= 0.16 or column_x >= 0.84)))
 
-    rx = box.cx / img_w
-    ry = box.cy / img_h
-    half_w = img_w / 2.0
-    half_h = img_h / 2.0
-    hx = (box.cx % half_w) / half_w
-    hy = (box.cy % half_h) / half_h
-
-    if is_10mm_tick:
-        return (
-            ry >= 0.88
-            or rx <= 0.05
-            or rx >= 0.95
-            or (hy >= 0.88 and (hx <= 0.16 or hx >= 0.84))
-            or hy >= 0.92
+    # In 2-up the centre of the screen is inside the image. Only infer an
+    # upper footer when the lower row has its own view header.
+    if 0.44 <= ry < 0.5 and (aligned or ry >= 0.48):
+        return any(
+            0.5 <= b.cy / img_h < 0.62 and b.score >= 0.65
+            and (_RE_TAG_PREFIX.search(b.text) or _RE_TAG_SUFFIX.search(b.text))
+            for b in screen_boxes
         )
-
-    return ry >= 0.90 and (hx <= 0.10 or hx >= 0.90)
+    return False
 
 
 def _extract_valid_measurement_cm(
@@ -480,7 +480,7 @@ def _extract_valid_measurement_cm(
     match: re.Match[str],
     img_w: float,
     img_h: float,
-    check_scale_bar: bool,
+    screen_boxes: list[OcrBox] | None,
 ) -> tuple[str, float, str] | None:
     """Convert a regex match to (formatted_cm, raw_val, unit) unless excluded as a scale bar."""
     num_str = match.group(1).replace(",", ".")
@@ -489,7 +489,7 @@ def _extract_valid_measurement_cm(
         raw_val = float(num_str)
     except ValueError:
         return None
-    if check_scale_bar and _is_scale_bar_measurement(box, raw_val, unit, img_w, img_h):
+    if screen_boxes is not None and _is_scale_bar_measurement(box, raw_val, unit, img_w, img_h, screen_boxes):
         return None
     formatted_cm = _convert_to_cm(num_str, unit)
     if not formatted_cm:
@@ -500,6 +500,7 @@ def _extract_valid_measurement_cm(
 def _box_has_clinical_act_measurement(
     box: OcrBox,
     act_tag_boxes: list[OcrBox],
+    screen_boxes: list[OcrBox],
     img_w: float,
     img_h: float,
 ) -> bool:
@@ -508,7 +509,7 @@ def _box_has_clinical_act_measurement(
     act_spans: list[tuple[int, int]] = []
     for m in _RE_ACT_MEASUREMENT.finditer(text):
         act_spans.append((m.start(), m.end()))
-        if _extract_valid_measurement_cm(box, m, img_w, img_h, check_scale_bar=True) is not None:
+        if _extract_valid_measurement_cm(box, m, img_w, img_h, screen_boxes) is not None:
             return True
 
     if _has_adjacent_act_box(box, act_tag_boxes, img_w=img_w, img_h=img_h) is None:
@@ -517,7 +518,7 @@ def _box_has_clinical_act_measurement(
     for m in _RE_MEASUREMENT.finditer(text):
         if any(not (m.end() <= s or m.start() >= e) for s, e in act_spans):
             continue
-        if _extract_valid_measurement_cm(box, m, img_w, img_h, check_scale_bar=True) is not None:
+        if _extract_valid_measurement_cm(box, m, img_w, img_h, screen_boxes) is not None:
             return True
     return False
 
@@ -589,7 +590,7 @@ def parse_measurements_from_boxes(
         for m in _RE_ACT_MEASUREMENT.finditer(text):
             act_spans.append((m.start(), m.end()))
             parsed = _extract_valid_measurement_cm(
-                box, m, img_w, img_h, check_scale_bar=require_act
+                box, m, img_w, img_h, boxes if require_act else None
             )
             if parsed is None:
                 continue
@@ -622,7 +623,7 @@ def parse_measurements_from_boxes(
             if any(not (m.end() <= s or m.start() >= e) for s, e in act_spans):
                 continue
             parsed = _extract_valid_measurement_cm(
-                box, m, img_w, img_h, check_scale_bar=require_act
+                box, m, img_w, img_h, boxes if require_act else None
             )
             if parsed is None:
                 continue
@@ -1262,7 +1263,7 @@ def _ruler_retry_targets(
         if box in result.measurement_boxes or _RE_TECH_KEYWORDS.search(box.text):
             continue
         for match in _RE_MEASUREMENT.finditer(box.text):
-            if not _extract_valid_measurement_cm(box, match, w, h, check_scale_bar=True):
+            if not _extract_valid_measurement_cm(box, match, w, h, result.all_boxes):
                 continue
             tag = _has_adjacent_act_box(box, possible_tags, w, h, min_score=0.0)
             suffix = box.text[match.end():].strip()
@@ -1451,7 +1452,7 @@ def _finalize_capture(
             b.source_pass == "monitor"
             and any(_boxes_overlap_or_near(b, hb) for hb in hi_res_boxes)
         )
-        and _box_has_clinical_act_measurement(b, act_tag_boxes, img_w=w, img_h=h)
+        and _box_has_clinical_act_measurement(b, act_tag_boxes, all_boxes, img_w=w, img_h=h)
     ]
 
     preview = None

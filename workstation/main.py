@@ -32,7 +32,7 @@ def get_cursor_pos() -> tuple[int, int]:
 
 
 def run_selftest(out_path: str | None = None) -> int:
-    """Run an offline end-to-end synthetic 5MP 4-up mammogram OCR verification."""
+    """Run an offline end-to-end synthetic 1400x1750 4-up mammogram OCR verification."""
     lines: list[str] = [f"Mammo Soon v{__version__}"]
     try:
         set_dpi_aware()
@@ -64,6 +64,11 @@ def run_selftest(out_path: str | None = None) -> int:
 
         draw.text((1200, 910), "L-MLO", fill=(245, 245, 245), font=font_lg)
 
+        # Different zoom levels on the two rows must not introduce extra measurements.
+        draw.text((504, 834), "17 mm (Act)", fill=(220, 220, 220), font=font_md)
+        draw.text((300, 1450), "20 mm (ACT)", fill=(255, 255, 255), font=font_md)
+        draw.text((290, 1680), "20 mm (ACT)", fill=(220, 220, 220), font=font_md)
+
         mon = MonitorInfo(index=1, left=0, top=0, width=1400, height=1750)
         cfg = load_config()
         engine = OcrEngine.get_instance()
@@ -77,6 +82,9 @@ def run_selftest(out_path: str | None = None) -> int:
         assert res_r.side == "Rt", f"Expected Rt, got {res_r.side}"
         assert "4.8" in vals_r, f"Expected 4.8 in {vals_r}"
         assert "1.2" in vals_r, f"Expected 1.2 (from 12 mm) in {vals_r}"
+        assert "1.7" not in vals_r, f"Unexpected upper scale: {vals_r}"
+        twenties = [m for m in res_r.measurements if m.value_cm == "2"]
+        assert len(twenties) == 1 and abs(twenties[0].cy - 1465) < 40, f"Check 20 mm scale: {vals_r}"
         assert "5.2" not in vals_r, f"Technical thickness 5.2 should be excluded: {vals_r}"
         assert "2.5" not in vals_r, f"Contralateral L-CC 2.5 should be excluded: {vals_r}"
         assert res_r.study_date == "2026-12-01", f"Expected 2026-12-01, got {res_r.study_date}"
@@ -86,7 +94,7 @@ def run_selftest(out_path: str | None = None) -> int:
         vals_l = [m.value_cm for m in res_l.measurements]
         lines.append(f"Cursor TR -> side={res_l.side} ({res_l.side_source}), meas={vals_l}")
         assert res_l.side == "Lt", f"Expected Lt, got {res_l.side}"
-        assert "2.5" in vals_l, f"Expected 2.5 in {vals_l}"
+        assert set(vals_l) == {"2.5"}, f"Expected only 2.5 in {vals_l}"
 
         lines.append(
             f"OCR backend: {engine.backend} ({res_r.elapsed_ms:.0f} ms / {res_l.elapsed_ms:.0f} ms)"

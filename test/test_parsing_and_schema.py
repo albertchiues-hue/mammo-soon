@@ -329,7 +329,7 @@ def test_measurement_parsing_and_filtering() -> None:
     assert [c.value_cm for c in res_snip] == ["1"]
 
 
-@pytest.mark.parametrize("text", ["7mm(ACT)", "32.5 mm (Act)", "2,7 cm (Act)"])
+@pytest.mark.parametrize("text", ["20mm(ACT)", "7mm(ACT)", "32.5 mm (Act)", "2,7 cm (Act)"])
 def test_zoom_scale_uses_position_not_value(text: str) -> None:
     interior = _box(500, 2000, text, source_pass="native")
     boxes = [
@@ -430,7 +430,7 @@ def _make_5mp_4up_screen() -> Image.Image:
         draw.text((x0 + (x1 - x0) // 2 - 40, y0 + 14), tag, fill=(245, 245, 245), font=font_tag)
         draw.text((x0 + 14, y1 - 56), "Thick: 52 mm  29 kVp", fill=(210, 210, 210), font=font)
         # Scale labels change independently as each view is zoomed.
-        tick = (17, 10, 32, 27)[2 * iy + ix]
+        tick = (17, 10, 20, 27)[2 * iy + ix]
         draw.text((x0 + (x1 - x0) // 2 - 40, y1 - 40), f"{tick} mm (Act)", fill=(200, 200, 200), font=font)
 
     draw.text((770, 1890), "48 mm (Act)", fill=(255, 255, 255), font=font)  # R-MLO
