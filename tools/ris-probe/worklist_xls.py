@@ -85,3 +85,39 @@ def inspect_xls(path):
         # xlrd errors can contain cell values or workbook metadata.
         return "無法辨識檔案，請使用 RIS 直接匯出的未加密 XLS。"
 
+
+
+PATIENT_ID = re.compile(r"\A[0-9]{4,16}\Z")
+ACCESSION = re.compile(r"\A\S{5,64}\Z")
+
+
+def _text(value):
+    # xlrd reads numeric cells as float; whole numbers become their digits.
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def candidates(sheet, limit=2):
+    """First `limit` distinct (病歷號, 檢查單號) pairs in worklist order.
+
+    Rows with a malformed ID or a short accession are skipped. Raises
+    ValueError if either column is missing or ambiguous. Never logs values.
+    """
+    header, columns = find_header(sheet)
+    if header is None or len(columns.get("病歷號", [])) != 1 or len(columns.get("檢查單號", [])) != 1:
+        raise ValueError("columns")
+    pid_col, acc_col = columns["病歷號"][0], columns["檢查單號"][0]
+    found, seen = [], set()
+    for row in range(header + 1, sheet.nrows):
+        values = sheet.row_values(row)
+        if max(pid_col, acc_col) >= len(values):
+            continue
+        pid, acc = _text(values[pid_col]), _text(values[acc_col])
+        if not PATIENT_ID.match(pid) or not pid.strip("0") or not ACCESSION.match(acc) or pid in seen:
+            continue
+        seen.add(pid)
+        found.append((pid, acc))
+        if len(found) == limit:
+            break
+    return found
