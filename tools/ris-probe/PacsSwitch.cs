@@ -76,7 +76,6 @@ sealed class PacsSwitch : PacsSession
     {
         bool switched = false, reportOk = false, noneOther = false, restored = false;
         try {
-            Console.WriteLine("ACTIVE pacs_foreground={0}", Activate());
             var rows = QueryFor(targetId, originalSet, targetAcc, null);
             switched = true;
             var usable = Selectable(rows);

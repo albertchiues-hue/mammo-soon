@@ -13,12 +13,6 @@ using System.Windows.Automation;
 class PacsSession
 {
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr key, IntPtr flags);
-    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint to, bool on);
-    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] protected static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] protected static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
         IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr count);
@@ -249,28 +243,6 @@ class PacsSession
         Check(PostMessageW(hwnd, 0x100, new IntPtr(vk), new IntPtr(flags)));
         Check(PostMessageW(hwnd, 0x101, new IntPtr(vk), new IntPtr(unchecked(flags | (3 << 30)))));
         Thread.Sleep(400);
-    }
-
-    // Bring the G3PACS top-level window (the query area's root) to the foreground, as a
-    // user's click would. G3PACS may not load reports while it is inactive.
-    protected bool Activate()
-    {
-        var root = GetAncestor(mdiClient, 2);
-        Check(root != IntPtr.Zero);
-        if (GetForegroundWindow() == root) return true;
-        // Windows refuses a background process; share the foreground thread's input
-        // state for this call only (no simulated mouse or keys).
-        int ignored;
-        uint mine = GetCurrentThreadId(), front = GetWindowThreadProcessId(GetForegroundWindow(), out ignored);
-        bool attached = front != 0 && front != mine && AttachThreadInput(mine, front, true);
-        try {
-            SetForegroundWindow(root);
-            BringWindowToTop(root);
-        } finally {
-            if (attached) AttachThreadInput(mine, front, false);
-        }
-        Thread.Sleep(300);
-        return GetForegroundWindow() == root;
     }
 
     // The patient-ID edit box, checked to belong to G3PACS, holding `id`.
