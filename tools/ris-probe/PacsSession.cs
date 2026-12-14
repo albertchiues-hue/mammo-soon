@@ -1,0 +1,264 @@
+// Shared state and checks for G3PACS integration tests (PacsTrial, PacsSwitch).
+// Locates everything through PacsLocate (structure only). Every check that fails
+// throws a fixed code; no patient ID, accession or report text is ever printed.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Automation;
+
+class PacsSession
+{
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr key, IntPtr flags);
+    [DllImport("user32.dll")] protected static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32.dll")] protected static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
+        IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr count);
+
+    static readonly string[] Needed = { PacsLocate.PatientKey, "流水單號", "檢查日期" };
+    const int PatientColumn = 0, AccessionColumn = 1;
+
+    protected readonly IntPtr mdiClient, hwnd;
+    protected readonly AutomationElement child, list;
+    protected readonly int pid;
+    readonly GridPattern grid;
+    readonly SelectionPattern selection;
+    readonly int[] columns;
+
+    // What the worklist must show right now: whose rows, and (if known) which set.
+    protected string patient;
+    protected HashSet<string> expected;
+    protected int minRows = 1;
+    // PacsSwitch: other patients' lists may repeat or omit an accession. Such rows are
+    // still checked for the patient ID but are never selected or used as keys.
+    protected bool allowAmbiguous;
+    protected int readMs = 5000;
+
+    protected static void Check(bool ok, [CallerMemberName] string member = "", [CallerLineNumber] int line = 0)
+    {
+        if (!ok) throw new InvalidOperationException("CHECK_" + member + "_" + line);
+    }
+
+    // Only our own fixed codes are printed; never other exception text.
+    protected static string StopLine(Exception e)
+    {
+        string code = e.Message ?? "";
+        return "STOP " + e.GetType().Name +
+            (code.StartsWith("LOCATE_") || code.StartsWith("CHECK_") ? " " + code : "");
+    }
+
+    protected PacsSession(IntPtr client)
+    {
+        mdiClient = client;
+        int owner;
+        Check(GetWindowThreadProcessId(mdiClient, out owner) != 0);
+        using (var p = Process.GetProcessById(owner))
+            Check(String.Equals(p.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase));
+        child = PacsLocate.ActiveChild(mdiClient);
+        list = PacsLocate.List(child, Needed);
+        pid = list.Current.ProcessId;
+        Check(pid == owner);
+        hwnd = new IntPtr(list.Current.NativeWindowHandle);
+        Check(hwnd != IntPtr.Zero);
+        columns = PacsLocate.Columns(list, Needed);
+        grid = (GridPattern)list.GetCurrentPattern(GridPattern.Pattern);
+        selection = (SelectionPattern)list.GetCurrentPattern(SelectionPattern.Pattern);
+    }
+
+    // The query screen, worklist and column order must stay as they were at start.
+    void CheckLayout()
+    {
+        Check(Automation.Compare(PacsLocate.ActiveChild(mdiClient), child));
+        Check(!list.Current.IsOffscreen);
+        Check(PacsLocate.SameColumns(PacsLocate.Columns(list, Needed), columns));
+    }
+
+    protected AutomationElement Field()
+    {
+        return PacsLocate.PatientField(list);
+    }
+
+    public static bool ValidId(string s)
+    {
+        return s != null && Regex.IsMatch(s, @"\A[0-9]{4,16}\z") && s.Trim('0').Length > 0;
+    }
+
+    protected static string Id(AutomationElement field)
+    {
+        string s = ((ValuePattern)field.GetCurrentPattern(ValuePattern.Pattern)).Current.Value;
+        Check(ValidId(s));
+        return s;
+    }
+
+    string Cell(int row, int column)
+    {
+        return PacsLocate.CellText(grid, row, columns[column], Needed[column]);
+    }
+
+    // Do not select anything unless the entire result set still matches.
+    // Rows are keyed by accession, in worklist order.
+    protected List<KeyValuePair<string,AutomationElement>> Rows()
+    {
+        CheckLayout();
+        Check(Id(Field()) == patient);
+        int n = grid.Current.RowCount;
+        Check(n >= minRows && n <= 100);
+        var items = list.FindAll(TreeScope.Children,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem));
+        Check(items.Count == n);
+        var rows = new List<KeyValuePair<string,AutomationElement>>();
+        var seen = new HashSet<string>();
+        for (int i = 0; i < n; ++i) {
+            Check(Cell(i, PatientColumn) == patient);
+            var acc = Cell(i, AccessionColumn);
+            var cell = grid.GetItem(i, columns[AccessionColumn]);
+            Check(Automation.Compare(TreeWalker.RawViewWalker.GetParent(cell), items[i]));
+            bool fresh = seen.Add(acc);
+            if (!allowAmbiguous) Check(acc.Length >= 5 && fresh);
+            rows.Add(new KeyValuePair<string,AutomationElement>(acc, items[i]));
+        }
+        Check(grid.Current.RowCount == n && (expected == null || expected.SetEquals(seen)));
+        return rows;
+    }
+
+    // Counts only, for diagnostics: never IDs or accessions.
+    protected string Tally(string id, ICollection<string> old, string must)
+    {
+        try {
+            int n = grid.Current.RowCount, mine = 0, others = 0, stale = 0;
+            bool found = false;
+            for (int i = 0; i < n && i < 100; ++i) {
+                if (Cell(i, PatientColumn) == id) ++mine; else ++others;
+                var acc = Cell(i, AccessionColumn);
+                if (old != null && old.Contains(acc)) ++stale;
+                if (acc == must) found = true;
+            }
+            return String.Format("rows={0} target_id_rows={1} other_id_rows={2} original_acc_rows={3} xls_acc_found={4} box_matches={5}",
+                                 n, mine, others, stale, found, Id(Field()) == id);
+        } catch (Exception e) {
+            return "unreadable " + e.GetType().Name;
+        }
+    }
+
+    // Rows that can be selected safely: accession present and listed once, in list order.
+    protected static List<KeyValuePair<string,AutomationElement>> Selectable(List<KeyValuePair<string,AutomationElement>> rows)
+    {
+        var counts = new Dictionary<string,int>();
+        foreach (var r in rows) { int c; counts.TryGetValue(r.Key, out c); counts[r.Key] = c + 1; }
+        return rows.FindAll(r => r.Key.Length >= 5 && counts[r.Key] == 1);
+    }
+
+    protected Dictionary<string,AutomationElement> Snapshot()
+    {
+        var map = new Dictionary<string,AutomationElement>();
+        foreach (var row in Selectable(Rows())) map.Add(row.Key, row.Value);
+        return map;
+    }
+
+    protected string Selected(Dictionary<string,AutomationElement> map)
+    {
+        var current = selection.Current.GetSelection();
+        if (current.Length == 0) return "";
+        Check(current.Length == 1);
+        foreach (var pair in map)
+            if (Automation.Compare(current[0], pair.Value)) return pair.Key;
+        if (allowAmbiguous) return "*";
+        throw new InvalidOperationException("CHECK_Selected_unknown_row");
+    }
+
+    AutomationElement Document()
+    {
+        var doc = PacsLocate.Report(child);
+        Check(doc.Current.ProcessId == pid);
+        return doc;
+    }
+
+    // The report under the list shows this accession, stably, with both readings equal.
+    protected bool ReadStable(string acc)
+    {
+        var doc = Document();
+        var timer = Stopwatch.StartNew();
+        string previous = "";
+        var map = Snapshot();
+        bool sawSelected = false, sawText = false, sawAcc = false, sawEqual = false;
+        while (timer.ElapsedMilliseconds < readMs) {
+            Check(Selected(map) == acc);
+            var text = ((TextPattern)doc.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(-1).Trim();
+            string value = ((ValuePattern)doc.GetCurrentPattern(ValuePattern.Pattern)).Current.Value.Trim();
+            bool hasAcc = text.Length > acc.Length && Regex.IsMatch(text,
+                @"(?<![0-9A-Za-z])" + Regex.Escape(acc) + @"(?![0-9A-Za-z])");
+            bool equal = Regex.Replace(text, @"\s", "") == Regex.Replace(value, @"\s", "");
+            sawSelected = true; sawText |= text.Length > 0; sawAcc |= hasAcc; sawEqual |= equal;
+            bool ok = hasAcc && equal;
+            if (ok && previous == text) {
+                Check(Selected(Snapshot()) == acc);
+                return true;
+            }
+            previous = ok ? text : "";
+            Thread.Sleep(220);
+        }
+        Console.WriteLine("READ timeout selected={0} has_text={1} has_accession={2} readings_equal={3}",
+                          sawSelected, sawText, sawAcc, sawEqual);
+        return false;
+    }
+
+    protected void Select(string acc)
+    {
+        var map = Snapshot();
+        if (Selected(map) == acc) return;
+        var item = map[acc];
+        Check(item.Current.IsEnabled && !item.Current.IsOffscreen);
+        ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+        Thread.Sleep(220);
+        Check(Selected(Snapshot()) == acc);
+    }
+
+    // Select `acc` and verify its report. After a patient change G3PACS ignores a
+    // selection set through UI Automation but follows keyboard navigation in the list
+    // (seen live), so if the report does not load, arrow away and back to the row.
+    protected bool ShowReport(string acc)
+    {
+        Select(acc);
+        if (ReadStable(acc)) return true;
+        var rows = Rows();
+        int at = rows.FindIndex(r => r.Key == acc);
+        Check(at >= 0 && rows.Count > 1);
+        bool down = at < rows.Count - 1;
+        Arrow(down);
+        Check(Selected(Snapshot()) != acc);
+        Arrow(!down);
+        Check(Selected(Snapshot()) == acc);
+        bool ok = ReadStable(acc);
+        if (ok) Console.WriteLine("SHOW reload=arrow");
+        return ok;
+    }
+
+    // One arrow key to the list window only (no global input), then let it settle.
+    void Arrow(bool down)
+    {
+        int vk = down ? 0x28 : 0x26, scan = down ? 0x50 : 0x48;
+        int flags = 1 | (scan << 16) | (1 << 24);
+        Check(PostMessageW(hwnd, 0x100, new IntPtr(vk), new IntPtr(flags)));
+        Check(PostMessageW(hwnd, 0x101, new IntPtr(vk), new IntPtr(unchecked(flags | (3 << 30)))));
+        Thread.Sleep(400);
+    }
+
+    // The patient-ID edit box, checked to belong to G3PACS, holding `id`.
+    protected IntPtr PatientBox(AutomationElement edit, string id)
+    {
+        Check(Id(edit) == id);
+        var handle = new IntPtr(edit.Current.NativeWindowHandle);
+        int owner;
+        Check(handle != IntPtr.Zero && GetWindowThreadProcessId(handle, out owner) != 0 && owner == pid);
+        return handle;
+    }
+
+    // One Enter to that edit box only: no global key injection.
+    protected static void PressEnter(IntPtr handle)
+    {
+        Check(PostMessageW(handle, 0x100, new IntPtr(13), new IntPtr(0x001c0001)));
+        Check(PostMessageW(handle, 0x101, new IntPtr(13), new IntPtr(unchecked((int)0xc01c0001))));
+    }
+}

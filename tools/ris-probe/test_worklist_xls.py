@@ -51,3 +51,26 @@ class XlsTest(unittest.TestCase):
         self.assertIn("無法辨識", result)
         self.assertNotIn("private", result)
 
+
+
+class CandidatesTest(unittest.TestCase):
+    def test_candidates_order_and_dedupe(self):
+        from worklist_xls import candidates
+        sheet = Sheet(["病歷號", "檢單號"], ["0291880", "A12345"], ["0291880", "A12346"],
+                      ["0300001", "B22222"], ["0400002", "C33333"])
+        self.assertEqual(candidates(sheet), [("0291880", "A12345"), ("0300001", "B22222")])
+
+    def test_candidates_skip_invalid(self):
+        from worklist_xls import candidates
+        sheet = Sheet(["private-title"], ["檢查名稱", "病歷號", "檢單號"],
+                      ["x", "abc", "A12345"], ["x", "", "A12345"], ["x", "0000", "A12345"],
+                      ["x", "500001", "A1"], ["x", "700003", "A 12345"], ["x", 291880.0, "D44444"], ["x", "600002", 77777.0], ["x", "600003", "E55555"])
+        # Numeric cells may have lost leading zeros (0291880 -> 291880.0): skipped.
+        self.assertEqual(candidates(sheet), [("600003", "E55555")])
+
+    def test_candidates_requires_unique_columns(self):
+        from worklist_xls import candidates
+        with self.assertRaises(ValueError):
+            candidates(Sheet(["病歷號", "病歷號碼", "檢單號"], ["1234", "1234", "A12345"]))
+        with self.assertRaises(ValueError):
+            candidates(Sheet(["檢查名稱", "病歷號"], ["x", "1234"]))

@@ -3,140 +3,17 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 
-sealed class PacsTrial
+sealed class PacsTrial : PacsSession
 {
-    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr key, IntPtr flags);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
-    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
-        IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr count);
-
-    static readonly string[] Needed = { PacsLocate.PatientKey, "流水單號", "檢查日期" };
-    const int PatientColumn = 0, AccessionColumn = 1;
-
-    readonly IntPtr mdiClient, hwnd;
-    readonly AutomationElement child, list;
-    readonly GridPattern grid;
-    readonly SelectionPattern selection;
-    readonly int pid;
-    readonly int[] columns;
-    string patient, original;
-    HashSet<string> expected;
+    string original;
     int changes;
 
-    static void Check(bool ok, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+    PacsTrial(IntPtr client) : base(client)
     {
-        if (!ok) throw new InvalidOperationException("CHECK_" + line);
-    }
-
-    PacsTrial(IntPtr client)
-    {
-        mdiClient = client;
-        int owner;
-        Check(GetWindowThreadProcessId(mdiClient, out owner) != 0);
-        using (var p = Process.GetProcessById(owner))
-            Check(String.Equals(p.ProcessName, "G3PACS", StringComparison.OrdinalIgnoreCase));
-        child = PacsLocate.ActiveChild(mdiClient);
-        list = PacsLocate.List(child, Needed);
-        pid = list.Current.ProcessId;
-        Check(pid == owner);
-        hwnd = new IntPtr(list.Current.NativeWindowHandle);
-        Check(hwnd != IntPtr.Zero);
-        columns = PacsLocate.Columns(list, Needed);
-        grid = (GridPattern)list.GetCurrentPattern(GridPattern.Pattern);
-        selection = (SelectionPattern)list.GetCurrentPattern(SelectionPattern.Pattern);
-    }
-
-    // The query screen, worklist and column order must stay as they were at start.
-    void CheckLayout()
-    {
-        Check(Automation.Compare(PacsLocate.ActiveChild(mdiClient), child));
-        Check(!list.Current.IsOffscreen);
-        Check(PacsLocate.SameColumns(PacsLocate.Columns(list, Needed), columns));
-    }
-
-    AutomationElement Field()
-    {
-        return PacsLocate.PatientField(list);
-    }
-
-    static string Id(AutomationElement field)
-    {
-        string s = ((ValuePattern)field.GetCurrentPattern(ValuePattern.Pattern)).Current.Value;
-        Check(Regex.IsMatch(s, @"\A[0-9]{4,16}\z") && s.Trim('0').Length > 0);
-        return s;
-    }
-
-    string Cell(int row, int column)
-    {
-        return PacsLocate.CellText(grid, row, columns[column], Needed[column]);
-    }
-
-    // Do not select anything unless the entire result set still matches.
-    Dictionary<string,AutomationElement> Snapshot()
-    {
-        CheckLayout();
-        Check(Id(Field()) == patient);
-        int n = grid.Current.RowCount;
-        Check(n >= 2 && n <= 100);
-        var items = list.FindAll(TreeScope.Children,
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem));
-        Check(items.Count == n);
-        var map = new Dictionary<string,AutomationElement>();
-        for (int i = 0; i < n; ++i) {
-            Check(Cell(i, PatientColumn) == patient);
-            var acc = Cell(i, AccessionColumn);
-            var cell = grid.GetItem(i, columns[AccessionColumn]);
-            Check(Automation.Compare(TreeWalker.RawViewWalker.GetParent(cell), items[i]));
-            Check(acc.Length >= 5 && !map.ContainsKey(acc));
-            map.Add(acc, items[i]);
-        }
-        Check(grid.Current.RowCount == n && (expected == null || expected.SetEquals(map.Keys)));
-        return map;
-    }
-
-    string Selected(Dictionary<string,AutomationElement> map)
-    {
-        var current = selection.Current.GetSelection();
-        if (current.Length == 0) return "";
-        Check(current.Length == 1);
-        foreach (var pair in map)
-            if (Automation.Compare(current[0], pair.Value)) return pair.Key;
-        throw new InvalidOperationException();
-    }
-
-    AutomationElement Document()
-    {
-        var doc = PacsLocate.Report(child);
-        Check(doc.Current.ProcessId == pid);
-        return doc;
-    }
-
-    bool ReadStable(string acc)
-    {
-        var doc = Document();
-        var timer = Stopwatch.StartNew();
-        string previous = "";
-        var map = Snapshot();
-        while (timer.ElapsedMilliseconds < 5000) {
-            Check(Selected(map) == acc);
-            var text = ((TextPattern)doc.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(-1).Trim();
-            string value = ((ValuePattern)doc.GetCurrentPattern(ValuePattern.Pattern)).Current.Value.Trim();
-            bool ok = text.Length > acc.Length && Regex.IsMatch(text,
-                @"(?<![0-9A-Za-z])" + Regex.Escape(acc) + @"(?![0-9A-Za-z])") &&
-                Regex.Replace(text, @"\s", "") == Regex.Replace(value, @"\s", "");
-            if (ok && previous == text) {
-                Check(Selected(Snapshot()) == acc);
-                return true;
-            }
-            previous = ok ? text : "";
-            Thread.Sleep(220);
-        }
-        return false;
+        minRows = 2;
     }
 
     void Prepare()
@@ -153,10 +30,7 @@ sealed class PacsTrial
     {
         Check(Selected(Snapshot()) == original);
         var edit = Field();
-        Check(Id(edit) == patient);
-        var handle = new IntPtr(edit.Current.NativeWindowHandle);
-        int owner;
-        Check(handle != IntPtr.Zero && GetWindowThreadProcessId(handle,out owner) != 0 && owner == pid);
+        var handle = PatientBox(edit, patient);
         StructureChangedEventHandler handler = delegate(object sender, StructureChangedEventArgs args) {
             Interlocked.Increment(ref changes);
         };
@@ -165,8 +39,7 @@ sealed class PacsTrial
             // Use the already verified, populated filter. No write to other criteria.
             Check(Id(edit) == patient);
             Interlocked.Exchange(ref changes, 0);
-            Check(PostMessageW(handle, 0x100, new IntPtr(13), new IntPtr(0x001c0001)));
-            Check(PostMessageW(handle, 0x101, new IntPtr(13), new IntPtr(unchecked((int)0xc01c0001))));
+            PressEnter(handle);
             Console.WriteLine("QUERY submitted=true");
             bool transition = false;
             var timer = Stopwatch.StartNew();
@@ -186,17 +59,6 @@ sealed class PacsTrial
         } finally {
             Automation.RemoveStructureChangedEventHandler(list, handler);
         }
-    }
-
-    void Select(string acc)
-    {
-        var map = Snapshot();
-        if (Selected(map) == acc) return;
-        var item = map[acc];
-        Check(item.Current.IsEnabled && !item.Current.IsOffscreen);
-        ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
-        Thread.Sleep(220);
-        Check(Selected(Snapshot()) == acc);
     }
 
     int Run()
@@ -242,12 +104,8 @@ sealed class PacsTrial
             if (Console.ReadLine() != "RUN" || timer.Elapsed.TotalSeconds > 180) return 3;
             return t.Run();
         } catch (Exception e) {
-            // Only our own fixed codes are printed; never other exception text.
-            string code = e.Message ?? "";
-            Console.WriteLine("STOP " + e.GetType().Name +
-                (code.StartsWith("LOCATE_") || code.StartsWith("CHECK_") ? " " + code : ""));
+            Console.WriteLine(StopLine(e));
             return 4;
         }
     }
 }
-
