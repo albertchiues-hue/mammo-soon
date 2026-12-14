@@ -40,7 +40,7 @@ from bridge import ris_bridge_setup
 
 
 APP_NAME = "Mammo Soon RIS Bridge"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 RUN_VALUE_NAME = "MammoSoonRisBridge"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MammoSoonRisBridge"
 NATIVE_HOST_NAME = "com.pohai.mammo_soon_bridge"
@@ -647,7 +647,7 @@ class InstallerApp:
         self._dpi = _get_cursor_monitor_dpi()
         self._scale = max(1.0, min(3.0, self._dpi / 96.0))
         self.root = tk.Tk()
-        self.root.title(f"{APP_NAME} 安裝程式")
+        self.root.title(f"{APP_NAME} v{APP_VERSION} 安裝程式")
         self.root.resizable(False, False)
         self.root.configure(bg=THEME["bg"])
         ico_path = _asset_path("mammo_soon.ico")

@@ -6,12 +6,22 @@
 
 ## 一、資料夾結構
 
-- `dist\MammoSoon\`：**左邊離線 Workstation 專用免安裝執行包**（內含 Python + RapidOCR 離線模型，直接複製整包過去即可執行，不需網路）。
-- `dist\MammoSoon-RightPC-Setup.exe`：**右邊報告電腦一鍵安裝程式**（內附 `RisBridgeAgent.jar` Java 1.4.2 橋接模組、`MammoRisBridge.exe` 本機橋接服務與最新版 Edge 擴充功能）。
+> 安裝檔都在 `安裝檔\`，只放最新版：`安裝檔\workstation\`（左邊工作站）與 `安裝檔\右邊電腦用\`，`安裝檔\BUILD_INFO.txt` 記錄版本、打包時間與 commit。
+
+- `安裝檔\workstation\MammoSoon-Workstation-v<版本>.zip`（解壓後為 `MammoSoon\`）：**左邊離線 Workstation 專用免安裝執行包**（內含 Python + RapidOCR 離線模型，直接複製整包過去即可執行，不需網路）。
+- `安裝檔\右邊電腦用\MammoSoon-RightPC-Setup-v<版本>.exe`：**右邊報告電腦一鍵安裝程式**（內附 `RisBridgeAgent.jar` Java 1.4.2 橋接模組、`MammoRisBridge.exe` 本機橋接服務與最新版 Edge 擴充功能）。
 - `right-pc\chrome-extension\`：右邊報告電腦的 **Edge / Chrome 擴充功能（MV3 全自動寫入＋多分頁病歷號防呆＋RIS 自動注入版）**。
 - `right-pc\bridge\` & `right-pc\ris_bridge\` & `right-pc\installer\`：右邊報告電腦的本地 RIS 橋接服務、Java 1.4.2 `RisBridgeAgent` 與 GUI 安裝程式原始碼（編譯腳本：`right-pc\Build-RightPcInstaller.ps1`）。
 - `right-pc\mammo_bridge_v1.ahk` / `right-pc\mammo_bridge_v2.ahk`：（選用備援）AutoHotkey 剪貼簿提示與 `F8` 快速切窗貼上腳本；使用全自動擴充功能時**無需執行 AHK**。
 - `workstation\`：左邊離線工作站 Python 原始碼與離線打包腳本。
+
+---
+
+## 版本號
+
+- 版本號只有一個來源：根目錄的 `VERSION` 檔。工作站、右側安裝程式、RIS 橋接與 Edge 擴充功能的版本常數都必須與它相同（測試會檢查）。
+- 程式裡看版本：工作站系統匣右鍵選單第一行與滑鼠提示、設定視窗標題；右側安裝程式視窗標題；RIS 橋接系統匣選單；Edge 擴充功能頁；任一 exe 右鍵 → 內容 → 詳細資料。
+- 發行：改 `VERSION` 與各版本常數、commit 後執行 `powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1`。已經有 `dist\v<版本>` 或同名 tag 指向別的 commit 時會拒絕打包，**同一個版本號只會有一份檔案**；程式有任何改動就要升版本號。
 
 ---
 
@@ -20,7 +30,7 @@
 1. **自包含離線執行（適用 Windows 10 Enterprise / LTSC）**：
    - 左邊離線 Workstation 介面採用自包含的 **PySide6 (Qt 6)** 搭配 **Rad Soon Design System**（免 WebView2 Runtime、免系統管理員權限、免網路，並支援深色/淺色切換與多螢幕混合 DPI 自動縮放）。
 2. **透過 Wormhole 複製到左邊電腦**：
-   - 將整個 `dist\MammoSoon` 資料夾複製到左邊 Workstation（例如 `C:\Tools\MammoSoon`）。
+   - 將 `安裝檔\workstation\MammoSoon-Workstation-v<版本>.zip` 解壓後的整個 `MammoSoon` 資料夾複製到左邊 Workstation（例如 `C:\Tools\MammoSoon`）。
 3. **啟動小工具**：
    - 雙擊執行 `MammoSoon.exe`（常駐於右下角系統匣，無需管理員權限，建議加入開機啟動）。
 4. **首次 5MP（2-port / 4-port）校準與實機 OCR 驗證**：
@@ -36,7 +46,7 @@
 ## 三、右邊聯網報告電腦安裝步驟（一鍵安裝程式＋Microsoft Edge）
 
 1. **執行右邊電腦一鍵安裝程式（含自帶 Java RIS 橋接）**：
-   - 在右邊報告電腦執行 `dist\MammoSoon-RightPC-Setup.exe`（若 Java 報告系統正在執行中，安裝完成後請重新啟動一次 RIS）。
+   - 在右邊報告電腦執行 `安裝檔\右邊電腦用\MammoSoon-RightPC-Setup-v<版本>.exe`（若 Java 報告系統正在執行中，安裝完成後請重新啟動一次 RIS）。
    - 安裝程式會自動將內附的 `RisBridgeAgent.jar` 安裝至 `C:\Program Files (x86)\Java\j2re1.4.2_19`（不影響 `jre6`），註冊 Edge/Chrome Native Messaging 自動喚醒並常駐 `MammoRisBridge.exe`。
    - 若本機同時安裝有 **Rad Soon** 或 **PACS-RIS Guard**，會透過版本檢查與 `risbridge_users` 標記安全共用 `RisBridgeAgent.jar`。
 2. **載入 Edge 擴充功能（首次或更新時執行）**：

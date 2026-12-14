@@ -6,6 +6,8 @@ import threading
 from typing import Any, Callable
 
 from PIL import Image
+
+from workstation import __version__
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QGuiApplication, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
@@ -86,7 +88,7 @@ class CalibrateDialog(QDialog):
         self._theme: str = str(self._config.get("theme", "dark"))
         self._scale_mult: float = 1.0
 
-        self.setWindowTitle("乳攝小工具設定與 5MP OCR 測試")
+        self.setWindowTitle(f"乳攝小工具設定與 5MP OCR 測試 — Mammo Soon v{__version__}")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
