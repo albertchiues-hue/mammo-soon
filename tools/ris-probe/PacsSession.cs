@@ -13,6 +13,8 @@ using System.Windows.Automation;
 class PacsSession
 {
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr key, IntPtr flags);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] protected static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] protected static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
         IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr count);
@@ -222,7 +224,8 @@ class PacsSession
         Select(acc);
         if (ReadStable(acc)) return true;
         // Writing the patient box leaves keyboard focus there; G3PACS seems to load
-        // the report of the focused row, so move focus onto the row (no mouse).
+        // the report of the focused row, so make it active and focus the row (no mouse).
+        Activate();
         Focus(acc);
         if (ReadStable(acc)) {
             Console.WriteLine("SHOW reload=focus");
@@ -245,6 +248,19 @@ class PacsSession
         bool ok = ReadStable(acc);
         if (ok) Console.WriteLine("SHOW reload=reclick");
         return ok;
+    }
+
+    // Bring the G3PACS top-level window (the query area's root) to the foreground, as a
+    // user's click would. G3PACS may not load reports while it is inactive.
+    protected bool Activate()
+    {
+        var root = GetAncestor(mdiClient, 2);
+        Check(root != IntPtr.Zero);
+        try {
+            AutomationElement.FromHandle(root).SetFocus();
+        } catch (InvalidOperationException) { }
+        Thread.Sleep(300);
+        return GetForegroundWindow() == root;
     }
 
     // Keyboard focus to this row through UI Automation, then check it is still the selection.
