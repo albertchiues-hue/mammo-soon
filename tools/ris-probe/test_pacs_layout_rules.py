@@ -4,7 +4,7 @@ import re
 from unittest import TestCase
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ["PacsLocate.cs", "PacsTrial.cs", "PacsColumns.cs"]
+SOURCES = ["PacsLocate.cs", "PacsSession.cs", "PacsTrial.cs", "PacsColumns.cs", "PacsSwitch.cs"]
 FORBIDDEN = {
     "screen geometry": r"BoundingRectangle|\.Left\b|\.Top\b|\.Bottom\b|\.Right\b",
     "fixed column count": r"[!=]=\s*16\b",
