@@ -31,6 +31,12 @@ THEME_CHOICES = [
     ("light", "淺色 (日間)"),
 ]
 
+TRANSPORT_CHOICES = [
+    ("serial_then_clipboard", "優先序列線（無連線自動剪貼簿）"),
+    ("serial", "僅使用序列線 (COM)"),
+    ("clipboard", "僅使用剪貼簿"),
+]
+
 UI_SCALE_CHOICES = [
     ("auto", "自動依螢幕 DPI"),
     ("100%", "100%"),
@@ -45,6 +51,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mouse_button": "none",
     "theme": "dark",
     "ui_scale": "auto",
+    "transport": "serial_then_clipboard",
+    "serial_port": "auto",
     # Longest side of the downscaled image used to *find* text (recognition stays native)
     "det_max_dim": 1600,
     # Retry near the cursor for missing rulers or unresolved mm/cm lines.

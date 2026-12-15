@@ -27,6 +27,7 @@ from app.stats_store import StatsStore
 from bridge import mammo_ris_inject, ris_bridge_setup
 from workstation.clipboard_win import get_clipboard_text
 from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
+from workstation.serial_link import SerialReceiverManager
 
 APP_TITLE = "Mammo Soon Right-PC"
 MUTEX_NAME = "Local\\MammoSoonRightApp"
@@ -206,9 +207,12 @@ class RightPcController:
     """Tray-resident controller hosting RightPcMainWindow, clipboard watcher, and RIS auto-sync."""
 
     def __init__(self, *, minimized: bool = False) -> None:
-        from PySide6.QtCore import Qt, QTimer
+        from PySide6.QtCore import QObject, Qt, QTimer, Signal
         from PySide6.QtGui import QAction, QGuiApplication, QIcon
         from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+        class _SerialUiBridge(QObject):
+            payloadReceived = Signal(str, str, object)
 
         _set_dpi_aware()
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -260,6 +264,10 @@ class RightPcController:
         test_ris_act.triggered.connect(self._test_ris_popup)
         menu.addAction(test_ris_act)
 
+        serial_act = QAction("查看序列埠連線狀態", menu)
+        serial_act.triggered.connect(self._serial_status_popup)
+        menu.addAction(serial_act)
+
         repair_act = QAction("安裝／修復 Java RIS 外掛", menu)
         repair_act.triggered.connect(self._repair_java_popup)
         menu.addAction(repair_act)
@@ -296,6 +304,15 @@ class RightPcController:
         if ris_bridge_setup.ris_agent_auto_install_enabled(_settings_dir()):
             threading.Thread(target=self._ris_bridge_install_loop, daemon=True).start()
 
+        self._serial_bridge = _SerialUiBridge(self.qt_app)
+        self._serial_bridge.payloadReceived.connect(self._handle_serial_payload_ui)
+        self._serial_mgr = SerialReceiverManager(
+            self._on_serial_payload_bg,
+            port_setting=str(self.config.get("serial_port") or "auto"),
+        )
+        if self.config.get("serial_enabled", True):
+            self._serial_mgr.start()
+
         if not minimized:
             self.show_window()
 
@@ -304,6 +321,10 @@ class RightPcController:
     def _on_config_saved(self, new_cfg: dict) -> None:
         self.config = dict(new_cfg)
         save_config(self.config)
+        self._serial_mgr.reconfigure(
+            bool(self.config.get("serial_enabled", True)),
+            str(self.config.get("serial_port") or "auto"),
+        )
 
     def show_window(self) -> None:
         self.window.position_and_show()
@@ -353,6 +374,64 @@ class RightPcController:
         self.window.position_and_show()
         self.window.apply_workstation_payload(txt, sync_ris=True, force=False)
 
+    def _on_serial_payload_bg(self, port_name: str, raw_text: str) -> dict:
+        box: dict = {"done": threading.Event(), "result": None}
+        self._serial_bridge.payloadReceived.emit(port_name, raw_text, box)
+        deadline = 3.0
+        elapsed = 0.0
+        while not box["done"].wait(0.05):
+            elapsed += 0.05
+            if self._closing or elapsed >= deadline:
+                return {"status": "error", "risPid": "", "message": "右機處理逾時"}
+        return box["result"] or {"status": "error", "risPid": "", "message": "未知錯誤"}
+
+    def _handle_serial_payload_ui(self, port_name: str, raw_text: str, box: dict) -> None:
+        try:
+            meta = decode_payload_meta(raw_text)
+            if not meta or not meta.get("findings"):
+                box["result"] = {"status": "error", "risPid": "", "message": "病灶格式無效"}
+                return
+            key = f"id:{meta['id']}" if meta.get("id") else raw_text.strip()
+            if key == self._last_payload_key:
+                cur_pid = self.window._last_ris_pid or self.window._pid_field.text()
+                box["result"] = {
+                    "status": "applied",
+                    "risPid": cur_pid,
+                    "message": f"已透過序列線 ({port_name}) 套用",
+                }
+                return
+            self.window.position_and_show()
+            applied = self.window.apply_workstation_payload(raw_text, sync_ris=True, force=False)
+            cur_pid = self.window._last_ris_pid or self.window._pid_field.text()
+            if applied:
+                self._last_payload_key = key
+                box["result"] = {
+                    "status": "applied",
+                    "risPid": cur_pid,
+                    "message": f"已透過序列線 ({port_name}) 套用",
+                }
+            elif self.window._pending_payload is not None:
+                box["result"] = {
+                    "status": "mismatch",
+                    "risPid": cur_pid,
+                    "message": f"右機 RIS 病歷號不符（RIS: {cur_pid or '空白'}）",
+                }
+            else:
+                box["result"] = {"status": "error", "risPid": cur_pid, "message": "套用病灶失敗"}
+        finally:
+            box["done"].set()
+
+    def _serial_status_popup(self) -> None:
+        if not self.config.get("serial_enabled", True):
+            self._QMessageBox.information(self.window, APP_TITLE, "目前設定為停用 USB 序列線接收。")
+            return
+        ports = self._serial_mgr.active_ports()
+        if ports:
+            msg = f"USB 序列線監聽中：{', '.join(ports)}"
+        else:
+            msg = "目前未偵測到可用序列埠（僅監聽剪貼簿）"
+        self._QMessageBox.information(self.window, APP_TITLE, msg)
+
     def _ris_bridge_install_loop(self) -> None:
         import time
 
@@ -401,6 +480,10 @@ class RightPcController:
 
     def quit(self) -> None:
         self._closing = True
+        try:
+            self._serial_mgr.stop()
+        except Exception:
+            pass
         self.tray.hide()
         self.qt_app.quit()
 

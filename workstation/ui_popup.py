@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from workstation import __version__
 from workstation.clipboard_win import set_clipboard_text
 from workstation.config import save_config
+from workstation.serial_link import SerialSender
 from workstation.ocr_engine import (
     CaptureResult,
     MeasurementCandidate,
@@ -90,11 +91,13 @@ class PopupWindow(QWidget):
         config_getter: Callable[[], dict[str, Any]],
         on_open_settings: Callable[[], None],
         on_config_changed: Callable[[dict[str, Any]], None] | None = None,
+        serial_sender: SerialSender | None = None,
     ) -> None:
         super().__init__(None)
         self._get_config = config_getter
         self._on_open_settings = on_open_settings
         self._on_config_changed = on_config_changed
+        self._serial_sender = serial_sender or SerialSender()
 
         self._active_type: str = "mass"
         self._detected_side: str | None = None
@@ -1021,18 +1024,49 @@ class PopupWindow(QWidget):
             study_date=self._date_field.text() or None,
             pid_candidates=[typed_pid] if typed_pid else None,
         )
-        try:
-            set_clipboard_text(payload)
-        except Exception as exc:
-            self._set_error(f"寫入剪貼簿失敗: {exc}")
-            self._set_footer_status("寫入剪貼簿失敗", "danger")
-            return
+
+        cfg = self._get_config()
+        transport = str(cfg.get("transport") or "serial_then_clipboard")
+        serial_port = str(cfg.get("serial_port") or "auto")
+
+        sent_via_serial = False
+        serial_port_used = ""
+        serial_fallback = False
+
+        if transport in ("serial_then_clipboard", "serial"):
+            sres = self._serial_sender.send_payload(payload, port_setting=serial_port)
+            if sres.ok:
+                sent_via_serial = True
+                serial_port_used = sres.port
+            elif sres.status == "mismatch":
+                self._set_error(sres.message or f"右機 RIS 病歷號不符（RIS: {sres.ris_pid}）")
+                self._set_footer_status("右機病歷號不符，已攔截", "danger")
+                return
+            elif transport == "serial" or not sres.fallback_needed:
+                self._set_error(f"序列線傳送失敗：{sres.message or sres.error or '未偵測到右機'}")
+                self._set_footer_status("序列線未連線", "danger")
+                return
+            else:
+                serial_fallback = True
+
+        if not sent_via_serial:
+            try:
+                set_clipboard_text(payload)
+            except Exception as exc:
+                self._set_error(f"寫入剪貼簿失敗: {exc}")
+                self._set_footer_status("寫入剪貼簿失敗", "danger")
+                return
 
         count = len(findings_to_send)
         self._queue.clear()
         self._render_queue(relayout=False)
         self._reset_current_fields(keep_side=False, relayout=False)
-        self._set_footer_status(f"已複製 {count} 筆病灶，Edge 將自動寫入報告頁", "success")
+        if sent_via_serial:
+            self._set_footer_status(f"已透過序列線 ({serial_port_used}) 傳送 {count} 筆病灶至右機", "success")
+        elif serial_fallback:
+            self._set_footer_status(f"已複製 {count} 筆病灶至剪貼簿（未偵測到序列線）", "success")
+        else:
+            self._set_footer_status(f"已複製 {count} 筆病灶，右側程式將自動接收", "success")
         if self.isVisible():
             self._fit_and_position(preserve_pos=True)
         QTimer.singleShot(900, self.hide)

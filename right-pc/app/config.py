@@ -25,6 +25,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "theme": "light",
     "ui_scale": "auto",
     "auto_clipboard": True,
+    "serial_enabled": True,
+    "serial_port": "auto",
     "auto_ris_inject": True,
     "replace_on_paste": False,
 }

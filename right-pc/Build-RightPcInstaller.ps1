@@ -72,6 +72,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
         --hidden-import bridge.ris_bridge_setup `
         --hidden-import workstation.schema `
         --hidden-import workstation.clipboard_win `
+        --hidden-import workstation.serial_link `
         --add-data "$JarPath;ris_bridge" `
         --add-data "$SelectorsPath;." `
         --add-data "$IcoPath;assets" `

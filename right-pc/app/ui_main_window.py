@@ -71,6 +71,7 @@ from app.ui_theme_color import (
 )
 from bridge import mammo_ris_inject
 from workstation.clipboard_win import get_clipboard_text, set_clipboard_text
+from workstation.serial_link import list_serial_ports, normalize_port_setting
 from workstation.schema import (
     ASYM_TYPE_OPTIONS,
     CALC_DISTRIBUTION_OPTIONS,
@@ -301,7 +302,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self._cfg = dict(cfg)
         self.setWindowTitle("Mammo Soon 右側設定")
-        self.resize(520, 360)
+        self.resize(520, 440)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 16)
@@ -324,6 +325,32 @@ class SettingsDialog(QDialog):
         self._rad_combo.setCurrentText(str(cfg.get("default_radiologist") or DEFAULT_RADIOLOGIST))
         lay.addWidget(self._rad_combo)
 
+        self._serial_chk = QCheckBox("啟用 USB 序列線自動接收左側病灶（優先於剪貼簿）", self)
+        self._serial_chk.setChecked(bool(cfg.get("serial_enabled", True)))
+        lay.addWidget(self._serial_chk)
+
+        port_row = QHBoxLayout()
+        port_row.setSpacing(8)
+        port_lbl = QLabel("序列埠 (COM)", self)
+        port_lbl.setObjectName("FieldLabel")
+        port_row.addWidget(port_lbl)
+        self._serial_port_combo = QComboBox(self)
+        self._serial_port_combo.setEditable(True)
+        self._serial_port_combo.addItem("自動偵測 (auto)", "auto")
+        detected_ports = list_serial_ports()
+        for p in detected_ports:
+            self._serial_port_combo.addItem(p, p)
+        saved_port = normalize_port_setting(cfg.get("serial_port", "auto"))
+        if saved_port != "auto" and saved_port not in detected_ports:
+            self._serial_port_combo.addItem(saved_port, saved_port)
+        p_idx = self._serial_port_combo.findData(saved_port)
+        if p_idx >= 0:
+            self._serial_port_combo.setCurrentIndex(p_idx)
+        else:
+            self._serial_port_combo.setCurrentText(saved_port)
+        port_row.addWidget(self._serial_port_combo, 1)
+        lay.addLayout(port_row)
+
         self._auto_clip_chk = QCheckBox("背景自動監聽左側傳來的剪貼簿病灶", self)
         self._auto_clip_chk.setChecked(bool(cfg.get("auto_clipboard", True)))
         lay.addWidget(self._auto_clip_chk)
@@ -342,13 +369,25 @@ class SettingsDialog(QDialog):
         btns.addWidget(save_btn)
         lay.addLayout(btns)
 
+        apply_color_palette(self, theme_name)
         self.setStyleSheet(build_color_qss(theme_name, scale_mult))
+
+    def _selected_serial_port(self) -> str:
+        cur_txt = self._serial_port_combo.currentText().strip()
+        if "auto" in cur_txt.lower():
+            return "auto"
+        data = self._serial_port_combo.currentData()
+        if data and str(self._serial_port_combo.itemText(self._serial_port_combo.currentIndex())).strip() == cur_txt:
+            return normalize_port_setting(str(data))
+        return normalize_port_setting(cur_txt)
 
     def result_config(self) -> dict[str, Any]:
         out = dict(self._cfg)
         out["report_api_url"] = self._api_field.text() or DEFAULT_REPORT_API_URL
         out["default_hospital"] = self._hosp_field.text() or DEFAULT_HOSPITAL
         out["default_radiologist"] = self._rad_combo.currentText().strip() or DEFAULT_RADIOLOGIST
+        out["serial_enabled"] = bool(self._serial_chk.isChecked())
+        out["serial_port"] = self._selected_serial_port()
         out["auto_clipboard"] = bool(self._auto_clip_chk.isChecked())
         return out
 
