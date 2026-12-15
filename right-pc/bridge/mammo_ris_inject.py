@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -392,6 +393,222 @@ def read_ris_state() -> Dict[str, Any]:
         "error": "",
         "message": "RIS 連線正常",
     }
+
+
+_RE_RIS_DATE_YMD = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:[T\s].*)?$")
+_RE_RIS_DATE_COMPACT = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+
+
+def normalize_ris_date(raw: Optional[str]) -> str:
+    """Normalize RIS date strings ('YYYY.MM.DD', 'YYYY/MM/DD', 'YYYYMMDD', timestamps) to 'YYYY-MM-DD'."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = _RE_RIS_DATE_YMD.match(s)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        m2 = _RE_RIS_DATE_COMPACT.match(s)
+        if not m2:
+            return ""
+        y, mo, d = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+    if not (1900 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31):
+        return ""
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+def _extract_patient_panel_name(comps: List[Dict[str, Any]]) -> str:
+    """Best-effort extraction of patient name from PatientBasicPanel components (v6 fallback)."""
+    panel_comps = [c for c in comps if isinstance(c, dict) and "PatientBasicPanel" in str(c.get("path") or "")]
+    for lbl in panel_comps:
+        cls = str(lbl.get("class") or "")
+        if "Label" not in cls:
+            continue
+        txt = str(lbl.get("text") or "").strip()
+        if "姓名" not in txt:
+            continue
+        for sep in (":", "："):
+            if sep in txt:
+                after = txt.split(sep, 1)[1].strip()
+                if after:
+                    return after
+        lx, ly, lw, lh = int(lbl.get("x") or 0), int(lbl.get("y") or 0), int(lbl.get("w") or 0), int(lbl.get("h") or 0)
+        lcx = lx + lw // 2
+        best_val = ""
+        best_score = 10**9
+        for cand in panel_comps:
+            if cand is lbl or not cand.get("isTextInput"):
+                continue
+            val = str(cand.get("text") or "").strip()
+            if not val:
+                continue
+            cx = int(cand.get("x") or 0) + int(cand.get("w") or 0) // 2
+            cy = int(cand.get("y") or 0)
+            dy_below = cy - (ly + lh)
+            if -6 <= dy_below <= 55 and abs(cx - lcx) <= max(lw, int(cand.get("w") or 0)) // 2 + 16:
+                score = abs(dy_below) * 2 + abs(cx - lcx)
+                if score < best_score:
+                    best_score = score
+                    best_val = val
+            elif abs((cy + int(cand.get("h") or 0) // 2) - (ly + lh // 2)) <= 14:
+                dx = int(cand.get("x") or 0) - (lx + lw)
+                if -8 <= dx <= 240 and abs(dx) < best_score:
+                    best_score = abs(dx)
+                    best_val = val
+        if best_val:
+            return best_val
+    return ""
+
+
+def _empty_demographics(
+    *,
+    ok: bool = False,
+    bridge_running: bool = False,
+    agent_version: int = 0,
+    error: str = "",
+    message: str = "",
+) -> Dict[str, Any]:
+    return {
+        "ok": ok,
+        "bridgeRunning": bridge_running,
+        "agentVersion": agent_version,
+        "patientId": "",
+        "accessionNo": "",
+        "patientName": "",
+        "nationalId": "",
+        "birthDate": "",
+        "examDate": "",
+        "examCode": "",
+        "doctorName": "",
+        "techName": "",
+        "remark": "",
+        "demographicsComplete": False,
+        "needsRisRestartForIdDob": False,
+        "error": error,
+        "message": message,
+    }
+
+
+def read_ris_patient_demographics() -> Dict[str, Any]:
+    """Read patient demographics (including nationalId & birthDate on Agent v7+) from RIS."""
+    try:
+        ping = _request("ping", timeout=1.5)
+    except Exception:
+        return _empty_demographics(error="BRIDGE_NOT_RUNNING", message=ERROR_MESSAGES["BRIDGE_NOT_RUNNING"])
+
+    if not ping.get("ok"):
+        code = str(ping.get("error") or "BRIDGE_NOT_RUNNING")
+        return _empty_demographics(error=code, message=ERROR_MESSAGES.get(code, code))
+
+    agent_ver = int(ping.get("agentVersion") or 0)
+    if agent_ver < MIN_AGENT_VERSION:
+        return _empty_demographics(
+            bridge_running=True,
+            agent_version=agent_ver,
+            error="AGENT_TOO_OLD",
+            message=ERROR_MESSAGES["AGENT_TOO_OLD"],
+        )
+
+    sel = load_selectors()
+    if agent_ver >= 7:
+        try:
+            row_resp = _request(
+                "read_worklist_row",
+                timeout=3.0,
+                patientPath=sel.get("patientPath"),
+                accessionPath=sel.get("accessionPath"),
+            )
+        except Exception as exc:
+            return _empty_demographics(
+                agent_version=agent_ver,
+                error="BRIDGE_NOT_RUNNING",
+                message=f"{ERROR_MESSAGES['BRIDGE_NOT_RUNNING']}（{exc}）",
+            )
+        if not row_resp.get("ok"):
+            code = str(row_resp.get("error") or "UNKNOWN")
+            return _empty_demographics(
+                bridge_running=True,
+                agent_version=agent_ver,
+                error=code,
+                message=ERROR_MESSAGES.get(code, code),
+            )
+
+        vis_pid = str(row_resp.get("visiblePatientId") or "").strip()
+        vis_acc = str(row_resp.get("visibleAccessionNo") or "").strip()
+        row_found = bool(row_resp.get("rowFound"))
+        row_matches = bool(row_resp.get("rowMatchesVisible"))
+        row_pid = str(row_resp.get("patientId") or "").strip()
+        effective_pid = row_pid or vis_pid
+
+        if row_found and row_matches and effective_pid:
+            return {
+                "ok": True,
+                "bridgeRunning": True,
+                "agentVersion": agent_ver,
+                "patientId": effective_pid,
+                "accessionNo": str(row_resp.get("accessionNo") or "").strip() or vis_acc,
+                "patientName": str(row_resp.get("patientName") or "").strip(),
+                "nationalId": str(row_resp.get("nationalId") or "").strip().upper(),
+                "birthDate": normalize_ris_date(row_resp.get("birthDate")),
+                "examDate": normalize_ris_date(row_resp.get("examDate")),
+                "examCode": str(row_resp.get("examCode") or "").strip(),
+                "doctorName": str(row_resp.get("doctorName") or "").strip(),
+                "techName": str(row_resp.get("techName") or "").strip(),
+                "remark": str(row_resp.get("remark") or "").strip(),
+                "demographicsComplete": True,
+                "needsRisRestartForIdDob": False,
+                "error": "",
+                "message": "已讀取 RIS 完整病人資料",
+            }
+
+        # Stale or missing worklist row: never mix another patient's ID/DOB
+        out = _empty_demographics(
+            ok=True,
+            bridge_running=True,
+            agent_version=agent_ver,
+            message="僅讀取到 RIS 畫面病歷號（未開啟或清單未對齊該筆病人）",
+        )
+        out["patientId"] = vis_pid
+        out["accessionNo"] = vis_acc
+        return out
+
+    # Agent v6 fallback: visible Patient ID, Accession, and optional PatientBasicPanel name
+    try:
+        state, _ = _read_exam_state(sel)
+    except Exception as exc:
+        return _empty_demographics(
+            agent_version=agent_ver,
+            error="BRIDGE_NOT_RUNNING",
+            message=f"{ERROR_MESSAGES['BRIDGE_NOT_RUNNING']}（{exc}）",
+        )
+    if not state.get("ok"):
+        code = str(state.get("error") or "UNKNOWN")
+        return _empty_demographics(
+            bridge_running=True,
+            agent_version=agent_ver,
+            error=code,
+            message=ERROR_MESSAGES.get(code, code),
+        )
+
+    pat_name = ""
+    try:
+        insp = _request("inspect", timeout=3.0, mask=False)
+        if insp.get("ok"):
+            pat_name = _extract_patient_panel_name(insp.get("components") or [])
+    except Exception:
+        pat_name = ""
+
+    out = _empty_demographics(
+        ok=True,
+        bridge_running=True,
+        agent_version=agent_ver,
+        message="RIS 外掛尚未重開升級（v6）：已讀取病歷號／單號，請重開 RIS 以取得身分證與生日",
+    )
+    out["patientId"] = str(state.get("patientId") or "").strip()
+    out["accessionNo"] = str(state.get("accessionNo") or "").strip()
+    out["patientName"] = pat_name
+    out["needsRisRestartForIdDob"] = True
+    return out
 
 
 def report_text_hash(text: str) -> str:

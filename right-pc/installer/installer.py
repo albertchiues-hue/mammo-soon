@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-Mammo Soon Right-PC RIS Bridge Installer
-----------------------------------------
+Mammo Soon Right-PC Installer
+-----------------------------
 Single-file HKCU installer (with optional UAC elevation only when writing
 RisBridgeAgent.jar into Program Files (x86)\\Java\\j2re1.4.2_19):
-  1. Installs MammoRisBridge.exe, RisBridgeAgent.jar, ris_selectors.json,
-     and chrome-extension/ into %LOCALAPPDATA%\\MammoSoonRisBridge.
-  2. Registers Microsoft Edge & Google Chrome Native Messaging Host
-     (auto-launches MammoRisBridge when mammo.html triggers RIS status/inject).
-  3. Installs/upgrades bundled RisBridgeAgent.jar into the Pohai RIS Java 1.4.2 JRE
+  1. Installs MammoSoonRight.exe, RisBridgeAgent.jar, and ris_selectors.json
+     into %LOCALAPPDATA%\\MammoSoonRisBridge (cleans up legacy v1.3.x Edge extension
+     and Native Messaging bridge files during upgrade/uninstall).
+  2. Installs/upgrades bundled RisBridgeAgent.jar into the Pohai RIS Java 1.4.2 JRE
      (never touches jre6 or j2re1.4.2_08; shares safely with RadSoon/PacsRisGuard).
-  4. Optionally adds Windows HKCU startup background run & Desktop shortcut.
+  3. Optionally adds Windows HKCU startup background run (--minimized) & Desktop shortcut.
 """
 
 from __future__ import annotations
@@ -39,12 +38,13 @@ if _RIGHT_PC_DIR not in sys.path:
 from bridge import ris_bridge_setup
 
 
-APP_NAME = "Mammo Soon RIS Bridge"
-APP_VERSION = "1.3.2"
-RUN_VALUE_NAME = "MammoSoonRisBridge"
+APP_NAME = "Mammo Soon Right-PC"
+APP_VERSION = "1.4.0"
+EXE_NAME = "MammoSoonRight.exe"
+RUN_VALUE_NAME = "MammoSoonRight"
+LEGACY_RUN_VALUE_NAME = "MammoSoonRisBridge"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MammoSoonRisBridge"
-NATIVE_HOST_NAME = "com.pohai.mammo_soon_bridge"
-EXTENSION_ID = "amajnalemjbndabgoodlpbfejkepdeke"
+LEGACY_NATIVE_HOST_NAME = "com.pohai.mammo_soon_bridge"
 
 THEME = {
     "bg": "#F4F7FA",
@@ -72,10 +72,9 @@ RIS_BRIDGE_STATUS_TEXT = {
     "no_bundle": "安裝封包缺少 RisBridgeAgent.jar",
 }
 
-
 INSTALL_MANIFEST_NAME = "mammo_soon_install.json"
-# Files earlier versions installed before the manifest existed (fallback for uninstall).
 _LEGACY_INSTALLED_FILES = (
+    EXE_NAME,
     "MammoRisBridge.exe",
     "RisBridgeAgent.jar",
     "ris_selectors.json",
@@ -95,7 +94,6 @@ def _rel_files_under(root: str, rel_prefix: str) -> List[str]:
 
 
 def _resolve_inside(install_dir: str, rel: str) -> Optional[str]:
-    """Absolute path of rel inside install_dir, or None if it escapes the folder."""
     base = os.path.normcase(os.path.abspath(install_dir))
     full = os.path.abspath(os.path.join(install_dir, rel))
     try:
@@ -130,8 +128,6 @@ def _installed_files_for_uninstall(install_dir: str) -> List[str]:
     files = _read_install_manifest(install_dir)
     if files is not None:
         return files
-    # Pre-manifest install: only our own fixed file names, plus the extension folder
-    # when it is recognisably ours.
     files = list(_LEGACY_INSTALLED_FILES) + [ris_bridge_setup.BRIDGE_SETTINGS_NAME]
     ext_dir = os.path.join(install_dir, "chrome-extension")
     try:
@@ -153,31 +149,24 @@ def desktop_shortcut_path() -> str:
     return os.path.join(desktop, f"{APP_NAME}.lnk")
 
 
-def build_native_host_manifest(install_dir: str) -> Dict[str, object]:
-    return {
-        "name": NATIVE_HOST_NAME,
-        "description": "Mammo Soon RIS Bridge Native Launcher",
-        "path": os.path.join(install_dir, "native_host.bat"),
-        "type": "stdio",
-        "allowed_origins": [f"chrome-extension://{EXTENSION_ID}/"],
-    }
+def legacy_desktop_shortcut_path() -> str:
+    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+    return os.path.join(desktop, "Mammo Soon RIS Bridge.lnk")
 
 
-def _payload_paths() -> Tuple[str, str, str, str]:
-    """Return (bridge_exe_src, ext_dir_src, jar_src, selectors_src)."""
+def _payload_paths() -> Tuple[str, str, str]:
+    """Return (app_exe_src, jar_src, selectors_src)."""
     if getattr(sys, "frozen", False):
         base = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "payload")
         return (
-            os.path.join(base, "MammoRisBridge.exe"),
-            os.path.join(base, "chrome-extension"),
+            os.path.join(base, EXE_NAME),
             os.path.join(base, "RisBridgeAgent.jar"),
             os.path.join(base, "ris_selectors.json"),
         )
     right_pc_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     repo_root = os.path.dirname(right_pc_dir)
     return (
-        os.path.join(repo_root, "dist", "MammoRisBridge.exe"),
-        os.path.join(right_pc_dir, "chrome-extension"),
+        os.path.join(repo_root, "dist", EXE_NAME),
         os.path.join(right_pc_dir, "ris_bridge", "dist", "RisBridgeAgent.jar"),
         os.path.join(right_pc_dir, "ris_bridge", "ris_selectors.json"),
     )
@@ -186,17 +175,18 @@ def _payload_paths() -> Tuple[str, str, str, str]:
 def _stop_running_bridge() -> None:
     if sys.platform != "win32":
         return
-    try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        subprocess.run(
-            ["taskkill", "/IM", "MammoRisBridge.exe", "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-            timeout=5,
-        )
-    except Exception:
-        pass
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    for img in (EXE_NAME, "MammoRisBridge.exe"):
+        try:
+            subprocess.run(
+                ["taskkill", "/IM", img, "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                timeout=5,
+            )
+        except Exception:
+            pass
 
 
 def _cleanup_old_backups(dst: str) -> None:
@@ -238,6 +228,38 @@ def _safe_copy_exe(src: str, dst: str) -> None:
             pass
     else:
         shutil.copy2(src, dst)
+
+
+def _cleanup_legacy_artifacts(install_dir: str) -> None:
+    """Remove obsolete v1.3.x bridge/extension files from install_dir."""
+    for legacy_name in ("MammoRisBridge.exe", "native_host.bat", "native_host.json"):
+        p = os.path.join(install_dir, legacy_name)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    ext_dir = os.path.join(install_dir, "chrome-extension")
+    if os.path.isdir(ext_dir):
+        try:
+            with open(os.path.join(ext_dir, "manifest.json"), "r", encoding="utf-8") as f:
+                is_ours = json.load(f).get("name") == "Mammo Soon"
+        except (OSError, ValueError, AttributeError):
+            is_ours = False
+        if is_ours:
+            shutil.rmtree(ext_dir, ignore_errors=True)
+
+
+def _cleanup_legacy_registry_and_shortcuts() -> None:
+    _delete_hkcu_tree(rf"Software\Microsoft\Edge\NativeMessagingHosts\{LEGACY_NATIVE_HOST_NAME}")
+    _delete_hkcu_tree(rf"Software\Google\Chrome\NativeMessagingHosts\{LEGACY_NATIVE_HOST_NAME}")
+    _delete_hkcu_value(r"Software\Microsoft\Windows\CurrentVersion\Run", LEGACY_RUN_VALUE_NAME)
+    legacy_lnk = legacy_desktop_shortcut_path()
+    if os.path.isfile(legacy_lnk):
+        try:
+            os.remove(legacy_lnk)
+        except OSError:
+            pass
 
 
 def _write_hkcu_str(subkey: str, value_name: Optional[str], value_data: str) -> None:
@@ -301,7 +323,6 @@ def _create_desktop_shortcut(target_exe: str, work_dir: str, lnk_path: str) -> N
         "$ws = New-Object -ComObject WScript.Shell; "
         f"$sc = $ws.CreateShortcut('{esc(lnk_path)}'); "
         f"$sc.TargetPath = '{esc(target_exe)}'; "
-        f"$sc.Arguments = '--minimized'; "
         f"$sc.WorkingDirectory = '{esc(work_dir)}'; "
         f"$sc.IconLocation = '{esc(target_exe)},0'; "
         f"$sc.Description = '{esc(APP_NAME)}'; "
@@ -339,27 +360,19 @@ def perform_install(
     register_system: bool = True,
 ) -> Dict[str, str]:
     install_dir = os.path.abspath(install_dir)
-    exe_src, ext_src, jar_src, sel_src = _payload_paths()
+    exe_src, jar_src, sel_src = _payload_paths()
     if not os.path.isfile(exe_src):
         raise FileNotFoundError(f"找不到主程式檔案：{exe_src}")
-    if not os.path.isdir(ext_src):
-        raise FileNotFoundError(f"找不到擴充功能資料夾：{ext_src}")
     if not os.path.isfile(jar_src):
         raise FileNotFoundError(f"找不到內附 Java 橋接檔：{jar_src}")
 
     os.makedirs(install_dir, exist_ok=True)
-    bat_path = os.path.join(install_dir, "native_host.bat")
-    if os.path.exists(bat_path):
-        try:
-            with open(bat_path, "w", encoding="utf-8") as f:
-                f.write("@echo off\r\nexit /b 0\r\n")
-        except OSError:
-            pass
-
     if register_system:
         _stop_running_bridge()
 
-    exe_dst = os.path.join(install_dir, "MammoRisBridge.exe")
+    _cleanup_legacy_artifacts(install_dir)
+
+    exe_dst = os.path.join(install_dir, EXE_NAME)
     _safe_copy_exe(exe_src, exe_dst)
 
     jar_dst = os.path.join(install_dir, "RisBridgeAgent.jar")
@@ -368,9 +381,6 @@ def perform_install(
     if os.path.isfile(sel_src):
         shutil.copy2(sel_src, os.path.join(install_dir, "ris_selectors.json"))
 
-    ext_dst = os.path.join(install_dir, "chrome-extension")
-    shutil.copytree(ext_src, ext_dst, dirs_exist_ok=True)
-
     setup_dst = os.path.join(install_dir, "MammoSoon-RightPC-Setup.exe")
     if register_system and getattr(sys, "frozen", False) and os.path.abspath(sys.executable).lower() != setup_dst.lower():
         try:
@@ -378,34 +388,21 @@ def perform_install(
         except Exception:
             pass
 
-    with open(bat_path, "w", encoding="utf-8") as f:
-        f.write('@echo off\r\n"%~dp0MammoRisBridge.exe" --native-host\r\n')
-
-    manifest_path = os.path.join(install_dir, "native_host.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(build_native_host_manifest(install_dir), f, ensure_ascii=False, indent=2)
-
-    # Persist the Java opt-in so the bridge's startup auto-install/repair honours it.
     ris_bridge_setup.write_bridge_settings(install_dir, ris_agent_auto_install=install_jre_bridge)
 
-    # Record exactly what we put here, so uninstall never touches pre-existing files.
     installed = [
-        "MammoRisBridge.exe",
+        EXE_NAME,
         "RisBridgeAgent.jar",
-        "native_host.bat",
-        "native_host.json",
         ris_bridge_setup.BRIDGE_SETTINGS_NAME,
     ]
     if os.path.isfile(sel_src):
         installed.append("ris_selectors.json")
     if os.path.isfile(setup_dst):
         installed.append("MammoSoon-RightPC-Setup.exe")
-    installed += _rel_files_under(ext_src, "chrome-extension")
     _write_install_manifest(install_dir, installed)
 
     if register_system:
-        _write_hkcu_str(rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}", None, manifest_path)
-        _write_hkcu_str(rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}", None, manifest_path)
+        _cleanup_legacy_registry_and_shortcuts()
 
         run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
         if enable_startup:
@@ -448,9 +445,7 @@ def perform_install(
     return {
         "install_dir": install_dir,
         "exe_path": exe_dst,
-        "ext_dir": ext_dst,
         "jar_path": jar_dst,
-        "manifest_path": manifest_path,
         "ris_bridge": ris_bridge_status,
     }
 
@@ -472,8 +467,7 @@ def perform_uninstall(
     elif not install_dir:
         install_dir = default_install_dir()
 
-    _delete_hkcu_tree(rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}")
-    _delete_hkcu_tree(rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}")
+    _cleanup_legacy_registry_and_shortcuts()
     _delete_hkcu_value(r"Software\Microsoft\Windows\CurrentVersion\Run", RUN_VALUE_NAME)
     _delete_hkcu_tree(UNINSTALL_KEY)
 
@@ -497,10 +491,7 @@ def perform_uninstall(
 
 
 def remove_installed_files(install_dir: str) -> None:
-    """Delete only files this installer created; keep anything else in the folder.
-
-    The folder itself is removed only once it is empty.
-    """
+    """Delete only files this installer created; keep anything else in the folder."""
     norm_dir = os.path.abspath(install_dir)
     self_exe = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else ""
     defer_self = False
@@ -508,8 +499,11 @@ def remove_installed_files(install_dir: str) -> None:
 
     rels = _installed_files_for_uninstall(norm_dir)
     try:
-        # Leftover "<exe>.old.<pid>.<ms>" backups from in-place upgrades are ours too
-        rels += [n for n in os.listdir(norm_dir) if n.startswith("MammoRisBridge.exe.old.")]
+        rels += [
+            n
+            for n in os.listdir(norm_dir)
+            if n.startswith("MammoSoonRight.exe.old.") or n.startswith("MammoRisBridge.exe.old.")
+        ]
     except OSError:
         pass
 
@@ -529,7 +523,6 @@ def remove_installed_files(install_dir: str) -> None:
             parents.add(parent)
             parent = os.path.dirname(parent)
 
-    # Remove our now-empty subfolders, deepest first; non-empty ones stay
     for d in sorted(parents, key=len, reverse=True):
         try:
             os.rmdir(d)
@@ -541,7 +534,6 @@ def remove_installed_files(install_dir: str) -> None:
         pass
 
     if defer_self:
-        # The running setup exe cannot delete itself; rmdir without /s only removes an empty folder
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         cmd = f'ping -n 2 127.0.0.1 >nul & del /f /q "{self_exe}" & rmdir "{norm_dir}"'
         subprocess.Popen(["cmd", "/c", cmd], creationflags=flags, close_fds=True)
@@ -626,21 +618,6 @@ def _apply_light_titlebar(root: tk.Tk) -> None:
         pass
 
 
-def open_edge_extensions() -> None:
-    for path in (
-        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
-        os.path.join(os.environ.get("PROGRAMFILES", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
-        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
-    ):
-        if path and os.path.isfile(path):
-            subprocess.Popen([path, "edge://extensions/"])
-            return
-    try:
-        os.startfile("microsoft-edge:edge://extensions/")
-    except Exception:
-        pass
-
-
 class InstallerApp:
     def __init__(self, uninstall_mode: bool = False) -> None:
         _enable_dpi_awareness()
@@ -682,7 +659,7 @@ class InstallerApp:
     def _fit_geometry(self) -> None:
         self.root.update_idletasks()
         w = max(self._px(520), self.root.winfo_reqwidth())
-        h = max(self._px(450), self.root.winfo_reqheight())
+        h = max(self._px(420), self.root.winfo_reqheight())
         self.root.geometry(f"{w}x{h}")
 
     def _clear_outer(self) -> None:
@@ -692,7 +669,7 @@ class InstallerApp:
     def _jre_summary_line(self) -> Tuple[str, str]:
         jre_dirs = ris_bridge_setup.detect_jre_dirs()
         target = jre_dirs[0]
-        jar_src = _payload_paths()[2]
+        jar_src = _payload_paths()[1]
         st = ris_bridge_setup.check(target, jar_src)
         if not st.get("jre_exists"):
             return f"未偵測到 Java 1.4.2 ({target})", THEME["warn"]
@@ -710,7 +687,7 @@ class InstallerApp:
         tk.Label(self.outer, text=f"{APP_NAME} 安裝精靈", font=font_title, fg=THEME["text"], bg=THEME["bg"]).pack(anchor="w")
         tk.Label(
             self.outer,
-            text="mammo.html 結構化報告自動注入 Java RIS · 自帶所需 Java 1.4 橋接檔",
+            text="右側結構化報告桌面 App（免瀏覽器擴充功能）· ODT 上傳 mammo_docx/ · 自動注入 RIS",
             font=font_small,
             fg=THEME["text_muted"],
             bg=THEME["bg"],
@@ -753,7 +730,7 @@ class InstallerApp:
 
         for txt, var in (
             ("安裝內附 Java 1.4.2 RIS 橋接 (RisBridgeAgent.jar，不影響 jre6)", self.jre_bridge_var),
-            ("開機時自動在背景常駐（支援 Edge 開啟 mammo.html 自動喚醒）", self.startup_var),
+            ("開機時自動在系統匣背景常駐（即時接收左側剪貼簿病灶）", self.startup_var),
             ("建立桌面捷徑", self.shortcut_var),
         ):
             tk.Checkbutton(
@@ -838,7 +815,7 @@ class InstallerApp:
         tk.Label(self.outer, text="安裝完成", font=font_title, fg=THEME["ok"], bg=THEME["bg"]).pack(anchor="w")
         tk.Label(
             self.outer,
-            text="MammoRisBridge 已在背景啟動。接下來只要在 Edge 載入（或重新載入）一次擴充功能即可。",
+            text="Mammo Soon Right-PC 已在系統匣常駐啟動，無須安裝任何瀏覽器擴充功能（舊版擴充功能與橋接服務已自動清理）。",
             font=font_small,
             fg=THEME["text_muted"],
             bg=THEME["bg"],
@@ -871,10 +848,10 @@ class InstallerApp:
         )
         card.pack(fill="x", pady=(0, self._px(12)))
 
-        tk.Label(card, text="Edge 擴充功能資料夾（已綁定固定 ID）：", font=font_small, fg=THEME["text_muted"], bg=THEME["surface"]).pack(anchor="w")
+        tk.Label(card, text="主程式安裝路徑：", font=font_small, fg=THEME["text_muted"], bg=THEME["surface"]).pack(anchor="w")
         tk.Label(
             card,
-            text=res["ext_dir"],
+            text=res["exe_path"],
             font=self._font("Segoe UI", 9, "bold"),
             fg=THEME["accent"],
             bg=THEME["surface"],
@@ -883,26 +860,27 @@ class InstallerApp:
         ).pack(anchor="w", pady=(self._px(2), self._px(8)))
         tk.Label(
             card,
-            text="1. 點下方按鈕開啟 edge://extensions/\n2. 開啟「開發人員模式」→「載入解壓縮」\n3. 按 Ctrl+V 貼上路徑並選擇該資料夾即可使用",
+            text="• 左側工作站送出病灶後，右側視窗會自動彈出並向 RIS 抓取完整個資\n• 按下「儲存上傳並注入 RIS」即會自動產生 ODT 上傳至 mammo_docx/ 並注入 RIS",
             font=font_small,
             fg=THEME["text"],
             bg=THEME["surface"],
             justify="left",
         ).pack(anchor="w")
 
-        def copy_and_open() -> None:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(res["ext_dir"])
-            self.root.update()
-            open_edge_extensions()
+        def open_app_window() -> None:
+            try:
+                subprocess.Popen([res["exe_path"]], cwd=res["install_dir"], close_fds=True)
+            except Exception:
+                pass
+            self.root.destroy()
 
         btn_row = tk.Frame(self.outer, bg=THEME["bg"])
         btn_row.pack(fill="x", side="bottom")
 
         tk.Button(
             btn_row,
-            text="複製擴充功能路徑並開啟 Edge",
-            command=copy_and_open,
+            text="開啟 Mammo Soon 報告視窗",
+            command=open_app_window,
             font=font_bold,
             bg=THEME["accent"],
             fg=THEME["accent_fg"],
@@ -935,7 +913,7 @@ class InstallerApp:
         tk.Label(self.outer, text=f"解除安裝 {APP_NAME}", font=self._font("Segoe UI", 14, "bold"), fg=THEME["text"], bg=THEME["bg"]).pack(anchor="w")
         tk.Label(
             self.outer,
-            text="將移除安裝資料夾、開機啟動、桌面捷徑、瀏覽器自動喚醒登錄檔，並清理未共用之 Java RIS 外掛。",
+            text="將移除安裝資料夾、開機啟動、桌面捷徑、舊版瀏覽器登錄檔，並清理未共用之 Java RIS 外掛（統計資料庫與個人設定保留於 %LOCALAPPDATA%\\MammoSoon）。",
             font=self._font("Microsoft JhengHei UI", 10),
             fg=THEME["text_muted"],
             bg=THEME["bg"],

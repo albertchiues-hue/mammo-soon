@@ -30,7 +30,6 @@ from PySide6.QtWidgets import (
 from workstation.config import (
     HOTKEY_CHOICES,
     MOUSE_BUTTON_CHOICES,
-    OCR_MODE_CHOICES,
     THEME_CHOICES,
     UI_SCALE_CHOICES,
     ZONE_MODE_LABELS,
@@ -181,14 +180,6 @@ class CalibrateDialog(QDialog):
         )
         self._scale_cb = self._make_labeled_combo(
             grid, 1, 1, "介面縮放", UI_SCALE_CHOICES, self._config.get("ui_scale", "auto"), body
-        )
-        self._ocr_mode_cb = self._make_labeled_combo(
-            grid, 2, 0, "OCR 模式", OCR_MODE_CHOICES, self._config.get("ocr_mode", "detect_once"), body
-        )
-        self._pid_layout_cb = self._make_labeled_combo(
-            grid, 2, 1, "PID 辨識範圍",
-            [("auto", "自動"), ("4up", "4-up（四象限）"), ("2up", "2-up（左右）")],
-            self._config.get("pid_layout", "auto"), body
         )
         self._theme_cb.currentIndexChanged.connect(self._on_theme_combo_changed)
         self._scale_cb.currentIndexChanged.connect(self._on_scale_combo_changed)
@@ -470,7 +461,7 @@ class CalibrateDialog(QDialog):
         lines.append("---")
         lines.append(f"全部 OCR 文字 ({len(res.all_boxes)}):")
         for b in res.all_boxes[:35]:
-            lines.append(f"  [{b.source_pass}] {b.text} ({b.score:.2f})")
+            lines.append(f"  [{b.source_pass}] {b.text} ({b.score:.2f}) @({int(b.cx)},{int(b.cy)})")
 
         self._log_edit.setPlainText("\n".join(lines))
         if res.error:
@@ -502,8 +493,6 @@ class CalibrateDialog(QDialog):
         cfg["mouse_button"] = str(self._mouse_cb.currentData() or "none")
         cfg["theme"] = str(self._theme_cb.currentData() or "dark")
         cfg["ui_scale"] = str(self._scale_cb.currentData() or "auto")
-        cfg["ocr_mode"] = str(self._ocr_mode_cb.currentData() or "detect_once")
-        cfg["pid_layout"] = str(self._pid_layout_cb.currentData() or "auto")
         zones = dict(cfg.get("monitor_zones", {}) or {})
         for idx_str, cb in self._zone_combos.items():
             zones[idx_str] = str(cb.currentData() or "auto")

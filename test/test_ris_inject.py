@@ -1,14 +1,9 @@
-"""Tests for Right-PC RIS injection, boilerplate replacement, JRE setup, and HTTP bridge."""
+"""Tests for Right-PC RIS injection, demographics reading, boilerplate replacement, and JRE setup."""
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import io
 import json
 import sys
-import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -19,7 +14,8 @@ RIGHT_PC = ROOT / "right-pc"
 if str(RIGHT_PC) not in sys.path:
     sys.path.insert(0, str(RIGHT_PC))
 
-from bridge import mammo_bridge_server, mammo_ris_inject, ris_bridge_setup
+from app import config as right_pc_config
+from bridge import mammo_ris_inject, ris_bridge_setup
 from installer import installer as right_pc_installer
 
 
@@ -270,233 +266,131 @@ def test_ris_bridge_setup_install_upgrade_and_coexistence(tmp_path: Path, monkey
 
 
 # ---------------------------------------------------------------------------
-# Localhost HTTP bridge server & origin enforcement
+# RIS demographics reading (Agent v7 read_worklist_row + v6 fallback)
 # ---------------------------------------------------------------------------
-def test_bridge_http_server_origin_and_routes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        mammo_ris_inject,
-        "read_ris_state",
-        lambda: {"ok": True, "bridgeRunning": True, "agentVersion": 5, "patientId": "0291880"},
-    )
-    monkeypatch.setattr(
-        mammo_ris_inject,
-        "inject_mammo_report",
-        lambda text, pid, mode="mammo_replace", **_kw: mammo_ris_inject.InjectResult(
-            ok=True, message="OK", raw={"actualPatientId": pid, "mode": mode, "action": "replaced_boilerplate"}
-        ),
-    )
+def test_read_ris_patient_demographics_v7_and_stale_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_v7(cmd: str, timeout: float = 4.0, **params):
+        if cmd == "ping":
+            return {"ok": True, "agentVersion": 7}
+        if cmd == "read_worklist_row":
+            return {
+                "ok": True,
+                "panelFound": True,
+                "rowFound": True,
+                "rowMatchesVisible": True,
+                "visiblePatientId": "0291880",
+                "visibleAccessionNo": "EX123",
+                "patientId": "0291880",
+                "accessionNo": "HX-260301197",
+                "patientName": "王小明",
+                "nationalId": "a123456789",
+                "birthDate": "1975/05/06 00:00:00",
+                "examDate": "2026.12.15",
+                "examCode": "HMAMM041A21001",
+                "doctorName": "邱則誠",
+                "techName": "林技師",
+                "remark": "病人左側曾開刀，請注意疤痕",
+            }
+        raise AssertionError(f"Unexpected cmd: {cmd}")
 
-    srv = mammo_bridge_server.BridgeHttpServer("127.0.0.1", 0)
-    srv.start()
-    try:
-        base = f"http://127.0.0.1:{srv.port}"
-        with urllib.request.urlopen(f"{base}/health", timeout=2.0) as resp:
-            h = json.loads(resp.read().decode("utf-8"))
-        assert h["ok"] is True
-        assert h["risPatientId"] == "0291880"
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake_v7)
+    demo = mammo_ris_inject.read_ris_patient_demographics()
+    assert demo["ok"] is True
+    assert demo["demographicsComplete"] is True
+    assert demo["patientId"] == "0291880"
+    assert demo["accessionNo"] == "HX-260301197"
+    assert demo["patientName"] == "王小明"
+    assert demo["nationalId"] == "A123456789"
+    assert demo["birthDate"] == "1975-05-06"
+    assert demo["examDate"] == "2026-12-15"
+    assert demo["examCode"] == "HMAMM041A21001"
+    assert demo["doctorName"] == "邱則誠"
+    assert demo["remark"] == "病人左側曾開刀，請注意疤痕"
 
-        # Untrusted Origin rejected with 403
-        bad_req = urllib.request.Request(
-            f"{base}/ris/inject",
-            data=json.dumps({"text": "hi", "patientId": "0291880"}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
-            method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(bad_req, timeout=2.0)
-        assert exc_info.value.code == 403
+    # Stale worklist row (rowMatchesVisible=False) must NOT leak another patient's ID/DOB
+    def fake_stale(cmd: str, timeout: float = 4.0, **params):
+        if cmd == "ping":
+            return {"ok": True, "agentVersion": 7}
+        if cmd == "read_worklist_row":
+            return {
+                "ok": True,
+                "panelFound": True,
+                "rowFound": True,
+                "rowMatchesVisible": False,
+                "visiblePatientId": "0291880",
+                "visibleAccessionNo": "EX123",
+                "patientId": "9999999",
+                "nationalId": "B999999999",
+                "birthDate": "1990-01-01",
+                "remark": "別人的備註不應顯示",
+            }
+        raise AssertionError(f"Unexpected cmd: {cmd}")
 
-        # Trusted extension Origin accepted
-        good_req = urllib.request.Request(
-            f"{base}/ris/inject",
-            data=json.dumps({"text": "> Mass", "patientId": "0291880", "mode": "mammo_replace"}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Origin": f"chrome-extension://{mammo_bridge_server.EXTENSION_ID}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(good_req, timeout=2.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        assert data["ok"] is True
-        assert data["risPatientId"] == "0291880"
-    finally:
-        srv.stop()
-
-
-def test_bridge_read_endpoints_not_exposed_to_web_pages(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Patient IDs from /ris/state and /health must not be readable by arbitrary websites."""
-    monkeypatch.setattr(
-        mammo_ris_inject,
-        "read_ris_state",
-        lambda: {"ok": True, "bridgeRunning": True, "agentVersion": 5, "patientId": "0291880"},
-    )
-    ext_origin = f"chrome-extension://{mammo_bridge_server.EXTENSION_ID}"
-
-    srv = mammo_bridge_server.BridgeHttpServer("127.0.0.1", 0)
-    srv.start()
-    try:
-        base = f"http://127.0.0.1:{srv.port}"
-
-        def _get(path: str, headers: dict, method: str = "GET"):
-            req = urllib.request.Request(f"{base}{path}", headers=headers, method=method)
-            try:
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
-                    return resp.status, dict(resp.headers), resp.read().decode("utf-8")
-            except urllib.error.HTTPError as exc:
-                return exc.code, dict(exc.headers), exc.read().decode("utf-8")
-
-        for path in ("/ris/state", "/health"):
-            # Web page origin: rejected, no CORS grant, no patient ID in body
-            code, hdrs, body = _get(path, {"Origin": "https://evil.example"})
-            assert code == 403
-            assert "Access-Control-Allow-Origin" not in hdrs
-            assert "0291880" not in body
-
-            # Extension origin: allowed and echoed back (never "*")
-            code, hdrs, body = _get(path, {"Origin": ext_origin})
-            assert code == 200
-            assert hdrs.get("Access-Control-Allow-Origin") == ext_origin
-            assert "0291880" in body
-
-            # No Origin (extension service worker / local tools): allowed, no wildcard CORS
-            code, hdrs, body = _get(path, {})
-            assert code == 200
-            assert hdrs.get("Access-Control-Allow-Origin") != "*"
-
-            # DNS-rebinding style Host header: rejected
-            code, _hdrs, body = _get(path, {"Host": f"evil.example:{srv.port}"})
-            assert code == 403
-            assert "0291880" not in body
-
-        # CORS preflight from a web page gets no grant
-        code, hdrs, _body = _get(
-            "/ris/state",
-            {
-                "Origin": "https://evil.example",
-                "Access-Control-Request-Method": "GET",
-                "Access-Control-Request-Private-Network": "true",
-            },
-            method="OPTIONS",
-        )
-        assert code == 403
-        assert "Access-Control-Allow-Origin" not in hdrs
-        assert "Access-Control-Allow-Private-Network" not in hdrs
-    finally:
-        srv.stop()
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake_stale)
+    stale_demo = mammo_ris_inject.read_ris_patient_demographics()
+    assert stale_demo["ok"] is True
+    assert stale_demo["demographicsComplete"] is False
+    assert stale_demo["patientId"] == "0291880"
+    assert stale_demo["accessionNo"] == "EX123"
+    assert stale_demo["nationalId"] == ""
+    assert stale_demo["birthDate"] == ""
+    assert stale_demo["remark"] == ""
 
 
-# ---------------------------------------------------------------------------
-# Cross-file consistency (extension key <-> Extension ID <-> installer)
-# ---------------------------------------------------------------------------
-def test_extension_id_consistency_and_content_hooks() -> None:
-    manifest = json.loads((RIGHT_PC / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
-    der = base64.b64decode(manifest["key"])
-    digest = hashlib.sha256(der).digest()[:16]
-    computed_id = "".join(chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0xF)) for b in digest)
+def test_read_ris_patient_demographics_v6_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_v6(cmd: str, timeout: float = 4.0, **params):
+        if cmd == "ping":
+            return {"ok": True, "agentVersion": 6}
+        if cmd == "read_report":
+            return {"ok": True, "patientId": "0291880", "accessionNo": "EX123", "reportFound": True, "reportText": ""}
+        if cmd == "inspect":
+            return {
+                "ok": True,
+                "components": [
+                    {"path": "F0/ReportMainPanel$PatientBasicPanel[0]/JLabel[0]", "class": "javax.swing.JLabel", "text": "姓名", "x": 100, "y": 10, "w": 40, "h": 20},
+                    {"path": "F0/ReportMainPanel$PatientBasicPanel[0]/PohaiTextField[0]", "class": "com.pohai.PohaiTextField", "isTextInput": True, "text": "王小明", "x": 95, "y": 34, "w": 60, "h": 24},
+                ],
+            }
+        raise AssertionError(f"Unexpected cmd: {cmd}")
 
-    assert computed_id == mammo_bridge_server.EXTENSION_ID
-    assert computed_id == right_pc_installer.EXTENSION_ID
-
-    content_js = (RIGHT_PC / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    for expected_token in ("mh-ris-status", "mh-ris-inject-now", "mh-ris-auto-check", "btn-copy", "ANCHOR_NOT_FOUND"):
-        assert expected_token in content_js
-
-
-def test_ris_features_gated_by_page_radiologist() -> None:
-    """Shared reporting PC: only the allowed radiologist's mammo.html pages may touch RIS."""
-    import re
-
-    content_js = (RIGHT_PC / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    allowed = re.search(r"const RIS_ALLOWED_RADIOLOGISTS = \[([^\]]*)\];", content_js)
-    assert allowed is not None
-    assert "'邱則誠'" in allowed.group(1)
-    assert "document.getElementById('radiologist')" in content_js
-
-    def _body(fn_name: str) -> str:
-        start = content_js.index(f"function {fn_name}(")
-        return content_js[start:start + 600]
-
-    # Status polling (which can wake the bridge) and every inject path check the radiologist first
-    assert "updateRisGateUi()" in _body("refreshRisStatus").split("chrome.runtime.sendMessage")[0]
-    assert "isRisAllowedRadiologist()" in _body("triggerRisInject").split("sendRisInject")[0]
-    copy_hook = content_js[content_js.index("closest('button.btn-copy')"):]
-    assert copy_hook.index("isRisAllowedRadiologist()") < copy_hook.index("triggerRisInject(")
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake_v6)
+    demo = mammo_ris_inject.read_ris_patient_demographics()
+    assert demo["ok"] is True
+    assert demo["demographicsComplete"] is False
+    assert demo["needsRisRestartForIdDob"] is True
+    assert demo["patientId"] == "0291880"
+    assert demo["patientName"] == "王小明"
 
 
-def test_extension_only_runs_on_hospital_mammo_page(tmp_path: Path) -> None:
-    """Pages elsewhere on the internet must not get workstation findings or reach RIS."""
-    import shutil
-    import subprocess
-
-    manifest = json.loads((RIGHT_PC / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
-    for pattern in manifest["content_scripts"][0]["matches"]:
-        assert pattern.startswith(("http://xray1101.pohai.org.tw/", "https://xray1101.pohai.org.tw/", "file:///")), pattern
-        assert "*://*" not in pattern
-
-    content_js = (RIGHT_PC / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    copy_hook = content_js[content_js.index("document.addEventListener('click', (event) => {"):]
-    assert copy_hook.index("event.isTrusted") < copy_hook.index("triggerRisInject(")
-
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node not installed")
-    # The harness eval()s our own background.js from the repo (not external input) so the
-    # real isMammoTabUrl is exercised without exporting it from the service worker.
-    harness = tmp_path / "check_urls.js"
-    harness.write_text(
-        "const noop = { addListener() {} };\n"
-        "globalThis.chrome = { runtime: { id: 'ext', onMessage: noop, onConnect: noop, onInstalled: noop,"
-        " onStartup: noop }, alarms: { onAlarm: noop } };\n"
-        f"eval(require('fs').readFileSync({json.dumps(str(RIGHT_PC / 'chrome-extension' / 'background.js'))}, 'utf8')"
-        " + '\\n;globalThis.__check = isMammoTabUrl; globalThis.__sender = isTrustedMammoSender;');\n"
-        "const urls = JSON.parse(process.argv[2]);\n"
-        "const good = 'http://xray1101.pohai.org.tw/report/mammo.html?pid=1';\n"
-        "const senders = [\n"
-        "  globalThis.__sender({ id: 'ext', url: good, tab: { url: good } }),\n"
-        "  globalThis.__sender({ id: 'ext', url: good, tab: { url: 'https://evil.example/' } }),\n"
-        "  globalThis.__sender({ id: 'ext', url: 'https://evil.example/', tab: { url: good } }),\n"
-        "  globalThis.__sender({ id: 'other', url: good, tab: { url: good } }),\n"
-        "  globalThis.__sender({ id: 'ext', url: good }),\n"
-        "];\n"
-        "console.log(JSON.stringify({ urls: urls.map((u) => globalThis.__check(u)), senders }));\n",
-        encoding="utf-8",
-    )
-    cases = {
-        "http://xray1101.pohai.org.tw/report/mammo.html?pid=1&doctor=x": True,
-        "https://xray1101.pohai.org.tw/report/mammo.html": True,
-        "file:///C:/test/mammo.html": True,
-        "https://evil.example/mammo.html": False,
-        "https://evil.example/x?u=mammo.html": False,
-        "https://xray1101.pohai.org.tw.evil.example/report/mammo.html": False,
-        "http://xray1101.pohai.org.tw/report/mammo.html.evil": False,
-        "http://xray1101.pohai.org.tw/other/mammo.html": False,
-        "": False,
-    }
-    out = subprocess.run(
-        [node, str(harness), json.dumps(list(cases))], capture_output=True, text=True, timeout=30, check=True
-    )
-    result = json.loads(out.stdout.strip())
-    assert result["urls"] == list(cases.values())
-    # Only a hospital-page frame inside a hospital-page tab, from this extension, is trusted
-    assert result["senders"] == [True, False, False, False, False]
+def test_ris_features_gated_by_radiologist() -> None:
+    assert "邱則誠" in right_pc_config.RIS_ALLOWED_RADIOLOGISTS
+    assert right_pc_config.is_radiologist_allowed("邱則誠醫師") is True
+    assert right_pc_config.is_radiologist_allowed("邱則誠") is True
+    assert right_pc_config.is_radiologist_allowed("游勝嵐醫師") is False
 
 
-def test_installer_native_host_and_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_exe = tmp_path / "MammoRisBridge.exe"
+def test_installer_right_pc_staging_and_legacy_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_exe = tmp_path / "MammoSoonRight.exe"
     fake_exe.write_bytes(b"MZ-stub")
     fake_jar = tmp_path / "RisBridgeAgent.jar"
-    _make_jar(fake_jar, 5)
+    _make_jar(fake_jar, 7)
     fake_sel = tmp_path / "ris_selectors.json"
     fake_sel.write_text('{"examCaption": "Exam"}', encoding="utf-8")
 
     monkeypatch.setattr(
         right_pc_installer,
         "_payload_paths",
-        lambda: (str(fake_exe), str(RIGHT_PC / "chrome-extension"), str(fake_jar), str(fake_sel)),
+        lambda: (str(fake_exe), str(fake_jar), str(fake_sel)),
     )
 
     install_dir = tmp_path / "installed"
+    # Simulate legacy v1.3.x artifacts inside install_dir before upgrade
+    (install_dir / "chrome-extension").mkdir(parents=True)
+    (install_dir / "chrome-extension" / "manifest.json").write_text('{"name": "Mammo Soon"}', encoding="utf-8")
+    (install_dir / "MammoRisBridge.exe").write_bytes(b"old")
+    (install_dir / "native_host.bat").write_text("old", encoding="utf-8")
+    (install_dir / "native_host.json").write_text("{}", encoding="utf-8")
+
     res = right_pc_installer.perform_install(
         str(install_dir),
         enable_startup=False,
@@ -507,27 +401,22 @@ def test_installer_native_host_and_staging(tmp_path: Path, monkeypatch: pytest.M
         register_system=False,
     )
     assert res["ris_bridge"] == "skipped"
-    assert (install_dir / "MammoRisBridge.exe").is_file()
+    assert (install_dir / "MammoSoonRight.exe").is_file()
     assert (install_dir / "RisBridgeAgent.jar").is_file()
     assert (install_dir / "ris_selectors.json").is_file()
-    assert (install_dir / "chrome-extension" / "manifest.json").is_file()
-    assert (install_dir / "native_host.bat").is_file()
+    # Legacy v1.3.x files cleaned up on upgrade
+    assert not (install_dir / "chrome-extension").exists()
+    assert not (install_dir / "MammoRisBridge.exe").exists()
+    assert not (install_dir / "native_host.bat").exists()
+    assert not (install_dir / "native_host.json").exists()
 
-    nh = json.loads((install_dir / "native_host.json").read_text(encoding="utf-8"))
-    assert nh["name"] == right_pc_installer.NATIVE_HOST_NAME
-    assert nh["allowed_origins"] == [f"chrome-extension://{right_pc_installer.EXTENSION_ID}/"]
-
-    # Java agent opt-out is recorded for the bridge, which must then not auto-install it
     assert ris_bridge_setup.ris_agent_auto_install_enabled(str(install_dir)) is False
 
     # Uninstall removes only what the installer put there
     (install_dir / "my_notes.txt").write_text("keep me", encoding="utf-8")
-    (install_dir / "chrome-extension" / "user_extra.js").write_text("// mine", encoding="utf-8")
     right_pc_installer.remove_installed_files(str(install_dir))
     assert (install_dir / "my_notes.txt").read_text(encoding="utf-8") == "keep me"
-    assert (install_dir / "chrome-extension" / "user_extra.js").is_file()
-    assert not (install_dir / "MammoRisBridge.exe").exists()
-    assert not (install_dir / "chrome-extension" / "manifest.json").exists()
+    assert not (install_dir / "MammoSoonRight.exe").exists()
     assert not (install_dir / right_pc_installer.INSTALL_MANIFEST_NAME).exists()
 
 
@@ -572,7 +461,6 @@ def test_accessibility_properties_keeps_latin1_and_other_agents(tmp_path: Path) 
     assert "für Zugänglichkeit" in text2
     assert "other.Agent" in text2
     assert "risbridge.RisBridgeAgent" not in text2
-    # No temp files left behind by the atomic rewrite (only the intended .bak backup)
     leftovers = {p.name for p in (jre_dir / "lib").iterdir()} - {"accessibility.properties", "accessibility.properties.bak"}
     assert leftovers == set()
 
@@ -643,67 +531,8 @@ def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.Monkey
     assert all(c != "insert_text" for c, _ in calls)
 
 
-def test_inject_requires_agent_v6(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_version_matches_java_source() -> None:
     assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
-    assert f"AGENT_VERSION = {mammo_ris_inject.MIN_AGENT_VERSION};" in java
-
-
-def test_bridge_deduplicates_retried_inject(monkeypatch: pytest.MonkeyPatch) -> None:
-    runs: list[dict] = []
-
-    def fake_inject(text, pid, mode="mammo_replace", **kw):
-        runs.append({"mode": mode, **kw})
-        return mammo_ris_inject.InjectResult(ok=True, message="OK", raw={"action": "appended"})
-
-    monkeypatch.setattr(mammo_ris_inject, "inject_mammo_report", fake_inject)
-    monkeypatch.setattr(mammo_ris_inject, "read_ris_state", lambda: {"ok": True, "patientId": "0291880"})
-
-    srv = mammo_bridge_server.BridgeHttpServer("127.0.0.1", 0)
-    srv.start()
-    try:
-        def post(body: dict) -> dict:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{srv.port}/ris/inject",
-                data=json.dumps(body).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Origin": f"chrome-extension://{mammo_bridge_server.EXTENSION_ID}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-
-        body = {
-            "text": "> Mass", "patientId": "0291880", "mode": "append", "opId": "op-1",
-            "expectedAccession": "EX123", "expectedExistingHash": "abc",
-        }
-        first = post(body)
-        retry = post(body)
-        assert first["ok"] is True and retry["ok"] is True
-        assert retry.get("deduplicated") is True
-        assert len(runs) == 1
-        assert runs[0]["expected_accession"] == "EX123"
-        assert runs[0]["expected_existing_hash"] == "abc"
-
-        post({**body, "opId": "op-2"})
-        assert len(runs) == 2
-    finally:
-        srv.stop()
-
-
-def test_extension_retries_inject_with_same_operation_id() -> None:
-    bg = (RIGHT_PC / "chrome-extension" / "background.js").read_text(encoding="utf-8")
-    start = bg.index("async function postRisInjectWithWake")
-    fn = bg[start:bg.index("\n}\n", start)]
-    # opId is created once, before the request body, and reused by every attempt
-    assert fn.count("newOperationId()") == 1
-    assert fn.index("newOperationId()") < fn.index("const callInject")
-    assert "expectedExistingHash" in fn and "expectedAccession" in fn
-    # The bridge is woken before writing, never after a failed write
-    assert fn.index("isBridgeReachable()") < fn.index("return await callInject()")
-
-    content = (RIGHT_PC / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    assert "expectedAccession: resp.risAccession" in content
-    assert "expectedExistingHash: resp.existingHash" in content
+    assert "AGENT_VERSION = 8;" in java
+    assert '"read_worklist_row".equals(cmd)' in java

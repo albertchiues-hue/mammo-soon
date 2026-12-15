@@ -27,7 +27,9 @@ from workstation.config import save_config
 from workstation.ocr_engine import (
     CaptureResult,
     MeasurementCandidate,
-    analyze_at_cursor,
+    ScreenGrab,
+    analyze_grab,
+    grab_monitor_at,
     ocr_region_snip,
 )
 from workstation.schema import (
@@ -73,6 +75,9 @@ _POPUP_TAB_LABELS = [
     ("arch", "4. Arch"),
 ]
 
+# Time for the window manager to remove a visible popup before the screen is grabbed again
+_REGRAB_DELAY_MS = 150
+
 
 class PopupWindow(QWidget):
     """Floating Rad Soon radiology lesion selector popup triggered near the cursor."""
@@ -96,6 +101,8 @@ class PopupWindow(QWidget):
         self._side_source: str = "待機中"
         self._measurements: list[MeasurementCandidate] = []
         self._pid_user_edited: bool = False
+        # Size / distance values the user chose; automatic pairing never overwrites these
+        self._manual: dict[str, bool] = {"size": False, "distance": False}
         self._ocr_pending = False
         self._pid_detected = False
         self._pid_error = False
@@ -210,7 +217,7 @@ class PopupWindow(QWidget):
 
         self._pid_badge = RsBadge("PID 未偵測", tone="warning", mono=True, parent=self._header)
         row2.addWidget(self._pid_badge)
-        self._other_pid_btn = QPushButton("其他視窗 PID", self._header)
+        self._other_pid_btn = QPushButton("其他 PID 候選", self._header)
         self._other_pid_btn.setProperty("variant", "link")
         self._other_pid_menu = QMenu(self._other_pid_btn)
         self._other_pid_menu.triggered.connect(lambda action: self._select_pid(action.text()))
@@ -291,6 +298,8 @@ class PopupWindow(QWidget):
             parent=self._fields_host,
         )
         self._size_field.setMinimumWidth(148)
+        self._dist_field.edit.textEdited.connect(lambda _t: self._mark_manual("distance"))
+        self._size_field.edit.textEdited.connect(lambda _t: self._mark_manual("size"))
         self._date_field = RsTextField(
             "Study Date", placeholder="YYYY-MM-DD", parent=self._fields_host
         )
@@ -570,10 +579,28 @@ class PopupWindow(QWidget):
 
     # --- Public Entrypoints ---
     def trigger_at_cursor(self, mx: int, my: int) -> None:
-        """Open popup near physical (mx, my) immediately and run background OCR."""
+        """Grab the PACS screen under physical (mx, my), then open the popup and run OCR.
+
+        The screen is grabbed before the popup is drawn: otherwise OCR reads the popup's own
+        text (such as the PID placeholder) and misses the PACS text the popup covers.
+        """
         self._last_cursor_phys = (mx, my)
         self._capture_seq += 1
         seq = self._capture_seq
+        if self.isVisible():
+            self.hide()
+            QTimer.singleShot(_REGRAB_DELAY_MS, lambda: self._grab_and_open(seq, mx, my))
+        else:
+            self._grab_and_open(seq, mx, my)
+
+    def _grab_and_open(self, seq: int, mx: int, my: int) -> None:
+        if seq != self._capture_seq:
+            return
+        grab: ScreenGrab | Exception
+        try:
+            grab = grab_monitor_at(mx, my)
+        except Exception as exc:
+            grab = exc
 
         cfg = self._get_config()
         scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
@@ -602,11 +629,14 @@ class PopupWindow(QWidget):
         self.activateWindow()
 
         threading.Thread(
-            target=self._ocr_worker, args=(seq, mx, my, dict(cfg)), daemon=True
+            target=self._ocr_worker, args=(seq, grab, dict(cfg)), daemon=True
         ).start()
 
-    def _ocr_worker(self, seq: int, mx: int, my: int, cfg: dict[str, Any]) -> None:
-        res = analyze_at_cursor(mx, my, cfg, include_preview=False)
+    def _ocr_worker(self, seq: int, grab: ScreenGrab | Exception, cfg: dict[str, Any]) -> None:
+        if isinstance(grab, Exception):
+            res = CaptureResult(side=None, side_source="擷取失敗", error=str(grab))
+        else:
+            res = analyze_grab(grab, cfg, include_preview=False)
         self._ocr_done.emit(seq, res)
 
     def _apply_capture_result(self, seq: int, res: CaptureResult) -> None:
@@ -628,16 +658,13 @@ class PopupWindow(QWidget):
         self._measurements = list(res.measurements)
         if res.study_date:
             self._date_field.setText(res.study_date)
-        viewport_pids = res.viewport_pid_candidates
-        if viewport_pids is None:
-            viewport_pids = res.pid_candidates
+        # The PACS shows one patient at a time: any chart number on screen will do.
         self._other_pid_menu.clear()
-        for pid in res.pid_candidates:
-            if pid not in viewport_pids:
-                self._other_pid_menu.addAction(pid)
+        for pid in res.pid_candidates[1:]:
+            self._other_pid_menu.addAction(pid)
         self._other_pid_btn.setVisible(not self._other_pid_menu.isEmpty())
         if not self._pid_user_edited:
-            pid = viewport_pids[0] if viewport_pids else ""
+            pid = res.pid_candidates[0] if res.pid_candidates else ""
             self._pid_field.setText(pid)
             self._update_pid_badge(pid)
         self._render_chips(relayout=False)
@@ -766,6 +793,14 @@ class PopupWindow(QWidget):
         d = self._dist_field.text()
         self._size_field.setText(d)
         self._dist_field.setText(s)
+        # Swapping is the user's choice for both fields
+        self._manual = {"size": True, "distance": True}
+
+    def _field(self, target: str) -> Any:
+        return self._size_field if target == "size" else self._dist_field
+
+    def _mark_manual(self, target: str) -> None:
+        self._manual[target] = True
 
     def _clear_layout_widgets(self, lay) -> None:
         while lay.count():
@@ -799,33 +834,53 @@ class PopupWindow(QWidget):
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
 
+    def _current_view_measurements(self) -> list[MeasurementCandidate]:
+        """Readings judged to be on the image under the cursor (本圖); the rest are candidates."""
+        return [m for m in self._measurements if m.scope == "viewport"]
+
     def _auto_fill_measurements(self) -> None:
-        if not self._measurements:
+        own = self._current_view_measurements()
+        if not own:
             return
         if self._active_type == "mass":
-            if len(self._measurements) >= 2 and not self._size_field.text() and not self._dist_field.text():
-                vals = sorted(self._measurements[:2], key=lambda c: float(c.value_cm))
+            if len(own) >= 2 and self._can_auto_fill("size") and self._can_auto_fill("distance"):
+                vals = sorted(own[:2], key=lambda c: float(c.value_cm))
                 self._size_field.setText(vals[0].value_cm)
                 self._dist_field.setText(vals[1].value_cm)
-            elif len(self._measurements) >= 1 and not self._size_field.text():
-                self._size_field.setText(self._measurements[0].value_cm)
-        elif not self._dist_field.text():
-            self._dist_field.setText(self._measurements[0].value_cm)
+            elif self._can_auto_fill("size"):
+                self._size_field.setText(own[0].value_cm)
+        elif self._can_auto_fill("distance"):
+            self._dist_field.setText(own[0].value_cm)
+
+    def _can_auto_fill(self, target: str) -> bool:
+        """Only an empty field the user has not set (by typing, a chip or 互換) is filled."""
+        return not self._manual[target] and not self._field(target).text()
+
+    def _paired_value(self, val_cm: str) -> str | None:
+        """The other reading when the current image (本圖) has exactly two.
+
+        Readings from other images are never filled in automatically; they stay as chips.
+        """
+        values = [m.value_cm for m in self._current_view_measurements()]
+        if len(values) != 2 or val_cm not in values or len(set(values)) != 2:
+            return None
+        return next(v for v in values if v != val_cm)
 
     def _apply_chip(self, val_cm: str) -> None:
         if self._active_type != "mass":
             self._dist_field.setText(val_cm)
+            self._mark_manual("distance")
             return
         target = self._chip_target_seg.current() or "auto"
-        if target == "size":
-            self._size_field.setText(val_cm)
-        elif target == "distance":
-            self._dist_field.setText(val_cm)
-        else:
-            if not self._size_field.text():
-                self._size_field.setText(val_cm)
-            else:
-                self._dist_field.setText(val_cm)
+        if target not in ("size", "distance"):
+            # First pick is the size, the next one the distance
+            target = "distance" if self._manual["size"] else "size"
+        self._field(target).setText(val_cm)
+        self._mark_manual(target)
+        other = "distance" if target == "size" else "size"
+        pair = self._paired_value(val_cm)
+        if pair is not None and not self._manual[other]:
+            self._field(other).setText(pair)
 
     # --- Manual Snip ---
     def _start_snip(self) -> None:
@@ -844,7 +899,10 @@ class PopupWindow(QWidget):
             cands, raw_texts = ocr_region_snip(left, top, width, height)
             self._snip_done.emit((cands, raw_texts))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        # Let the dimmed overlay leave the screen before the region is grabbed
+        QTimer.singleShot(
+            _REGRAB_DELAY_MS, lambda: threading.Thread(target=_worker, daemon=True).start()
+        )
 
     def _apply_snip_result(self, payload: Any) -> None:
         self.show()
@@ -910,6 +968,7 @@ class PopupWindow(QWidget):
             self._groups["side"].set(side_val)
         self._dist_field.setText("")
         self._size_field.setText("")
+        self._manual = {"size": False, "distance": False}
         self._set_error("", relayout=False)
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)

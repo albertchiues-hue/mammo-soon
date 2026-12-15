@@ -22,6 +22,8 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -60,7 +62,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 6;
+    private static final int AGENT_VERSION = 8;
     private static boolean started = false;
     private static boolean queuePushed = false;
     private static final Object START_LOCK = new Object();
@@ -291,6 +293,8 @@ public class RisBridgeAgent {
                         handleSyncAndRead(req, result);
                     } else if ("read_report".equals(cmd)) {
                         handleReadReport(req, result);
+                    } else if ("read_worklist_row".equals(cmd)) {
+                        handleReadWorklistRow(req, result);
                     } else if ("insert_text".equals(cmd)) {
                         handleInsertText(req, result);
                     } else {
@@ -485,6 +489,242 @@ public class RisBridgeAgent {
         handleReadState(req, result);
         if (Boolean.TRUE.equals(result.get("ok"))) {
             result.put("text", result.get("reportText"));
+        }
+    }
+
+    private void handleReadWorklistRow(Map req, Map result) {
+        String patientPath = asString(req.get("patientPath"));
+        String accessionPath = asString(req.get("accessionPath"));
+
+        List comps = collectShowingComponents();
+        CompRecord patComp = findFieldByPathOrLabel(comps, patientPath, PATIENT_LABELS);
+        CompRecord accComp = findFieldByPathOrLabel(comps, accessionPath, ACCESSION_LABELS);
+        String visiblePid = extractFieldValue(patComp, PATIENT_LABELS);
+        String visibleAcc = extractFieldValue(accComp, ACCESSION_LABELS);
+
+        result.put("ok", Boolean.TRUE);
+        result.put("agentVersion", new Integer(AGENT_VERSION));
+        result.put("visiblePatientId", visiblePid);
+        result.put("visibleAccessionNo", visibleAcc);
+
+        Component panel = findShowingReportMainPanel();
+        if (panel == null) {
+            result.put("panelFound", Boolean.FALSE);
+            result.put("rowFound", Boolean.FALSE);
+            result.put("rowMatchesVisible", Boolean.FALSE);
+            return;
+        }
+        result.put("panelFound", Boolean.TRUE);
+
+        try {
+            Object viewObj = invokeNoArgMethod(panel, "getWorkListViewObject");
+            if (viewObj == null) {
+                result.put("rowFound", Boolean.FALSE);
+                result.put("rowMatchesVisible", Boolean.FALSE);
+                return;
+            }
+            Object row = invokeNoArgMethod(viewObj, "getCurrentRow");
+            if (row == null) {
+                result.put("rowFound", Boolean.FALSE);
+                result.put("rowMatchesVisible", Boolean.FALSE);
+                return;
+            }
+
+            String patno = readRowAttr(row, "Patno");
+            String orderGroup = readRowAttr(row, "Ordergroup");
+            String examDate = readRowAttr(row, "Examdatedt");
+            String examCode = readRowAttr(row, "Ordercode");
+            String patName = readRowAttr(row, "Patname");
+            String natId = readRowAttr(row, "Patid");
+            String birthDate = readRowAttr(row, "Patbrithdate");
+            String doctorName = readRowAttr(row, "ReportnameVs");
+            String techName = readRowAttr(row, "Examoper");
+            String imgAcc = readRowAttr(row, "Imageaccessno");
+            String accessNo = readRowAttr(row, "Accessno");
+            String oldAccessNo = readRowAttr(row, "Oldaccessno");
+            String remarkRow = readRowAttr(row, "Remark");
+            String remarkUi = readTextComponentField(panel, "remarkTextAreatop");
+            String remark = remarkRow.length() > 0 ? remarkRow : remarkUi;
+
+            String resolvedAcc = imgAcc.length() > 0 ? imgAcc : accessNo;
+            if (("RAD4".equals(orderGroup) || "MRI".equals(orderGroup)) && oldAccessNo.length() > 0) {
+                resolvedAcc = oldAccessNo;
+            }
+
+            boolean rowMatches = (visiblePid.length() == 0)
+                || normalizePid(patno).equals(normalizePid(visiblePid));
+
+            result.put("rowFound", Boolean.TRUE);
+            result.put("rowMatchesVisible", Boolean.valueOf(rowMatches));
+            result.put("patientId", patno);
+            result.put("accessionNo", resolvedAcc);
+            result.put("patientName", patName);
+            result.put("nationalId", natId);
+            result.put("birthDate", birthDate);
+            result.put("examDate", examDate);
+            result.put("examCode", examCode);
+            result.put("doctorName", doctorName);
+            result.put("techName", techName);
+            result.put("orderGroup", orderGroup);
+            result.put("remark", remark);
+            result.put("remarkRow", remarkRow);
+            result.put("remarkUi", remarkUi);
+        } catch (Throwable t) {
+            result.put("rowFound", Boolean.FALSE);
+            result.put("rowMatchesVisible", Boolean.FALSE);
+            result.put("reflectError", t.toString());
+        }
+    }
+
+    private static Component findShowingReportMainPanel() {
+        Frame[] frames = Frame.getFrames();
+        if (frames == null) {
+            return null;
+        }
+        Component fallback = null;
+        for (int i = 0; i < frames.length; i++) {
+            Frame f = frames[i];
+            if (f == null || !f.isShowing()) {
+                continue;
+            }
+            Component found = findReportMainPanelInWindow(f);
+            if (found != null) {
+                if (f.isActive()) {
+                    return found;
+                }
+                if (fallback == null) {
+                    fallback = found;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    private static Component findReportMainPanelInWindow(Window w) {
+        Component found = findReportMainPanelInContainer(w);
+        if (found != null) {
+            return found;
+        }
+        Window[] owned = w.getOwnedWindows();
+        if (owned != null) {
+            for (int i = 0; i < owned.length; i++) {
+                Window ow = owned[i];
+                if (ow != null && ow.isShowing()) {
+                    found = findReportMainPanelInWindow(ow);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Component findReportMainPanelInContainer(Container parent) {
+        if (isReportMainPanelClass(parent)) {
+            return parent;
+        }
+        int count = parent.getComponentCount();
+        for (int i = 0; i < count; i++) {
+            Component c = parent.getComponent(i);
+            if (c == null || !c.isShowing()) {
+                continue;
+            }
+            if (isReportMainPanelClass(c)) {
+                return c;
+            }
+            if (c instanceof Container) {
+                Component sub = findReportMainPanelInContainer((Container) c);
+                if (sub != null) {
+                    return sub;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isReportMainPanelClass(Component c) {
+        if (c == null) {
+            return false;
+        }
+        Class cls = c.getClass();
+        while (cls != null) {
+            String name = cls.getName();
+            if ("com.oratech.ris.client.ReportMainPanel".equals(name)
+                || "ReportMainPanel".equals(shortClassName(name))) {
+                return true;
+            }
+            cls = cls.getSuperclass();
+        }
+        return false;
+    }
+
+    private static Object invokeNoArgMethod(Object target, String methodName) throws Exception {
+        Class cls = target.getClass();
+        Method m = null;
+        try {
+            m = cls.getMethod(methodName, new Class[0]);
+        } catch (NoSuchMethodException e) {
+            Class cur = cls;
+            while (cur != null && m == null) {
+                try {
+                    m = cur.getDeclaredMethod(methodName, new Class[0]);
+                } catch (NoSuchMethodException ignored) {
+                    cur = cur.getSuperclass();
+                }
+            }
+            if (m == null) {
+                throw e;
+            }
+        }
+        if (!m.isAccessible()) {
+            m.setAccessible(true);
+        }
+        return m.invoke(target, new Object[0]);
+    }
+
+    private static String readRowAttr(Object row, String attrName) {
+        try {
+            Method m = row.getClass().getMethod("getAttribute", new Class[] { String.class });
+            if (!m.isAccessible()) {
+                m.setAccessible(true);
+            }
+            Object val = m.invoke(row, new Object[] { attrName });
+            return val != null ? val.toString().trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String readTextComponentField(Object target, String fieldName) {
+        try {
+            Class cur = target.getClass();
+            Field f = null;
+            while (cur != null && f == null) {
+                try {
+                    f = cur.getDeclaredField(fieldName);
+                } catch (NoSuchFieldException ignored) {
+                    cur = cur.getSuperclass();
+                }
+            }
+            if (f == null) {
+                return "";
+            }
+            if (!f.isAccessible()) {
+                f.setAccessible(true);
+            }
+            Object val = f.get(target);
+            if (val instanceof JTextComponent) {
+                String txt = ((JTextComponent) val).getText();
+                return txt != null ? txt.trim() : "";
+            }
+            if (val instanceof TextComponent) {
+                String txt = ((TextComponent) val).getText();
+                return txt != null ? txt.trim() : "";
+            }
+            return "";
+        } catch (Throwable ignored) {
+            return "";
         }
     }
 

@@ -26,9 +26,13 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 
-# 1. Ensure RisBridgeAgent.jar (Java 1.4.2 bridge) is built
+# 1. Ensure RisBridgeAgent.jar (Java 1.4.2 bridge) is up-to-date
+$JavaSrcPath = Join-Path $RightPcDir 'ris_bridge\java\risbridge\RisBridgeAgent.java'
 $JarPath = Join-Path $RightPcDir 'ris_bridge\dist\RisBridgeAgent.jar'
-if ($RebuildJava -or -not (Test-Path -LiteralPath $JarPath)) {
+$JavaOutdated = (-not (Test-Path -LiteralPath $JarPath)) -or (
+    (Get-Item -LiteralPath $JavaSrcPath).LastWriteTimeUtc -gt (Get-Item -LiteralPath $JarPath).LastWriteTimeUtc
+)
+if ($RebuildJava -or $JavaOutdated) {
     Write-Host "[1/4] Building RisBridgeAgent.jar..."
     & (Join-Path $RightPcDir 'ris_bridge\Build-RisBridge.ps1')
 } else {
@@ -38,49 +42,91 @@ if (-not (Test-Path -LiteralPath $JarPath)) {
     throw "Expected Java bridge missing: $JarPath"
 }
 
-# 2. Bundle MammoRisBridge.exe via PyInstaller
-$BridgeExe = Join-Path $DistDir 'MammoRisBridge.exe'
+# 2. Bundle MammoSoonRight.exe via PyInstaller
+$RightAppExe = Join-Path $DistDir 'MammoSoonRight.exe'
 $IcoPath = Join-Path $RootDir 'workstation\mammo_soon.ico'
+$OdtTemplatePath = Join-Path $RightPcDir 'assets\mammo_report_template.odt'
 $SelectorsPath = Join-Path $RightPcDir 'ris_bridge\ris_selectors.json'
-$BridgeEntryPy = Join-Path $RightPcDir 'bridge\mammo_bridge_server.py'
+$AppEntryPy = Join-Path $RightPcDir 'app\main.py'
 
-if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $BridgeExe)) {
-    Write-Host "[2/4] Bundling MammoRisBridge.exe with PyInstaller..."
+if (-not (Test-Path -LiteralPath $OdtTemplatePath)) {
+    throw "Missing ODT template asset: $OdtTemplatePath"
+}
+
+if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
+    Write-Host "[2/4] Bundling MammoSoonRight.exe with PyInstaller..."
     & $VenvPython -m PyInstaller `
         --noconfirm `
         --clean `
         --onefile `
         --noconsole `
-        --name MammoRisBridge `
+        --name MammoSoonRight `
         --icon "$IcoPath" `
         @BridgeVersionArgs `
         --distpath "$DistDir" `
         --workpath "$PyWorkDir" `
         --specpath "$PySpecDir" `
         --paths "$RightPcDir" `
+        --paths "$RootDir" `
         --hidden-import bridge.mammo_ris_inject `
         --hidden-import bridge.ris_bridge_setup `
+        --hidden-import workstation.schema `
+        --hidden-import workstation.clipboard_win `
         --add-data "$JarPath;ris_bridge" `
         --add-data "$SelectorsPath;." `
         --add-data "$IcoPath;assets" `
-        --exclude-module PySide6 `
+        --add-data "$OdtTemplatePath;assets" `
+        --exclude-module PySide6.QtWebEngineCore `
+        --exclude-module PySide6.QtWebEngineWidgets `
+        --exclude-module PySide6.QtQml `
+        --exclude-module PySide6.QtQuick `
+        --exclude-module PySide6.QtSql `
+        --exclude-module PySide6.QtNetwork `
+        --exclude-module PySide6.QtMultimedia `
+        --exclude-module PySide6.QtOpenGL `
+        --exclude-module PySide6.QtPdf `
+        --exclude-module PySide6.QtPrintSupport `
+        --exclude-module PySide6.QtTest `
+        --exclude-module PySide6.QtXml `
+        --exclude-module PySide6.Qt3DCore `
+        --exclude-module PySide6.QtCharts `
+        --exclude-module PySide6.QtSvg `
+        --exclude-module cv2 `
+        --exclude-module numpy `
+        --exclude-module PIL `
+        --exclude-module mss `
+        --exclude-module pynput `
+        --exclude-module pystray `
         --exclude-module rapidocr_onnxruntime `
         --exclude-module onnxruntime `
+        --exclude-module openvino `
         --exclude-module tkinter `
-        "$BridgeEntryPy"
+        "$AppEntryPy"
 
     if ($LASTEXITCODE -ne 0) {
-        throw "PyInstaller failed for MammoRisBridge.exe (exit $LASTEXITCODE)"
+        throw "PyInstaller failed for MammoSoonRight.exe (exit $LASTEXITCODE)"
     }
 }
-if (-not (Test-Path -LiteralPath $BridgeExe)) {
-    throw "Expected output missing: $BridgeExe"
+if (-not (Test-Path -LiteralPath $RightAppExe)) {
+    throw "Expected output missing: $RightAppExe"
 }
-Write-Host "[OK] Built $BridgeExe ($((Get-Item $BridgeExe).Length) bytes)"
+Write-Host "[OK] Built $RightAppExe ($((Get-Item $RightAppExe).Length) bytes)"
 
-# 3. Bundle MammoSoon-RightPC-Setup.exe via PyInstaller (contains MammoRisBridge.exe + RisBridgeAgent.jar + chrome-extension/)
+Write-Host "[2b/4] Running MammoSoonRight.exe --self-test..."
+$RightSelfTestOut = Join-Path $BuildDir 'selftest_right_pc.txt'
+if (Test-Path -LiteralPath $RightSelfTestOut) { Remove-Item -LiteralPath $RightSelfTestOut -Force }
+& $VenvPython -c "import subprocess, sys; r = subprocess.run([sys.argv[1], '--self-test', '--self-test-out', sys.argv[2]], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60); sys.stdout.write(r.stdout or ''); sys.stderr.write(r.stderr or ''); sys.exit(r.returncode)" "$RightAppExe" "$RightSelfTestOut"
+if ($LASTEXITCODE -ne 0) {
+    if (Test-Path -LiteralPath $RightSelfTestOut) { Get-Content -LiteralPath $RightSelfTestOut }
+    throw "MammoSoonRight.exe --self-test failed (exit $LASTEXITCODE)"
+}
+Get-Content -LiteralPath $RightSelfTestOut
+if (-not (Select-String -LiteralPath $RightSelfTestOut -SimpleMatch 'SELF_TEST_OK' -Quiet)) {
+    throw "MammoSoonRight.exe --self-test did not report SELF_TEST_OK"
+}
+
+# 3. Bundle MammoSoon-RightPC-Setup.exe via PyInstaller (contains MammoSoonRight.exe + RisBridgeAgent.jar + ris_selectors.json)
 Write-Host "[3/4] Bundling MammoSoon-RightPC-Setup.exe with PyInstaller..."
-$ExtDir = Join-Path $RightPcDir 'chrome-extension'
 $InstallerPy = Join-Path $RightPcDir 'installer\installer.py'
 $SetupExe = Join-Path $DistDir 'MammoSoon-RightPC-Setup.exe'
 
@@ -98,10 +144,9 @@ $SetupExe = Join-Path $DistDir 'MammoSoon-RightPC-Setup.exe'
     --paths "$RightPcDir" `
     --hidden-import bridge.ris_bridge_setup `
     --add-data "$IcoPath;assets" `
-    --add-data "$BridgeExe;payload" `
+    --add-data "$RightAppExe;payload" `
     --add-data "$JarPath;payload" `
     --add-data "$SelectorsPath;payload" `
-    --add-data "$ExtDir;payload\chrome-extension" `
     --exclude-module PySide6 `
     --exclude-module rapidocr_onnxruntime `
     --exclude-module onnxruntime `
@@ -113,9 +158,9 @@ if ($LASTEXITCODE -ne 0) {
 
 # 4. Verify persistence on disk
 Write-Host "[4/4] Verifying built binaries..."
-Start-Sleep -Seconds 4
-if (-not (Test-Path -LiteralPath $BridgeExe)) {
-    throw "MammoRisBridge.exe missing after build: $BridgeExe"
+Start-Sleep -Seconds 2
+if (-not (Test-Path -LiteralPath $RightAppExe)) {
+    throw "MammoSoonRight.exe missing after build: $RightAppExe"
 }
 if (-not (Test-Path -LiteralPath $SetupExe)) {
     throw "MammoSoon-RightPC-Setup.exe missing after build: $SetupExe"
@@ -123,5 +168,5 @@ if (-not (Test-Path -LiteralPath $SetupExe)) {
 
 Write-Host ""
 Write-Host "[SUCCESS] Right-PC binaries ready:"
-Write-Host "  1. Standalone Bridge : $BridgeExe ($((Get-Item $BridgeExe).Length) bytes)"
-Write-Host "  2. GUI Installer     : $SetupExe ($((Get-Item $SetupExe).Length) bytes)"
+Write-Host "  1. Native Right-PC App : $RightAppExe ($((Get-Item $RightAppExe).Length) bytes)"
+Write-Host "  2. GUI Installer       : $SetupExe ($((Get-Item $SetupExe).Length) bytes)"

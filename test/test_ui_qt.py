@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
@@ -94,25 +95,6 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
     assert LIGHT_THEME["surface_base"] == "#FFFFFF"
     assert LIGHT_THEME["surface_inverse"] == "#121212"
 
-    content_js = (ROOT / "right-pc" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    for preserved_id in (
-        "mammo-helper-dock",
-        "mammo-helper-toast",
-        "mh-confirm-box",
-        "mh-confirm-text",
-        "mh-confirm-apply",
-        "mh-confirm-skip",
-        "mh-status-badge",
-        "mh-read-now",
-        "mh-toggle-manual",
-        "mh-auto-check",
-        "mh-date-check",
-        "mh-replace-check",
-        "mh-manual-box",
-        "mh-manual-input",
-    ):
-        assert preserved_id in content_js, f"Missing preserved DOM id: {preserved_id}"
-
     banned_chars = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     for path in (
         ROOT / "workstation" / "ui_theme.py",
@@ -120,7 +102,10 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
         ROOT / "workstation" / "ui_popup.py",
         ROOT / "workstation" / "ui_calibrate.py",
         ROOT / "workstation" / "ui_snip.py",
-        ROOT / "right-pc" / "chrome-extension" / "content.js",
+        ROOT / "right-pc" / "app" / "ui_theme_color.py",
+        ROOT / "right-pc" / "app" / "ui_stats_dialog.py",
+        ROOT / "right-pc" / "app" / "ui_main_window.py",
+        ROOT / "right-pc" / "app" / "main.py",
     ):
         txt = path.read_text(encoding="utf-8")
         assert not banned_chars.search(txt), f"Unexpected emoji/symbol glyph in {path.name}"
@@ -284,10 +269,7 @@ def test_popup_only_sends_the_selected_pid(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("workstation.ui_popup.set_clipboard_text", captured.append)
     cfg = load_config(tmp_path / "missing.json")
     popup = PopupWindow(config_getter=lambda: cfg, on_open_settings=lambda: None)
-    result = CaptureResult(
-        side="Rt", side_source="R-CC",
-        pid_candidates=["1111111", "2222222"], viewport_pid_candidates=["1111111"],
-    )
+    result = CaptureResult(side="Rt", side_source="R-CC", pid_candidates=["1111111", "2222222"])
 
     def send_pids():
         popup._queue.append({"type": "asym", "side": "Rt", "distance": "2.5"})
@@ -299,23 +281,20 @@ def test_popup_only_sends_the_selected_pid(monkeypatch, tmp_path) -> None:
         assert popup._pid_field.text() == "1111111"
         assert send_pids() == ["1111111"]
 
-        result.pid_candidates = ["2222222"]
-        result.viewport_pid_candidates = []
+        # A PID read anywhere on screen is pre-filled; the rest stay selectable
+        result.pid_candidates = ["2222222", "3333333"]
         popup._apply_capture_result(0, result)
-        assert popup._pid_field.text() == ""
-        popup._queue.append({"type": "asym", "side": "Rt", "distance": "2.5"})
-        popup._send_to_clipboard()
-        assert not captured and len(popup._queue) == 1
+        assert popup._pid_field.text() == "2222222"
         assert not popup._other_pid_btn.isHidden()
+        assert [a.text() for a in popup._other_pid_menu.actions()] == ["3333333"]
         popup._other_pid_menu.actions()[0].trigger()
-        assert popup._pid_badge.text() == "PID 2222222"
-        popup._send_to_clipboard()
-        assert decode_payload_meta(captured.pop())["pidCandidates"] == ["2222222"]
+        assert popup._pid_badge.text() == "PID 3333333"
+        assert send_pids() == ["3333333"]
 
-        popup._pid_field.setText("3333333")
+        popup._pid_field.setText("4444444")
         popup._on_pid_edited()
         popup._apply_capture_result(0, result)
-        assert send_pids() == ["3333333"]
+        assert send_pids() == ["4444444"]
         popup._pid_field.setText(" ")
         popup._ocr_pending = True
         popup._pid_detected = False
@@ -335,6 +314,160 @@ def test_popup_only_sends_the_selected_pid(monkeypatch, tmp_path) -> None:
         app.processEvents()
 
 
+def _meas(value_cm: str, scope: str) -> MeasurementCandidate:
+    mm = float(value_cm) * 10
+    return MeasurementCandidate(
+        value_cm=value_cm, raw_text=f"{mm:g} mm(Act)", unit="mm", raw_value=mm,
+        cx=100.0, cy=100.0, dist_to_cursor=20.0, scope=scope, is_act=True,
+    )
+
+
+def _popup_with(tmp_path, *measurements: MeasurementCandidate) -> PopupWindow:
+    cfg = load_config(tmp_path / "missing.json")
+    popup = PopupWindow(config_getter=lambda: cfg, on_open_settings=lambda: None)
+    popup._apply_capture_result(0, CaptureResult(side="Rt", side_source="R-CC", measurements=list(measurements)))
+    return popup
+
+
+def test_auto_fill_uses_only_current_image_readings(tmp_path) -> None:
+    app = _get_qapp()
+    # 3.9 cm is on the cursor image; 4.8 cm elsewhere is only a candidate chip
+    popup = _popup_with(tmp_path, _meas("3.9", "viewport"), _meas("4.8", "same_side"))
+    try:
+        popup.switch_tab("calc", relayout=False)
+        assert popup._dist_field.text() == "3.9"
+        popup._reset_current_fields(relayout=False)
+        popup.switch_tab("mass", relayout=False)
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("3.9", "")
+        assert popup._chips_flow.count() == 2
+
+        popup._measurements = [_meas("4.8", "same_side"), _meas("2.5", "monitor")]
+        popup._reset_current_fields(relayout=False)
+        popup._auto_fill_measurements()
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("", "")
+    finally:
+        popup.close()
+        app.processEvents()
+
+
+def test_choosing_one_of_two_readings_fills_the_other(tmp_path) -> None:
+    app = _get_qapp()
+    popup = _popup_with(tmp_path, _meas("1.2", "viewport"), _meas("4.5", "viewport"))
+    try:
+        popup.switch_tab("mass", relayout=False)
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "4.5")
+
+        # Explicit Size on the larger reading moves the other one to Distance
+        popup._chip_target_seg.set_current("size")
+        popup._apply_chip("4.5")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
+
+        # Distance typed by hand is never changed by a later pairing
+        popup._dist_field.edit.setText("6.0")
+        popup._dist_field.edit.textEdited.emit("6.0")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "6.0")
+
+        # Auto mode: first pick is the size, the next one the distance
+        popup._reset_current_fields(relayout=False)
+        popup._chip_target_seg.set_current("auto")
+        popup._apply_chip("4.5")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
+        assert popup._manual == {"size": True, "distance": True}
+
+        # Distance chosen first pairs the size
+        popup._reset_current_fields(relayout=False)
+        popup._chip_target_seg.set_current("distance")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
+
+        # Swapping auto-filled values protects both: a later Size pick leaves Distance alone
+        popup._reset_current_fields(relayout=False)
+        popup._auto_fill_measurements()
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "4.5")
+        popup._swap_size_distance()
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
+        assert popup._manual == {"size": True, "distance": True}
+        popup._chip_target_seg.set_current("size")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "1.2")
+
+        # Three readings: no automatic pairing
+        popup._measurements += [_meas("2.0", "same_side"), _meas("3.0", "viewport")]
+        popup._reset_current_fields(relayout=False)
+        popup._chip_target_seg.set_current("size")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+    finally:
+        popup.close()
+        app.processEvents()
+
+
+def test_switching_tabs_keeps_a_swapped_single_reading(tmp_path) -> None:
+    app = _get_qapp()
+    popup = _popup_with(tmp_path, _meas("1.2", "viewport"))
+    try:
+        popup.switch_tab("mass", relayout=False)
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+        popup._swap_size_distance()
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("", "1.2")
+        popup.switch_tab("calc", relayout=False)
+        popup.switch_tab("mass", relayout=False)
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("", "1.2")
+    finally:
+        popup.close()
+        app.processEvents()
+
+
+def test_pairing_never_fills_a_reading_from_another_image(tmp_path) -> None:
+    app = _get_qapp()
+    popup = _popup_with(tmp_path, _meas("1.2", "viewport"), _meas("4.5", "same_side"))
+    try:
+        popup.switch_tab("mass", relayout=False)
+        popup._reset_current_fields(relayout=False)
+        popup._chip_target_seg.set_current("size")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+        # The other image's reading stays available for an explicit pick
+        popup._chip_target_seg.set_current("distance")
+        popup._apply_chip("4.5")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "4.5")
+    finally:
+        popup.close()
+        app.processEvents()
+
+
+def test_screen_is_grabbed_before_popup_is_shown(monkeypatch, tmp_path) -> None:
+    """Otherwise OCR reads the popup itself (e.g. its PID placeholder) and misses what it covers."""
+    app = _get_qapp()
+    order = []
+    cfg = load_config(tmp_path / "missing.json")
+    popup = PopupWindow(config_getter=lambda: cfg, on_open_settings=lambda: None)
+
+    def fake_grab(mx, my):
+        order.append(("grab", popup.isVisible()))
+        raise RuntimeError("no screen in test")
+
+    monkeypatch.setattr("workstation.ui_popup.grab_monitor_at", fake_grab)
+    try:
+        popup.trigger_at_cursor(200, 200)
+        assert order == [("grab", False)] and popup.isVisible()
+        # Triggering again while open hides the popup before grabbing
+        popup.trigger_at_cursor(220, 220)
+        assert not popup.isVisible()
+        for _ in range(40):
+            app.processEvents()
+            if len(order) == 2:
+                break
+            time.sleep(0.01)
+        assert order[1] == ("grab", False)
+    finally:
+        popup.close()
+        app.processEvents()
+
+
 def test_qt_calibrate_dialog_zero_clipping(tmp_path) -> None:
     app = _get_qapp()
     cfg = load_config(tmp_path / "missing.json")
@@ -349,8 +482,7 @@ def test_qt_calibrate_dialog_zero_clipping(tmp_path) -> None:
         )
         dlg.show()
         app.processEvents()
-        dlg._pid_layout_cb.setCurrentIndex(dlg._pid_layout_cb.findData("2up"))
-        assert dlg._collect_config()["pid_layout"] == "2up"
+        assert "pid_layout" not in dlg._collect_config() and "ocr_mode" not in dlg._collect_config()
         g = dlg.geometry()
         assert avail.contains(g), f"CalibrateDialog {g} escaped {avail}"
         save_br = dlg._save_btn.mapTo(dlg, dlg._save_btn.rect().bottomRight())
