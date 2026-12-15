@@ -393,14 +393,22 @@ def test_choosing_one_of_two_readings_fills_the_other(tmp_path) -> None:
         assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
         assert popup._manual == {"size": True, "distance": True}
 
-        # Distance chosen first pairs the size; swapping keeps both as chosen by the user
+        # Distance chosen first pairs the size
         popup._reset_current_fields(relayout=False)
         popup._chip_target_seg.set_current("distance")
         popup._apply_chip("1.2")
         assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
-        popup._swap_size_distance()
+
+        # Swapping auto-filled values protects both: a later Size pick leaves Distance alone
+        popup._reset_current_fields(relayout=False)
+        popup._auto_fill_measurements()
         assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "4.5")
-        assert popup._manual == {"size": True, "distance": False}
+        popup._swap_size_distance()
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("4.5", "1.2")
+        assert popup._manual == {"size": True, "distance": True}
+        popup._chip_target_seg.set_current("size")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "1.2")
 
         # Three readings: no automatic pairing
         popup._measurements += [_meas("2.0", "same_side"), _meas("3.0", "viewport")]
@@ -408,6 +416,24 @@ def test_choosing_one_of_two_readings_fills_the_other(tmp_path) -> None:
         popup._chip_target_seg.set_current("size")
         popup._apply_chip("1.2")
         assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+    finally:
+        popup.close()
+        app.processEvents()
+
+
+def test_pairing_never_fills_a_reading_from_another_image(tmp_path) -> None:
+    app = _get_qapp()
+    popup = _popup_with(tmp_path, _meas("1.2", "viewport"), _meas("4.5", "same_side"))
+    try:
+        popup.switch_tab("mass", relayout=False)
+        popup._reset_current_fields(relayout=False)
+        popup._chip_target_seg.set_current("size")
+        popup._apply_chip("1.2")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+        # The other image's reading stays available for an explicit pick
+        popup._chip_target_seg.set_current("distance")
+        popup._apply_chip("4.5")
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "4.5")
     finally:
         popup.close()
         app.processEvents()

@@ -793,7 +793,8 @@ class PopupWindow(QWidget):
         d = self._dist_field.text()
         self._size_field.setText(d)
         self._dist_field.setText(s)
-        self._manual["size"], self._manual["distance"] = self._manual["distance"], self._manual["size"]
+        # Swapping is the user's choice for both fields
+        self._manual = {"size": True, "distance": True}
 
     def _field(self, target: str) -> Any:
         return self._size_field if target == "size" else self._dist_field
@@ -852,11 +853,12 @@ class PopupWindow(QWidget):
             self._dist_field.setText(own[0].value_cm)
 
     def _paired_value(self, val_cm: str) -> str | None:
-        """The other reading when there are exactly two (本圖 first, else on screen)."""
-        own = self._current_view_measurements()
-        pool = own if len(own) == 2 else (self._measurements if len(self._measurements) == 2 else [])
-        values = [m.value_cm for m in pool]
-        if val_cm not in values or len(set(values)) != 2:
+        """The other reading when the current image (本圖) has exactly two.
+
+        Readings from other images are never filled in automatically; they stay as chips.
+        """
+        values = [m.value_cm for m in self._current_view_measurements()]
+        if len(values) != 2 or val_cm not in values or len(set(values)) != 2:
             return None
         return next(v for v in values if v != val_cm)
 

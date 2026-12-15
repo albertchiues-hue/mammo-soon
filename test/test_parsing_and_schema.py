@@ -854,6 +854,11 @@ def test_two_up_column_is_one_viewport() -> None:
     res = ocr_engine._finalize_capture(four_up, img, 500, 600, mon, DEFAULT_CONFIG, False)
     assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
 
+    # 4-up whose upper-left tag was missed: only the lower tag is left, keep the quadrant
+    missed_upper = [_box(300, 1320, "R-CC"), _box(1300, 40, "L-MLO"), _box(1300, 1320, "L-CC"), upper, lower]
+    res = ocr_engine._finalize_capture(missed_upper, img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
+
     # No view tag in the column: the layout is unknown, keep the quadrant
     res = ocr_engine._finalize_capture([upper, lower], img, 500, 600, mon, DEFAULT_CONFIG, False)
     assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
