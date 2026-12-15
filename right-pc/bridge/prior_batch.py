@@ -1,11 +1,14 @@
 """Batch prior lookup: RIS worklist XLS -> G3PACS (PacsBatch.exe) -> prior-sync folder.
 
 Patient IDs and accessions go to PacsBatch.exe on stdin and never appear on a
-command line, on screen or in a log. Reports are read and graded inside
-PacsBatch.exe (tools/ris-probe/BiRads.cs); only the BI-RADS category comes back.
+command line or in a log. Reports are read and graded inside PacsBatch.exe
+(tools/ris-probe/BiRads.cs); only the BI-RADS category and the Impression
+section come back. Results go to the local review store (prior_review), not to
+the shared folder: the assistant publishes each case after checking it.
 """
 from __future__ import annotations
 
+import base64
 import io
 import re
 from dataclasses import dataclass, field
@@ -132,7 +135,8 @@ def patients(rows: list[Row]) -> list[tuple[str, str]]:
 @dataclass
 class Outcome:
     state: str = ""                       # "", "found"/"none" when done, "failed"
-    priors: list[tuple[str, str, str]] = field(default_factory=list)  # (YYYYMMDD, report, grade)
+    # (YYYYMMDD, report status, BI-RADS, Impression text)
+    priors: list[tuple[str, str, str, str]] = field(default_factory=list)
     reason: str = ""                      # failure code and counts from PacsBatch.exe (no IDs)
 
 
@@ -144,7 +148,8 @@ def parse(line: str, outcomes: list[Outcome]) -> str | None:
     """Apply one PacsBatch.exe output line. Returns a short progress text or None.
 
     Lines: CASE <i> start | CASE <i> failed <code> | CASE <i> done <n>
-           PRIOR <i> <YYYYMMDD> reported <category or -> | PRIOR <i> <YYYYMMDD> unread
+           PRIOR <i> <YYYYMMDD> reported <category or -> <base64 Impression or -> |
+           PRIOR <i> <YYYYMMDD> unread
     """
     parts = line.split()
     if len(parts) < 3 or parts[0] not in ("CASE", "PRIOR") or not parts[1].isdigit():
@@ -164,59 +169,18 @@ def parse(line: str, outcomes: list[Outcome]) -> str | None:
     if len(parts) < 4:
         return None
     taken, kind = parts[2], parts[3]
-    if kind == "reported" and len(parts) == 5:
+    if kind == "reported" and len(parts) == 6:
         grade = parts[4] if parts[4] in sync.GRADES else ""
-        out.priors.append((taken, "reported", grade))
+        impression = ""
+        if parts[5] != "-":
+            try:
+                impression = base64.b64decode(parts[5], validate=True).decode("utf-8")[:4000]
+            except (ValueError, UnicodeDecodeError):
+                impression = ""
+        out.priors.append((taken, "reported", grade, impression))
     else:
-        out.priors.append((taken, "unknown", ""))
+        out.priors.append((taken, "unknown", "", ""))
     return None
-
-
-# ---------------------------------------------------------------- publish
-
-
-@dataclass
-class Tally:
-    found: int = 0
-    none: int = 0
-    failed: int = 0
-    kept: int = 0      # already had a result: left untouched
-    errors: int = 0
-    graded: int = 0
-
-
-def publish_all(folder: Path, rows: list[Row], people: list[tuple[str, str]],
-                outcomes: list[Outcome]) -> Tally:
-    """Write one result per worklist row. Existing results are never overwritten."""
-    tally = Tally()
-    index = {pid: i for i, (pid, _) in enumerate(people)}
-    for row in rows:
-        out = outcomes[index[row.pid]]
-        if not out.state:
-            continue  # never reached (batch stopped)
-        try:
-            case = sync.Case.identify(row.pid, row.acc, row.exam)
-            priors = []
-            for taken, report, grade in out.priors:
-                day = sync.day(taken)
-                if day < case.exam:
-                    priors.append(sync.Prior(day, "unknown", report, grade))
-            priors.sort(key=lambda p: p.taken, reverse=True)
-            state = "failed" if out.state == "failed" else ("found" if priors else "none")
-            result = sync.Result(state, tuple(priors))
-            base = sync.read(folder, case)
-            # Keep any real result (manual or earlier batch). Only an earlier
-            # "query failed" may be replaced, and never by another failure.
-            if base.result is not None and (base.result.state != "failed" or state == "failed"):
-                tally.kept += 1
-                continue
-            sync.publish(folder, base, result)
-        except (ValueError, OSError):
-            tally.errors += 1
-            continue
-        setattr(tally, state, getattr(tally, state) + 1)
-        tally.graded += sum(1 for p in priors if p.grade)
-    return tally
 
 
 # ---------------------------------------------------------------- PacsBatch.exe

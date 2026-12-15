@@ -6,10 +6,11 @@
 //
 // stdin : "CASE <i> <病歷號> <YYYYMMDD>" lines, "END", then "RUN" after READY.
 // stdout: READY / CASE <i> start|done <n>|failed <code> /
-//         PRIOR <i> <YYYYMMDD> reported <BI-RADS category or -> | PRIOR <i> <YYYYMMDD> unread /
-//         STOP ... / DONE
-// Report text is read and graded in memory here (BiRads.cs) and never written
-// out, not even to the parent process. IDs and accessions are never written out.
+//         PRIOR <i> <YYYYMMDD> reported <BI-RADS category or -> <base64 UTF-8 Impression or -> |
+//         PRIOR <i> <YYYYMMDD> unread / STOP ... / DONE
+// Reports are graded here (BiRads.cs). Only the category and the Impression
+// section go to the parent process, over the pipe; the rest of the report is
+// never written out. IDs and accessions are never written out.
 // `PacsBatch.exe --selftest` checks the BI-RADS rules on synthetic text only.
 using System;
 using System.Collections.Generic;
@@ -164,8 +165,10 @@ sealed class PacsBatch : PacsSession
                     ++read;
                     if (ShowReport(p.Value) && !String.IsNullOrEmpty(stableText)) {
                         var grade = BiRads.Of(stableText);
+                        var impression = BiRads.Impression(stableText);
                         stableText = null;
-                        Console.WriteLine("PRIOR {0} {1} reported {2}", index, day, grade.Length > 0 ? grade : "-");
+                        Console.WriteLine("PRIOR {0} {1} reported {2} {3}", index, day, grade.Length > 0 ? grade : "-",
+                            impression.Length > 0 ? Convert.ToBase64String(Encoding.UTF8.GetBytes(impression)) : "-");
                         continue;
                     }
                 }

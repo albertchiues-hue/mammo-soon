@@ -7,7 +7,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import prior_batch as batch
+from . import prior_review_window as review_window
 from . import prior_sync as sync
 
 
@@ -26,6 +26,8 @@ class PriorWindow:
         self.dirty = False
         self.rows = []
         self.busy = False
+        self.imports = None
+        self.reviews = None
         self.status = tk.StringVar(value="選擇兩台電腦都能存取的院內資料夾。")
         self.location = tk.StringVar(value="未設定同步資料夾")
         self.fields = [tk.StringVar() for _ in range(3)]
@@ -48,7 +50,8 @@ class PriorWindow:
         ttk.Label(top, text="乳攝舊片", font=("Microsoft JhengHei UI", 16, "bold")).pack(side="left")
         ttk.Button(top, text="停用同步", command=self.disable).pack(side="right")
         ttk.Button(top, text="選擇資料夾…", command=self.choose).pack(side="right", padx=6)
-        ttk.Button(top, text="匯入名單查舊片…", command=self.batch).pack(side="right")
+        ttk.Button(top, text="舊片審核", command=self.review).pack(side="right")
+        ttk.Button(top, text="匯入名單查舊片…", command=self.batch).pack(side="right", padx=(0, 6))
         ttk.Label(body, textvariable=self.location, foreground="#506070", wraplength=690).grid(
             row=1, column=0, sticky="w")
         case = line(2)
@@ -119,7 +122,7 @@ class PriorWindow:
                 self.connect(folder, remember=False)
 
     def run(self, fn, done, message="正在存取共用資料夾…",
-            failure="同步失敗。請確認連線與權限，重新載入以核對發布狀態。", progress=None):
+            failure="同步失敗。請確認連線與權限，重新載入以核對發布狀態。"):
         # Never do network filesystem I/O in the event loop. Lock inputs while
         # in flight so that late responses cannot appear under another case.
         self.busy = True
@@ -141,12 +144,6 @@ class PriorWindow:
             except Exception:
                 q.put((None, failure))
         def poll():
-            if progress is not None:
-                try:
-                    while True:
-                        self.status.set(progress.get_nowait())
-                except Empty:
-                    pass
             try:
                 value, err = q.get_nowait()
             except Empty:
@@ -337,68 +334,22 @@ class PriorWindow:
             self.status.set(f"已同步第 {snapshot.revision} 版。")
         self.run(lambda: sync.publish(folder, base, result), saved)
 
-    # ------------------------------------------------ worklist -> PACS -> folder
+    # ------------------------------------------- worklist -> PACS -> local review
 
     def batch(self):
-        if self.busy:
+        """Import window: worklist -> PACS -> local review store (nothing shared)."""
+        if self.imports is not None and self.imports.win.winfo_exists():
+            self.imports.win.lift()
             return
-        if not self.folder:
-            self.status.set("請先選擇同步資料夾。")
+        self.imports = review_window.ImportWindow(self.root, self.review)
+
+    def review(self):
+        """Review window: check each case, then publish it to the shared folder."""
+        if self.reviews is not None and self.reviews.win.winfo_exists():
+            self.reviews.win.lift()
+            self.reviews.reload()
             return
-        if not self.discard():
-            return
-        path = filedialog.askopenfilename(parent=self.root, title="選取 RIS 匯出的待報告名單",
-                                          filetypes=[("Excel 97–2003", "*.xls")])
-        if not path:
-            return
-        self.reset()
-        folder = self.folder
-
-        def prepare():
-            rows = batch.worklist(Path(path))
-            people = batch.patients(rows)
-            return rows, people, batch.start(people)
-
-        def ready(value):
-            rows, people, proc = value
-            if not messagebox.askokcancel("確認查詢 PACS 舊片", (
-                    f"名單 {len(rows)} 筆，共 {len(people)} 位病人。\n\n"
-                    "將依名單順序在 G3PACS 以病例號＋儀器 MG 查詢每位病人（其他查詢條件會清空），"
-                    "找出早於本次檢查日的乳攝，讀取報告並辨識 BI-RADS。"
-                    "完成後 PACS 停在最後一位病人。\n\n期間請勿操作 PACS。\n"
-                    f"結果寫入：{folder}\n已有資料的個案不會被覆蓋。\n\n開始？"),
-                    default="cancel", parent=self.root):
-                batch.cancel(proc)
-                self.status.set("已取消，PACS 未動作。")
-                return
-            progress = Queue()
-            def go():
-                run = batch.execute(proc, people, progress.put)
-                progress.put("正在寫入同步資料夾…")
-                return run, batch.publish_all(folder, rows, people, run.outcomes)
-            self.run(go, finished, message="正在查詢 PACS 舊片…",
-                     failure="查詢中斷，請核對同步資料夾。",
-                     progress=progress)
-
-        def finished(value):
-            run, tally = value
-            lines = [f"有舊片 {tally.found}、查無舊片 {tally.none}、查詢失敗 {tally.failed}（以名單筆數計）。"]
-            for label, n in batch.reasons(run.outcomes).items():
-                lines.append(f"　查詢失敗 {n} 位：{label}")
-            if tally.kept:
-                lines.append(f"{tally.kept} 筆已有資料，未覆蓋。")
-            if tally.errors:
-                lines.append(f"{tally.errors} 筆無法寫入，請核對。")
-            lines.append(f"自動判讀 BI-RADS {tally.graded} 筆，請人工核對。")
-            if run.stop:
-                lines.append(f"批次提前停止：{run.stop}")
-            text = "\n".join(lines)
-            self.status.set(text)
-            (messagebox.showwarning if run.stop else messagebox.showinfo)(
-                "PACS 舊片查詢完成", text, parent=self.root)
-
-        self.run(prepare, ready, message="正在讀取名單並核對 PACS 畫面…",
-                 failure="無法啟動 PACS 查詢。請確認名單與 G3PACS 查詢畫面。")
+        self.reviews = review_window.ReviewWindow(self.root, lambda: self.folder)
 
 
 def main():

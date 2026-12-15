@@ -8,6 +8,7 @@ import xlrd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "right-pc"))
 from bridge import prior_batch as b
+from bridge import prior_review as r
 from bridge import prior_sync as s
 
 
@@ -63,7 +64,17 @@ def run_batch(lines, people):
     return outcomes
 
 
-def test_parse_and_publish(tmp_path):
+def b64(text):
+    import base64
+    return base64.b64encode(text.encode("utf-8")).decode()
+
+
+IMP = "IMPRESSION:\nBI-RADS 2"
+
+
+def test_batch_goes_to_local_review_not_shared(tmp_path):
+    local, shared = tmp_path / "local", tmp_path / "shared"
+    shared.mkdir()
     rows = [b.Row("0012345", "MG-000000000001", "20261215"),
             b.Row("0012345", "MG-000000000002", "20261214"),
             b.Row("0012347", "MG-000000000003", "20261215"),
@@ -72,45 +83,87 @@ def test_parse_and_publish(tmp_path):
     people = b.patients(rows)
     outcomes = run_batch([
         "CASE 0 start",
-        "PRIOR 0 20251201 reported 2",
+        f"PRIOR 0 20251201 reported 2 {b64(IMP)}",
         "PRIOR 0 20241130 unread",
         "CASE 0 done 2",
         "CASE 1 start", "CASE 1 done 0",
-        "CASE 2 start", "CASE 2 failed CHECK_QueryFor_1",
+        "CASE 2 start", "CASE 2 failed CHECK_timeout rows=0",
         # case 3 never reached
         "garbage", "PRIOR 9 20250101 unread",
     ], people)
     assert [o.state for o in outcomes] == ["found", "none", "failed", ""]
 
-    tally = b.publish_all(tmp_path, rows, people, outcomes)
-    assert (tally.found, tally.none, tally.failed, tally.kept, tally.errors, tally.graded) == (2, 1, 1, 0, 0, 2)
-    snap = s.read(tmp_path, s.Case.identify("0012345", "MG-000000000001", "20261215"))
-    assert snap.result == s.Result("found", (s.Prior("2025-12-01", "unknown", "reported", "2"),
+    counts = r.save_batch(rows, people, outcomes, b.why, folder=local)
+    assert counts == {"found": 2, "none": 1, "failed": 1, "errors": 0}
+    assert list(shared.iterdir()) == []                      # nothing shared before review
+    records = r.load_all(local)
+    assert len(records) == 4 and all(x.status == "pending" for x in records)
+    first = next(x for x in records if x.acc == "MG-000000000001")
+    assert [(p.taken, p.report, p.grade, p.auto, p.impression) for p in first.priors] == [
+        ("2025-12-01", "reported", "2", "2", IMP), ("2024-11-30", "unknown", "", "", "")]
+    failed = next(x for x in records if x.acc == "MG-000000000004")
+    assert failed.state == "failed" and "0 筆" in failed.reason
+
+    # The assistant corrects the grade and publishes.
+    first.priors[0].grade = "3"
+    first.priors[0].source = "internal"
+    r.publish(first, shared, folder=local)
+    snap = s.read(shared, first.case)
+    assert snap.result == s.Result("found", (s.Prior("2025-12-01", "internal", "reported", "3"),
                                              s.Prior("2024-11-30", "unknown", "unknown")))
-    none = s.read(tmp_path, s.Case.identify("0012347", "MG-000000000003", "20261215"))
-    assert none.result == s.Result("none")
-    failed = s.read(tmp_path, s.Case.identify("0012348", "MG-000000000004", "20261215"))
-    assert failed.result == s.Result("failed")
-    unreached = s.read(tmp_path, s.Case.identify("0012349", "MG-000000000005", "20261215"))
-    assert unreached.result is None
+    stored = next(x for x in r.load_all(local) if x.acc == first.acc)
+    assert stored.status == "published"
+    # The local record keeps the automatic result, not the assistant's edits.
+    assert (stored.priors[0].grade, stored.priors[0].source) == ("2", "unknown")
 
-    # A second run never overwrites what is already there (e.g. manual edits).
-    again = b.publish_all(tmp_path, rows, people, outcomes)
-    assert again.kept == 4 and again.found == 0
-
-    # ...except an earlier "query failed", which a later success replaces.
-    retry = run_batch(["CASE 2 start", "CASE 2 done 0"], people)
-    third = b.publish_all(tmp_path, rows, people, retry)
-    assert third.none == 1 and third.kept == 0
-    assert s.read(tmp_path, s.Case.identify("0012348", "MG-000000000004", "20261215")).result == s.Result("none")
+    # An existing shared result is never replaced without asking.
+    with pytest.raises(r.Exists) as exists:
+        r.publish(first, shared, folder=local)
+    assert exists.value.snapshot.revision == 1
+    first.priors[0].grade = "2"
+    r.publish(first, shared, overwrite=True, folder=local)
+    assert s.read(shared, first.case).revision == 2
 
 
-def test_grade_token():
-    outcomes = run_batch(["PRIOR 0 20250101 reported -", "PRIOR 0 20240101 reported 4B",
-                          "PRIOR 0 20230101 reported 9", "PRIOR 0 20220101 reported",
+def test_review_validation(tmp_path):
+    rec = r.Record("0012345", "MG-000000000001", "2026-12-15", "failed",
+                   priors=[r.Item("2025-01-01", "reported", "2")])
+    with pytest.raises(ValueError):
+        rec.result()
+    rec.state = "found"
+    rec.priors[0].report = "image_only"          # a grade only goes with a report
+    assert rec.result().priors[0].grade == ""
+    rec.priors[0].taken = "2026-12-15"           # not older than this exam
+    with pytest.raises(ValueError):
+        rec.result()
+
+
+def test_purge(tmp_path):
+    from datetime import datetime, timedelta
+    now = datetime(2026, 12, 15, 12, 0)
+    old_pub = r.Record("0012345", "MG-000000000001", "2026-12-15", "none",
+                       created=(now - timedelta(days=30)).isoformat(), status="published",
+                       published=(now - timedelta(days=8)).isoformat())
+    new_pub = r.Record("0012346", "MG-000000000002", "2026-12-15", "none",
+                       created=(now - timedelta(days=30)).isoformat(), status="published",
+                       published=(now - timedelta(days=6)).isoformat())
+    old_pending = r.Record("0012347", "MG-000000000003", "2026-12-15", "none",
+                           created=(now - timedelta(days=15)).isoformat())
+    new_pending = r.Record("0012348", "MG-000000000004", "2026-12-15", "none",
+                           created=(now - timedelta(days=13)).isoformat())
+    for rec in (old_pub, new_pub, old_pending, new_pending):
+        r.save(rec, tmp_path)
+    (tmp_path / "review-junk.tmp").write_text("x")
+    assert r.purge(tmp_path, now) == 3
+    assert sorted(x.pid for x in r.load_all(tmp_path)) == ["0012346", "0012348"]
+
+
+def test_grade_and_impression_tokens():
+    outcomes = run_batch([f"PRIOR 0 20250101 reported - -", f"PRIOR 0 20240101 reported 4B {b64(IMP)}",
+                          "PRIOR 0 20230101 reported 9 !!!", "PRIOR 0 20220101 reported 2",
                           "CASE 0 done 4"], [("0012345", "20261215")])
-    assert outcomes[0].priors == [("20250101", "reported", ""), ("20240101", "reported", "4B"),
-                                  ("20230101", "reported", ""), ("20220101", "unknown", "")]
+    assert outcomes[0].priors == [("20250101", "reported", "", ""), ("20240101", "reported", "4B", IMP),
+                                  ("20230101", "reported", "", ""), ("20220101", "unknown", "", "")]
 
 
 class FakeProc:
@@ -157,3 +210,47 @@ def test_failure_reasons():
     assert got["清單仍顯示其他病人"] == 1
     assert got["讀取清單或報告時畫面改變"] == 1
     assert got["開始時清單已是這位病人，無法確認是新查詢結果"] == 1
+
+
+def test_review_window_edit_and_publish(tmp_path, monkeypatch):
+    import gc
+    import time
+    from bridge import prior_review_window as ui
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "assistant"))
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    rec = r.Record("0012345", "MG-000000000001", "2026-12-15", "found",
+                   priors=[r.Item("2025-12-01", "reported", "2", "2", IMP),
+                           r.Item("2023-01-01", "unknown")],
+                   created="2026-12-15T08:00:00")
+    r.save(rec)
+    monkeypatch.setattr(ui.messagebox, "askyesno", lambda *a, **k: True)
+    root = ui.tk.Tk()
+    root.withdraw()
+    try:
+        win = ui.ReviewWindow(root, lambda: shared)
+        assert len(win.cases.get_children()) == 1
+        win.cases.selection_set("0")
+        win.pick()
+        assert win.text.get("1.0", "end").strip() == IMP     # newest prior selected first
+        win.grade.set("3")
+        win.source.set("院內")
+        win.apply()
+        assert win.dirty and win.current.priors[0].grade == "3"
+        assert list(shared.iterdir()) == []                   # still nothing shared
+        win.publish()
+        deadline = time.monotonic() + 5
+        while win.busy.active:
+            assert time.monotonic() < deadline
+            root.update()
+            time.sleep(.005)
+        assert "已發布" in win.status.get(), win.status.get()
+        snap = s.read(shared, rec.case)
+        assert snap.result.priors[0] == s.Prior("2025-12-01", "internal", "reported", "3")
+        stored = r.load_all()[0]
+        assert stored.status == "published" and stored.priors[0].grade == "2"
+        win.win.destroy()
+    finally:
+        root.destroy()
+        win = None
+        gc.collect()   # free Tk variables on this thread (see test_prior_sync)

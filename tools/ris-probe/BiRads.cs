@@ -1,5 +1,6 @@
-// BI-RADS category of a mammography report, read inside PacsBatch.exe so that
-// report text never leaves the process. Only the category (or nothing) goes out.
+// BI-RADS category and Impression section of a mammography report, read inside
+// PacsBatch.exe. Only the category and the Impression/IMP/Conclusion section go
+// out (for the assistant to review); the rest of the report never leaves.
 //
 // Rules (agreed with the reading radiologist):
 // - "BI-RADS", "BIRADS", "bi rads" ... are the same token, any case.
@@ -63,6 +64,30 @@ static class BiRads
         return result;
     }
 
+    public const int ImpressionLimit = 4000;
+
+    // The Impression/IMP/Conclusion section(s): from each heading line up to the
+    // next section heading or the end. "" when the report has no such heading.
+    public static string Impression(string text)
+    {
+        var lines = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        var kept = new List<string>();
+        bool section = false;
+        foreach (var line in lines) {
+            if (Heading.IsMatch(line)) section = true;
+            else if (NextSection.IsMatch(line)) section = false;
+            if (section) kept.Add(line.TrimEnd());
+        }
+        var result = String.Join("\n", kept).Trim();
+        return result.Length > ImpressionLimit ? result.Substring(0, ImpressionLimit) : result;
+    }
+
+    static readonly string[,] Sections = {
+        { "FINDINGS:\nScattered densities.\nIMPRESSION:\nBI-RADS 2\nRecommendation: annual", "IMPRESSION:\nBI-RADS 2" },
+        { "IMP：\nBI-Rads 1\n", "IMP：\nBI-Rads 1" },
+        { "Findings only.", "" },
+    };
+
     // Synthetic cases only. Run with: PacsBatch.exe --selftest
     static readonly string[,] Cases = {
         { "IMPRESSION:\nBI-RADS 2", "2" },
@@ -112,7 +137,14 @@ static class BiRads
                 Console.WriteLine("FAIL case {0}: expected [{1}] got [{2}]", i, Cases[i, 1], got);
             }
         }
-        Console.WriteLine("SELFTEST {0} cases, {1} failed", Cases.GetLength(0), failed);
+        for (int i = 0; i < Sections.GetLength(0); ++i) {
+            var got = Impression(Sections[i, 0]);
+            if (got != Sections[i, 1]) {
+                ++failed;
+                Console.WriteLine("FAIL section {0}", i);
+            }
+        }
+        Console.WriteLine("SELFTEST {0} cases, {1} failed", Cases.GetLength(0) + Sections.GetLength(0), failed);
         return failed == 0 ? 0 : 1;
     }
 }
