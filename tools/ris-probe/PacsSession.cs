@@ -97,6 +97,20 @@ class PacsSession
         return PacsLocate.CellText(grid, row, columns[column], Needed[column]);
     }
 
+    // Does the list on screen right now hold any row of `id`? Then a search for `id`
+    // cannot be told apart from the old list until it changes. Unreadable counts as yes.
+    protected bool ListShows(string id)
+    {
+        try {
+            int n = grid.Current.RowCount;
+            for (int i = 0; i < n && i < 500; ++i)
+                if (Cell(i, PatientColumn) == id) return true;
+            return false;
+        } catch (Exception) {
+            return true;
+        }
+    }
+
     // Any column by header name (e.g. 儀器), checked against the cell's own header.
     protected string Text(int row, string header)
     {

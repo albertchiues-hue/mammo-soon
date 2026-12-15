@@ -7,6 +7,10 @@
 //   line before the token, says Impression, IMP or Conclusion.
 // - A date right before the token means the grade belongs to an earlier exam: skip.
 // - Several different categories, or one outside Grades, give "" (manual review).
+// - Safety net: every other undated BI-RADS token in the same Impression/IMP/
+//   Conclusion section (up to the next section heading) must agree with it and
+//   be readable, and no token may name two categories ("2/4", "2, 4"). Otherwise
+//   "" (e.g. "Right: BI-RADS 2" then "Left: BI-RADS 4").
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
@@ -20,31 +24,43 @@ static class BiRads
         @"(?:[0-9]{4}[/\-.][0-9]{1,2}[/\-.][0-9]{1,2}|[0-9]{1,2}[/\-.][0-9]{1,2}[/\-.][0-9]{4}" +
         @"|[0-9]{2,3}[/\-.][0-9]{1,2}[/\-.][0-9]{1,2}|[0-9]{8})[\s:：,，;；()（）\[\]\-]*\z", Opt);
     static readonly Regex Heading = new Regex(@"impression|conclusion|(?<![a-z])imp(?![a-z])", Opt);
+    static readonly Regex NextSection = new Regex(
+        @"\A\s*(?:findings?|comparison|recommendations?|suggestions?|history|clinical|technique|indications?|notes?|addendum|reference)\b[^:：]{0,30}[:：]", Opt);
+    static readonly Regex SecondGrade = new Regex(@"\A\s*(?:/|,|，|、|&|-|~|and|or|to)\s*(?:category|cat\.?)?\s*[0-6]", Opt);
     public static readonly string[] Grades = { "0", "1", "2", "3", "4", "4A", "4B", "4C", "5", "6" };
 
     public static string Of(string text)
     {
         var lines = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        var found = new HashSet<string>();
+        var accepted = new HashSet<string>();   // tokens right under a heading (the rule)
+        var nearby = new HashSet<string>();     // other tokens in the same section (must agree)
+        bool section = false;
         for (int i = 0; i < lines.Length; ++i) {
             var line = lines[i];
+            if (Heading.IsMatch(line)) section = true;
+            else if (NextSection.IsMatch(line)) section = false;
             foreach (Match m in Token.Matches(line)) {
                 var before = line.Substring(0, m.Index);
                 if (DateBefore.IsMatch(before)) continue;
                 string above = "";
                 for (int j = i - 1; j >= 0; --j)
                     if (lines[j].Trim().Length > 0) { above = lines[j]; break; }
-                if (!Heading.IsMatch(above) && !Heading.IsMatch(before)) continue;
-                var g = Grade.Match(line.Substring(m.Index + m.Length));
-                if (!g.Success) continue;
+                bool direct = Heading.IsMatch(above) || Heading.IsMatch(before);
+                if (!direct && !section) continue;
+                var rest = line.Substring(m.Index + m.Length);
+                var g = Grade.Match(rest);
+                if (!g.Success) return "";
                 var value = g.Groups[1].Value + g.Groups[2].Value.ToUpperInvariant();
                 if (Array.IndexOf(Grades, value) < 0) return "";
-                found.Add(value);
+                if (SecondGrade.IsMatch(rest.Substring(g.Length))) return "";
+                (direct ? accepted : nearby).Add(value);
             }
         }
-        if (found.Count != 1) return "";
-        foreach (var v in found) return v;
-        return "";
+        if (accepted.Count != 1) return "";
+        string result = "";
+        foreach (var v in accepted) result = v;
+        foreach (var v in nearby) if (v != result) return "";
+        return result;
     }
 
     // Synthetic cases only. Run with: PacsBatch.exe --selftest
@@ -72,6 +88,18 @@ static class BiRads
         { "Impression:\nBI-RADS 3A", "" },
         { "Impression:\nBI-RADS pending", "" },
         { "Important:\nBI-RADS 2", "" },
+        // Whole-section safety net.
+        { "IMPRESSION:\nRight: BI-RADS 2\nLeft: BI-RADS 4", "" },
+        { "IMPRESSION:\nBI-RADS 2/4", "" },
+        { "IMPRESSION:\nBI-RADS 2, 4", "" },
+        { "IMPRESSION:\nBI-RADS category 2 and 4", "" },
+        { "IMPRESSION:\nBI-RADS 2\n1. Benign.\n2. Left BI-RADS 4", "" },
+        { "IMPRESSION:\nBI-RADS 2\nBI-RADS: pending biopsy", "" },
+        { "IMPRESSION:\nBI-RADS 2\nBoth breasts BI-RADS 2", "2" },
+        { "IMPRESSION:\nBI-RADS 2\n(prior 2023/01/01 BI-RADS 3)", "2" },
+        { "IMPRESSION:\nBI-RADS 2\nRecommendation: annual screening", "2" },
+        { "IMPRESSION:\nBI-RADS 2\n\nFINDINGS:\nprevious BI-RADS 3 lesion", "2" },
+        { "Findings:\nprior BI-RADS 3 lesion, now resolved.\nIMPRESSION:\nBI-RADS 1", "1" },
     };
 
     public static int SelfTest()

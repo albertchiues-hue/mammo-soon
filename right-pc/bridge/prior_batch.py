@@ -288,6 +288,8 @@ def why(reason: str) -> str:
         if counts.get("other_id_rows", "0") != "0":
             return "清單仍顯示其他病人"
         return "清單未穩定"
+    if reason.startswith("CHECK_stale_list"):
+        return "開始時清單已是這位病人，無法確認是新查詢結果"
     if reason.startswith("LOCATE_MODALITY") or reason.startswith("LOCATE_CLEAR"):
         return "無法設定查詢欄位"
     return "讀取清單或報告時畫面改變"

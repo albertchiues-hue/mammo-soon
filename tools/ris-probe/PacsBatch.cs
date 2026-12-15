@@ -179,10 +179,25 @@ sealed class PacsBatch : PacsSession
         Console.Out.Flush();
     }
 
+    // A patient whose rows are already on screen is searched last, after another
+    // patient's search has replaced the list. If the list still shows them then,
+    // the search cannot be verified as fresh: report it as failed, never as a result.
     int Run(List<Case> cases)
     {
         try {
-            for (int i = 0; i < cases.Count; ++i) LookUp(i, cases[i]);
+            var later = new List<int>();
+            for (int i = 0; i < cases.Count; ++i) {
+                if (ListShows(cases[i].Id)) later.Add(i);
+                else LookUp(i, cases[i]);
+            }
+            foreach (int i in later) {
+                if (ListShows(cases[i].Id)) {
+                    Console.WriteLine("CASE {0} start", i);
+                    Console.WriteLine("CASE {0} failed CHECK_stale_list", i);
+                } else {
+                    LookUp(i, cases[i]);
+                }
+            }
         } catch (Exception e) {
             Console.WriteLine(StopLine(e));
         }

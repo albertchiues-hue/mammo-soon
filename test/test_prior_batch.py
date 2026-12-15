@@ -149,9 +149,11 @@ def test_failure_reasons():
         "CASE 1 failed CHECK_timeout rows=0 target_id_rows=0 other_id_rows=0",
         "CASE 2 failed CHECK_timeout rows=5 target_id_rows=0 other_id_rows=5",
         "CASE 3 failed CHECK_Rows_107",
-    ], [("0012345", "20261215")] * 4)
+        "CASE 4 failed CHECK_stale_list",
+    ], [("0012345", "20261215")] * 5)
     assert outcomes[0].reason.startswith("CHECK_timeout rows=0")
     got = b.reasons(outcomes)
     assert got[b.why("CHECK_timeout rows=0")] == 2
     assert got["清單仍顯示其他病人"] == 1
     assert got["讀取清單或報告時畫面改變"] == 1
+    assert got["開始時清單已是這位病人，無法確認是新查詢結果"] == 1
