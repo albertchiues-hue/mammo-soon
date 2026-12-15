@@ -115,11 +115,15 @@ def test_schema_validation_all_types() -> None:
     assert decoded[2]["asymType"] == "focal asymmetry"
 
 
-def test_contract_with_content_js() -> None:
+def test_contract_with_right_pc_app() -> None:
     root = Path(__file__).resolve().parents[1]
-    content_js = (root / "right-pc" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    for field_suffix in ("-side", "-quadrant", "-hemisphere", "-depth", "-distance", "-size", "-shape", "-margin", "-density", "-distribution", "-morphology", "-type"):
-        assert field_suffix in content_js, f"Missing DOM field mapping {field_suffix} in content.js"
+    rg_py = (root / "right-pc" / "app" / "report_generator.py").read_text(encoding="utf-8")
+    ui_py = (root / "right-pc" / "app" / "ui_main_window.py").read_text(encoding="utf-8")
+    odt_py = (root / "right-pc" / "app" / "odt_exporter.py").read_text(encoding="utf-8")
+    for key in ("side", "quadrant", "hemisphere", "depth", "distance", "size", "shape", "margin", "density", "distribution", "morphology", "asymType"):
+        assert key in rg_py and key in ui_py, f"Missing schema key {key}"
+    for odt_key in ("side", "quadrant", "hemisphere", "size", "shape", "margin", "density", "distribution", "morphology", "asymType"):
+        assert odt_key in odt_py, f"Missing ODT schema key {odt_key}"
 
     # Verify all option sets are non-empty and match lowercase/capitalized conventions from mammo.html
     assert {v for v, _ in SIDE_OPTIONS_4} == {"Rt", "Lt", "Multiple, Unilateral", "Multiple, Bilateral"}
@@ -766,68 +770,37 @@ def test_study_date_and_pid_parsing() -> None:
     assert meta["id"]
 
 
-def test_extension_mv3_structure() -> None:
-    ext_dir = Path(__file__).resolve().parents[1] / "right-pc" / "chrome-extension"
-    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["manifest_version"] == 3
-    for perm in ("clipboardRead", "offscreen", "tabs", "alarms"):
-        assert perm in manifest["permissions"]
-    assert manifest["background"]["service_worker"] == "background.js"
-
-    cs = manifest["content_scripts"][0]
-    assert cs.get("all_frames") is True
-    for pat in cs["matches"]:
-        assert ":*" not in pat, f"Illegal port wildcard in manifest match pattern: {pat}"
-
-    bg = (ext_dir / "background.js").read_text(encoding="utf-8")
-    assert ":*" not in bg, "Illegal port wildcard in background.js MAMMO_URL_PATTERNS"
-    off_html = (ext_dir / "offscreen.html").read_text(encoding="utf-8")
-    off_js = (ext_dir / "offscreen.js").read_text(encoding="utf-8")
-    content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
-
-    assert "offscreen.js" in off_html
-    for token in (
-        "CLIPBOARD_PAYLOAD",
-        "GET_PAGE_INFO",
-        "AUTO_APPLY_PAYLOAD",
-        "PENDING_CONFIRM_PAYLOAD",
-        "CLEAR_PENDING_CONFIRM",
-        "CONFIRM_PENDING_APPLIED",
-        "MANUAL_READ_CLIPBOARD",
-        "mammo-tab",
-    ):
-        assert token in bg, f"{token} missing in background.js"
-    assert "CLIPBOARD_PAYLOAD" in off_js and "READ_CLIPBOARD_NOW" in off_js
-    assert "pid_mismatch" in bg and "pidCheckEnabled" in bg and "setBadgeText" in bg and "DISMISS_PENDING_CONFIRM" in bg
-    assert (
-        "GET_PAGE_INFO" in content_js
-        and "PENDING_CONFIRM_PAYLOAD" in content_js
-        and "examDate" in content_js
-        and "mh-pid-check" in content_js
-        and "mh-pid-status" in content_js
-        and "mh-mismatch-banner" in content_js
-        and "ensureDock" in content_js
-        and "pid_mismatch" in content_js
-    )
-
+def test_right_pc_app_structure() -> None:
+    root = Path(__file__).resolve().parents[1]
+    right_pc = root / "right-pc"
+    assert not (right_pc / "chrome-extension").exists()
+    assert not (right_pc / "bridge" / "mammo_bridge_server.py").exists()
+    assert (right_pc / "assets" / "mammo_report_template.odt").is_file()
+    for mod in ("__init__.py", "config.py", "report_generator.py", "odt_exporter.py", "report_api_client.py", "stats_store.py", "ui_theme_color.py", "ui_stats_dialog.py", "ui_main_window.py", "main.py"):
+        assert (right_pc / "app" / mod).is_file(), f"Missing right-pc/app/{mod}"
 
 
 def test_every_program_reports_the_version_file() -> None:
     """VERSION is the single release number: each program's own constant must match it."""
     import re
+    import sys
 
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
     assert re.fullmatch(r"\d+\.\d+\.\d+", version)
 
-    from workstation import __version__
+    from workstation import __version__ as ws_version
 
-    assert __version__ == version
-    manifest = json.loads((root / "right-pc" / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == version
-    for rel in ("right-pc/installer/installer.py", "right-pc/bridge/mammo_bridge_server.py"):
-        text = (root / rel).read_text(encoding="utf-8")
-        assert f'APP_VERSION = "{version}"' in text, rel
+    assert ws_version == version
+
+    right_pc_dir = str(root / "right-pc")
+    if right_pc_dir not in sys.path:
+        sys.path.insert(0, right_pc_dir)
+    from app import __version__ as right_app_version
+
+    assert right_app_version == version
+    installer_text = (root / "right-pc" / "installer" / "installer.py").read_text(encoding="utf-8")
+    assert f'APP_VERSION = "{version}"' in installer_text
 
 
 @pytest.mark.parametrize("x", [100, 512, 760, 1300, 1536, 1900])
@@ -857,6 +830,11 @@ def test_two_up_column_is_one_viewport() -> None:
     # 4-up whose upper-left tag was missed: only the lower tag is left, keep the quadrant
     missed_upper = [_box(300, 1320, "R-CC"), _box(1300, 40, "L-MLO"), _box(1300, 1320, "L-CC"), upper, lower]
     res = ocr_engine._finalize_capture(missed_upper, img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
+
+    # 4-up whose lower-left tag was missed: the right column's lower tag shows a second row
+    missed_lower = [_box(300, 40, "R-MLO"), _box(1300, 40, "L-MLO"), _box(1300, 1320, "L-CC"), upper, lower]
+    res = ocr_engine._finalize_capture(missed_lower, img, 500, 600, mon, DEFAULT_CONFIG, False)
     assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
 
     # No view tag in the column: the layout is unknown, keep the quadrant

@@ -95,25 +95,6 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
     assert LIGHT_THEME["surface_base"] == "#FFFFFF"
     assert LIGHT_THEME["surface_inverse"] == "#121212"
 
-    content_js = (ROOT / "right-pc" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    for preserved_id in (
-        "mammo-helper-dock",
-        "mammo-helper-toast",
-        "mh-confirm-box",
-        "mh-confirm-text",
-        "mh-confirm-apply",
-        "mh-confirm-skip",
-        "mh-status-badge",
-        "mh-read-now",
-        "mh-toggle-manual",
-        "mh-auto-check",
-        "mh-date-check",
-        "mh-replace-check",
-        "mh-manual-box",
-        "mh-manual-input",
-    ):
-        assert preserved_id in content_js, f"Missing preserved DOM id: {preserved_id}"
-
     banned_chars = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     for path in (
         ROOT / "workstation" / "ui_theme.py",
@@ -121,7 +102,10 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
         ROOT / "workstation" / "ui_popup.py",
         ROOT / "workstation" / "ui_calibrate.py",
         ROOT / "workstation" / "ui_snip.py",
-        ROOT / "right-pc" / "chrome-extension" / "content.js",
+        ROOT / "right-pc" / "app" / "ui_theme_color.py",
+        ROOT / "right-pc" / "app" / "ui_stats_dialog.py",
+        ROOT / "right-pc" / "app" / "ui_main_window.py",
+        ROOT / "right-pc" / "app" / "main.py",
     ):
         txt = path.read_text(encoding="utf-8")
         assert not banned_chars.search(txt), f"Unexpected emoji/symbol glyph in {path.name}"
@@ -416,6 +400,22 @@ def test_choosing_one_of_two_readings_fills_the_other(tmp_path) -> None:
         popup._chip_target_seg.set_current("size")
         popup._apply_chip("1.2")
         assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+    finally:
+        popup.close()
+        app.processEvents()
+
+
+def test_switching_tabs_keeps_a_swapped_single_reading(tmp_path) -> None:
+    app = _get_qapp()
+    popup = _popup_with(tmp_path, _meas("1.2", "viewport"))
+    try:
+        popup.switch_tab("mass", relayout=False)
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("1.2", "")
+        popup._swap_size_distance()
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("", "1.2")
+        popup.switch_tab("calc", relayout=False)
+        popup.switch_tab("mass", relayout=False)
+        assert (popup._size_field.text(), popup._dist_field.text()) == ("", "1.2")
     finally:
         popup.close()
         app.processEvents()

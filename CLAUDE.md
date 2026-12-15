@@ -1,0 +1,4 @@
+- Bump the version in `VERSION` whenever any program code changes.
+- Run `powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1` after committing version changes.
+- Keep version constants in workstation, right-PC app, and installer equal to `VERSION`.
+- Edit the `RIS_ALLOWED_RADIOLOGISTS` list in `right-pc/app/config.py` to change which radiologists get automatic RIS injection.

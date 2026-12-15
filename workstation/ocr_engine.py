@@ -703,20 +703,21 @@ def parse_measurements_from_boxes(
 def is_single_view_column(boxes: list[OcrBox], cursor_x: float, img_w: float, img_h: float) -> bool:
     """True when the cursor's column holds one full-height image (2-up), not two rows (4-up).
 
-    Each viewport has its own view tag at the top. A column whose view tags are all in the
-    upper half is a single image. Tags only in the lower half mean the upper row's tag was
-    missed in a 4-up layout, and without any tag the layout is unknown: keep quadrants then.
+    Each viewport has its own view tag at the top, so a view tag anywhere in the lower half
+    of the screen means a second row (4-up), even when the cursor column's own lower tag was
+    missed. Otherwise the cursor column must show its upper tag: without one the layout is
+    unknown, so keep quadrants.
     """
     if img_w <= 0 or img_h <= 0:
         return False
+    tags = [
+        b for b in boxes
+        if b.score >= 0.65 and (_RE_TAG_PREFIX.search(b.text) or _RE_TAG_SUFFIX.search(b.text))
+    ]
+    if any(_half_y(b.cy, img_h) == "B" for b in tags):
+        return False
     cur_hx = _half_x(cursor_x, img_w)
-    rows = {
-        _half_y(b.cy, img_h)
-        for b in boxes
-        if b.score >= 0.65 and _half_x(b.cx, img_w) == cur_hx
-        and (_RE_TAG_PREFIX.search(b.text) or _RE_TAG_SUFFIX.search(b.text))
-    }
-    return rows == {"T"}
+    return any(_half_x(b.cx, img_w) == cur_hx for b in tags)
 
 
 def _safe_date(year: int, month: int, day: int) -> datetime.date | None:

@@ -843,14 +843,18 @@ class PopupWindow(QWidget):
         if not own:
             return
         if self._active_type == "mass":
-            if len(own) >= 2 and not self._size_field.text() and not self._dist_field.text():
+            if len(own) >= 2 and self._can_auto_fill("size") and self._can_auto_fill("distance"):
                 vals = sorted(own[:2], key=lambda c: float(c.value_cm))
                 self._size_field.setText(vals[0].value_cm)
                 self._dist_field.setText(vals[1].value_cm)
-            elif not self._size_field.text():
+            elif self._can_auto_fill("size"):
                 self._size_field.setText(own[0].value_cm)
-        elif not self._dist_field.text():
+        elif self._can_auto_fill("distance"):
             self._dist_field.setText(own[0].value_cm)
+
+    def _can_auto_fill(self, target: str) -> bool:
+        """Only an empty field the user has not set (by typing, a chip or 互換) is filled."""
+        return not self._manual[target] and not self._field(target).text()
 
     def _paired_value(self, val_cm: str) -> str | None:
         """The other reading when the current image (本圖) has exactly two.
