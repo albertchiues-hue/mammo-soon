@@ -164,7 +164,13 @@ def run_self_test(out_path: str | None = None) -> int:
 
         with tempfile.TemporaryDirectory() as td:
             store = StatsStore(Path(td) / "stats.db")
-            store.record_save("0291880", accession_no="HX1", exam_date="2026-12-15", finding_count=1)
+            store.record_save(
+                "0291880",
+                accession_no="HX1",
+                exam_date="2026-12-15",
+                save_date="2026-12-15",
+                finding_count=1,
+            )
             assert store.get_today_and_session_counts("2026-12-15") == (1, 1)
 
             cfg = load_config(Path(td) / "cfg.json")
