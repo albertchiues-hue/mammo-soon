@@ -169,3 +169,10 @@ def test_hidden_windows_round_trip(tmp_path, monkeypatch):
                 widget.destroy()
     finally:
         root.destroy()
+        # PriorWindow holds Tk variables in reference cycles. Collect them here, on
+        # the Tk thread: if the collector runs later in another thread (e.g. the
+        # bridge HTTP server in test_ris_inject), Variable.__del__ calls into Tcl
+        # from that thread and can stall it.
+        window = None
+        import gc
+        gc.collect()
