@@ -97,6 +97,12 @@ class PacsSession
         return PacsLocate.CellText(grid, row, columns[column], Needed[column]);
     }
 
+    // Any column by header name (e.g. 儀器), checked against the cell's own header.
+    protected string Text(int row, string header)
+    {
+        return PacsLocate.CellText(grid, row, PacsLocate.Columns(list, header)[0], header);
+    }
+
     // Do not select anything unless the entire result set still matches.
     // Rows are keyed by accession, in worklist order.
     protected List<KeyValuePair<string,AutomationElement>> Rows()

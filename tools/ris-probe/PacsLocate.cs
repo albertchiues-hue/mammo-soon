@@ -2,8 +2,10 @@
 // Never by screen position, column/slot index or slot AutomationIds: screens and
 // query-field order differ between PCs. Every failure throws; nothing is guessed.
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Automation;
 
 static class PacsLocate
@@ -136,6 +138,81 @@ static class PacsLocate
         }
         if (found == null) throw Fail("PATIENT_KEY");
         return found;
+    }
+
+    public const string ModalityKey = "儀器";
+
+    // Make the search run on 病例號 (+ 儀器 = modality) only: empty every other query
+    // value (a leftover 流水單號 would filter the new patient's list to nothing) and,
+    // if a 儀器 group is shown and `modality` is given, set it. Values starting with
+    // '*' are G3PACS placeholders ("*Any ...") and count as empty.
+    // Returns true when the modality was applied.
+    public static bool ClearOthers(AutomationElement list, string modality)
+    {
+        bool applied = false;
+        var container = Raw.GetParent(list);
+        if (container == null) throw Fail("QUERY_CONTAINER");
+        int pid = list.Current.ProcessId;
+        for (var key = Raw.GetFirstChild(container); key != null; key = Raw.GetNextSibling(key)) {
+            if (key.Current.ControlType != ControlType.ComboBox || key.Current.IsOffscreen || EditOf(key) != null) continue;
+            object sp;
+            if (!key.TryGetCurrentPattern(SelectionPattern.Pattern, out sp)) continue;
+            var chosen = ((SelectionPattern)sp).Current.GetSelection();
+            string label = chosen.Length == 1 ? (chosen[0].Current.Name ?? "").Trim().TrimStart('*').Trim() : "";
+            if (label == PatientKey) continue;
+            string want = (label == ModalityKey && modality != null) ? modality : "";
+            var value = Raw.GetNextSibling(key);
+            if (value == null || value.Current.ControlType != ControlType.ComboBox) continue;
+            var edit = EditOf(value);
+            if (edit == null || edit.Current.ProcessId != pid || !edit.Current.IsEnabled) continue;
+            object vp;
+            if (!edit.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) continue;
+            var v = (ValuePattern)vp;
+            var text = (v.Current.Value ?? "").Trim();
+            if (text.StartsWith("*")) text = "";
+            if (text != want) {
+                if (v.Current.IsReadOnly) throw Fail("CLEAR_READONLY");
+                v.SetValue(want);
+                var now = (v.Current.Value ?? "").Trim();
+                if (now.StartsWith("*")) now = "";
+                if (now != want) throw Fail(want.Length > 0 ? "MODALITY" : "CLEAR");
+            }
+            if (want.Length > 0) applied = true;
+        }
+        return applied;
+    }
+
+    // Read-only diagnostics: each query group's key label and the shape of its value
+    // (digits -> 9, letters -> A, other -> X). Never the value itself.
+    public static List<string> DescribeQuery(AutomationElement list)
+    {
+        var lines = new List<string>();
+        var container = Raw.GetParent(list);
+        if (container == null) throw Fail("QUERY_CONTAINER");
+        for (var key = Raw.GetFirstChild(container); key != null; key = Raw.GetNextSibling(key)) {
+            if (key.Current.ControlType != ControlType.ComboBox || EditOf(key) != null) continue;
+            string label = "?";
+            object sp;
+            if (key.TryGetCurrentPattern(SelectionPattern.Pattern, out sp)) {
+                var chosen = ((SelectionPattern)sp).Current.GetSelection();
+                label = chosen.Length == 1 ? (chosen[0].Current.Name ?? "").Trim() : "n=" + chosen.Length;
+            }
+            string options = "";
+            foreach (AutomationElement item in key.FindAll(TreeScope.Descendants,
+                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)))
+                options += (options.Length > 0 ? "|" : "") + (item.Current.Name ?? "").Trim();
+            var value = Raw.GetNextSibling(key);
+            var edit = value == null ? null : EditOf(value);
+            string shape = "(no edit)";
+            object vp;
+            if (edit != null && edit.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) {
+                var v = (((ValuePattern)vp).Current.Value ?? "").Trim();
+                shape = v.Length == 0 ? "(empty)" : Regex.Replace(Regex.Replace(Regex.Replace(v, "[0-9]", "9"), "[A-Za-z]", "A"), @"[^\x20-\x7e]", "X");
+                if (v.StartsWith("*")) shape = "*placeholder";
+            }
+            lines.Add(String.Format("FIELD label=[{0}] off={1} value={2} options=[{3}]", label, key.Current.IsOffscreen, shape, options));
+        }
+        return lines;
     }
 
     // The one visible report text area in the active child.
