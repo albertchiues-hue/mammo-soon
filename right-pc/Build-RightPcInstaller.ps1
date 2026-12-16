@@ -55,6 +55,11 @@ if (-not (Test-Path -LiteralPath $OdtTemplatePath)) {
 
 if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
     Write-Host "[2/4] Bundling MammoSoonRight.exe with PyInstaller..."
+    $probeDir = Join-Path $RootDir 'tools\ris-probe'
+    & (Join-Path $probeDir 'Build-Batch.ps1')
+    $batchExe = Join-Path $RootDir 'build\ris-probe\PacsBatch.exe'
+    & $VenvPython -c "import xlrd"
+    if ($LASTEXITCODE -ne 0) { throw 'Install xlrd in .venv before building prior lookup.' }
     & $VenvPython -m PyInstaller `
         --noconfirm `
         --clean `
@@ -68,6 +73,8 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
         --specpath "$PySpecDir" `
         --paths "$RightPcDir" `
         --paths "$RootDir" `
+        --paths "$probeDir" --hidden-import pacs_probe --add-binary "$batchExe;." `
+        --add-data "$(Join-Path $RootDir 'build\ris-probe\StudySummary.ps1');." `
         --hidden-import bridge.mammo_ris_inject `
         --hidden-import bridge.ris_bridge_setup `
         --hidden-import workstation.schema `
@@ -101,7 +108,6 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
         --exclude-module rapidocr_onnxruntime `
         --exclude-module onnxruntime `
         --exclude-module openvino `
-        --exclude-module tkinter `
         "$AppEntryPy"
 
     if ($LASTEXITCODE -ne 0) {

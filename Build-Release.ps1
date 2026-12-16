@@ -2,12 +2,30 @@
 # then puts the installers in 安裝檔\workstation\ and 安裝檔\右邊電腦用\, replacing older versions there.
 #
 # The version comes only from the VERSION file at the repo root. Every program's own version
-# constant must match it, and a version that already has a dist\v<VERSION> folder or a git tag
-# on another commit is refused: one version number always means one build.
+# constant must match it, and a version that already has a dist\v<VERSION> folder or an existing git tag is refused: one version number always means one build.
 #
 # To release: bump VERSION and the constants listed in $VersionSources, commit, then run
 #   powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1
 $ErrorActionPreference = 'Stop'
+
+# Endpoint antivirus (Bitdefender here) briefly locks files that were just written, such as the
+# freshly built cv2.pyd, so reading them for the zip can fail with "being used by another process".
+# Retry such a step a few times with a growing pause instead of failing the whole release.
+function Invoke-WithRetry([scriptblock]$Step, [string]$What, [scriptblock]$Cleanup = {}, [int]$Tries = 10) {
+    for ($try = 1; ; $try++) {
+        try {
+            & $Step
+            return
+        } catch {
+            if ($try -ge $Tries -or $_.Exception.Message -notmatch 'being used by another process|access .*denied|存取被拒') {
+                throw
+            }
+            Write-Warning "$What failed ($try/$Tries), retrying: $($_.Exception.Message)"
+            & $Cleanup
+            Start-Sleep -Seconds (5 * $try)
+        }
+    }
+}
 
 $RootDir = $PSScriptRoot
 $Version = (Get-Content -LiteralPath (Join-Path $RootDir 'VERSION') -Raw).Trim()
@@ -50,8 +68,8 @@ if (-not $GitExe) { throw 'git.exe not found' }
 $Commit = (& $GitExe -C $RootDir rev-parse HEAD).Trim()
 $Dirty = [bool](& $GitExe -C $RootDir status --porcelain --untracked-files=no)
 $TagCommit = & $GitExe -C $RootDir rev-parse -q --verify "refs/tags/v$Version^{commit}" 2>$null
-if ($TagCommit -and $TagCommit.Trim() -ne $Commit) {
-    throw "Tag v$Version already points at another commit ($TagCommit). Bump VERSION."
+if ($TagCommit) {
+    throw "Tag v$Version already exists ($TagCommit). Do not rebuild a published version."
 }
 
 # 3. Windows version resources, so the exe's Properties > Details tab shows the version
@@ -93,11 +111,16 @@ try {
         throw "Packaged workstation does not report v$Version"
     }
     Copy-Item -LiteralPath (Join-Path $RootDir 'workstation\Check-MammoOCR.cmd') -Destination (Join-Path $OutDir 'MammoSoon')
-    Compress-Archive -Path (Join-Path $OutDir 'MammoSoon') -DestinationPath (Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip")
+    $WsZip = Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip"
+    Invoke-WithRetry -What 'Workstation zip' -Step {
+        Compress-Archive -Path (Join-Path $OutDir 'MammoSoon') -DestinationPath $WsZip -ErrorAction Stop
+    } -Cleanup { Remove-Item -LiteralPath $WsZip -Force -ErrorAction SilentlyContinue }
 
     # 5. Right PC
     & (Join-Path $RootDir 'right-pc\Build-RightPcInstaller.ps1') -DistDir $OutDir -BridgeVersionFile $BridgeVersion -SetupVersionFile $SetupVersion
-    Rename-Item -LiteralPath (Join-Path $OutDir 'MammoSoon-RightPC-Setup.exe') -NewName "MammoSoon-RightPC-Setup-v$Version.exe"
+    Invoke-WithRetry -What 'Right-PC setup rename' -Step {
+        Rename-Item -LiteralPath (Join-Path $OutDir 'MammoSoon-RightPC-Setup.exe') -NewName "MammoSoon-RightPC-Setup-v$Version.exe" -ErrorAction Stop
+    }
 } catch {
     # Leave no half-built folder behind: it would block a retry of the same version
     Remove-Item -LiteralPath $OutDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -116,7 +139,9 @@ $WsDir = Join-Path $InstallerRoot 'workstation'
 $RightDir = Join-Path $InstallerRoot '右邊電腦用'
 foreach ($d in @($WsDir, $RightDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
-    Get-ChildItem -LiteralPath $d -File | Remove-Item -Force
+    # Never sweep unrelated files out of these user-visible directories.
+    $pattern = if ($d -eq $WsDir) { '^MammoSoon-Workstation-v\d+\.\d+\.\d+\.zip$' } else { '^MammoSoon-RightPC-Setup-v\d+\.\d+\.\d+\.exe$' }
+    Get-ChildItem -LiteralPath $d -File | Where-Object { $_.Name -match $pattern } | Remove-Item -Force
 }
 Copy-Item -LiteralPath (Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip") -Destination $WsDir
 Copy-Item -LiteralPath (Join-Path $OutDir "MammoSoon-RightPC-Setup-v$Version.exe") -Destination $RightDir

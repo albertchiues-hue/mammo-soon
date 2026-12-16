@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 from typing import Optional
@@ -217,7 +218,9 @@ class RightPcController:
         from PySide6.QtGui import QAction, QGuiApplication, QIcon
         from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-        class _SerialUiBridge(QObject):
+        class _UiBridge(QObject):
+            priorStatus = Signal(str)
+            priorClosed = Signal(bool)
             payloadReceived = Signal(str, str, object)
 
         _set_dpi_aware()
@@ -261,6 +264,10 @@ class RightPcController:
         open_act = QAction("開啟報告視窗", menu)
         open_act.triggered.connect(self.show_window)
         menu.addAction(open_act)
+
+        self._prior_action = QAction("舊片同步…", menu)
+        self._prior_action.triggered.connect(self._open_priors)
+        menu.addAction(self._prior_action)
 
         stats_act = QAction("篩檢統計查詢", menu)
         stats_act.triggered.connect(self._open_stats)
@@ -310,8 +317,11 @@ class RightPcController:
         if ris_bridge_setup.ris_agent_auto_install_enabled(_settings_dir()):
             threading.Thread(target=self._ris_bridge_install_loop, daemon=True).start()
 
-        self._serial_bridge = _SerialUiBridge(self.qt_app)
-        self._serial_bridge.payloadReceived.connect(self._handle_serial_payload_ui)
+        self._ui_bridge = _UiBridge(self.qt_app)
+        self._ui_bridge.priorStatus.connect(self._prior_action.setText)
+        self._ui_bridge.priorClosed.connect(self._priors_closed, Qt.ConnectionType.QueuedConnection)
+        self._refresh_priors()
+        self._ui_bridge.payloadReceived.connect(self._handle_serial_payload_ui)
         self._serial_mgr = SerialReceiverManager(
             self._on_serial_payload_bg,
             port_setting=str(self.config.get("serial_port") or "auto"),
@@ -339,6 +349,45 @@ class RightPcController:
     def _open_stats(self) -> None:
         self.show_window()
         self.window.open_stats_dialog()
+
+    def _refresh_priors(self):
+        from bridge import prior_sync
+
+        self._prior_action.setText("舊片同步…（載入中）")
+
+        def worker():
+            try:
+                folder = prior_sync.configured_folder()
+                status = f"索引 {len(prior_sync.index(folder))} 筆" if folder else "未設定"
+            except (OSError, ValueError):
+                status = "無法讀取，請檢查資料夾"
+            self._ui_bridge.priorStatus.emit(f"舊片同步…（{status}）")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_priors(self):
+        self._prior_action.setEnabled(False)
+
+        def worker():
+            args = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                args.append(os.path.abspath(__file__))
+            try:
+                subprocess.run(args + ["--prior-sync"], check=True,
+                               env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            except (OSError, subprocess.CalledProcessError):
+                self._ui_bridge.priorClosed.emit(False)
+            else:
+                self._ui_bridge.priorClosed.emit(True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _priors_closed(self, ok):
+        self._prior_action.setEnabled(True)
+        self._refresh_priors()
+        if not ok:
+            self._QMessageBox.warning(self.window, APP_TITLE, "無法啟動舊片同步。")
 
     def _on_tray_activated(self, reason) -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
@@ -382,7 +431,7 @@ class RightPcController:
 
     def _on_serial_payload_bg(self, port_name: str, raw_text: str) -> dict:
         box: dict = {"done": threading.Event(), "result": None}
-        self._serial_bridge.payloadReceived.emit(port_name, raw_text, box)
+        self._ui_bridge.payloadReceived.emit(port_name, raw_text, box)
         deadline = 3.0
         elapsed = 0.0
         while not box["done"].wait(0.05):
@@ -503,7 +552,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--install-ris-bridge", action="store_true", help="安裝／更新 Java RIS 外掛後結束")
     parser.add_argument("--self-test", action="store_true", help="執行離線自我測試後結束")
     parser.add_argument("--self-test-out", default=None, help="將自我測試輸出寫入指定檔案")
+    parser.add_argument("--prior-sync", action="store_true", help="僅開啟舊片同步")
     args = parser.parse_args(argv)
+
+    if args.prior_sync:
+        from bridge import prior_window
+        prior_window.main()
+        return 0
 
     if args.install_ris_bridge:
         res = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
