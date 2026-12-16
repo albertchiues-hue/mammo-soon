@@ -74,6 +74,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
         --paths "$RightPcDir" `
         --paths "$RootDir" `
         --paths "$probeDir" --hidden-import pacs_probe --add-binary "$batchExe;." `
+        --add-data "$(Join-Path $RootDir 'build\ris-probe\StudySummary.ps1');." `
         --hidden-import bridge.mammo_ris_inject `
         --hidden-import bridge.ris_bridge_setup `
         --hidden-import workstation.schema `

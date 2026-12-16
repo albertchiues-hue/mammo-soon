@@ -103,3 +103,15 @@ py -3.11 -B tools/ris-probe/pacs_switch.py <待報告名單.xls>
 ```
 
 輸出只有筆數與旗標。這項測試會在 PACS 開啟名單上一位病人的紀錄，請只用自己的待報告名單。
+
+
+## 乳攝側別可行性檢查
+
+在已有 G3PACS 查詢頁時，可用 PacsBatch.exe 搭配專案取得的 MDIClient 代碼及下列參數。兩個模式都在批次查詢前直接結束，只輸出計數，不切換個案、不讀報告或影像。
+
+- `--laterality-headers` 統計查詢清單的側別候選欄、檢查名稱或描述欄、投照欄。
+- `--preview-structure` 統計可辨識的預覽分頁、可見影像和樹狀控制項。自繪控制項可能無法辨識。
+
+本次查詢頁 16 欄，側別候選及投照均為 0，名稱與描述共 2 欄。未辨識出標準預覽分頁及影像控制項。此結果無法判定預覽所用資料是否包含 DICOM 標頭。
+
+後續可用無識別資料的右、左、雙側測試檢查，比對僅查詢、開預覽與開啟看片視窗三個階段。須確認資料對應同一檢查且涵蓋所有乳攝影像。依 [DICOM 乳攝影像規格](https://dicom.nema.org/medical/dicom/2024c/output/chtml/part03/sect_C.8.11.7.html) 逐張彙整 Image Laterality (0020,0062)。若支援 [DICOMweb Metadata](https://dicom.nema.org/medical/dicom/2026a/output/chtml/part18/sect_10.4.html)，可取得檢查內各影像的中繼資料。只有縮圖或資料不完整時保留未知，不推定為單側，亦不可由影像側別推定手術或腫塊。
