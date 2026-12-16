@@ -182,11 +182,7 @@ def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
         stats = progress.ProgressWindow(root, nas)
         wait(root, stats)
         assert "3 份" in stats.summary.get() and not stats.rows
-        monkeypatch.setattr(batch, "worklist", lambda path: [record(1), record(4)])
-        stats.xls = tmp_path / "synthetic.xls"
-        stats.reload()
-        wait(root, stats)
-        assert [v[3] for v in stats.rows] == ["已完成", "待處理"]
+        assert not hasattr(stats, "choose") and stats.source.get() == "本機審核名單"
         stats.close()
         from bridge.prior_window import PriorWindow
         physician = PriorWindow(root)

@@ -86,15 +86,6 @@ def read_sheet(path: Path, parse: Callable[[Any], T]) -> T:
         return parse(book.sheet_by_index(0))
 
 
-def worklist(path: Path) -> list[Row]:
-    """Mammo worklist rows (病歷號, 檢單號, 檢查日) in list order.
-
-    Numeric ID cells (leading zeros may be lost), malformed values and repeated
-    (病歷號, 檢單號) pairs are skipped. Raises ValueError with a fixed message.
-    """
-    return read_sheet(path, rows_from_sheet)
-
-
 def study_key_of(cells, keys: list[int]) -> str:
     """The Study Key cell when there is exactly one such column and it holds a number."""
     if len(keys) != 1 or keys[0] >= len(cells):
@@ -103,46 +94,6 @@ def study_key_of(cells, keys: list[int]) -> str:
     if isinstance(value, float) and value.is_integer() and 0 < value < 10**15:
         value = int(value)
     return str(value).strip() if re.fullmatch("[1-9][0-9]{0,19}", str(value).strip()) else ""
-
-
-def rows_from_sheet(sheet) -> list[Row]:
-    import xlrd
-
-    lookup = {_norm(n): k for k, names in HEADERS.items() for n in names}
-    header = cols = None
-    for r in range(min(20, sheet.nrows)):
-        found = {}
-        for c, value in enumerate(sheet.row_values(r)):
-            key = lookup.get(_norm(value))
-            if key:
-                found.setdefault(key, []).append(c)
-        if len(found) == 3:
-            header, cols = r, found
-            break
-    if header is None or any(len(v) != 1 for v in cols.values()):
-        raise ValueError("名單需有唯一的病歷號、檢單號、檢查日欄位。")
-    pc, ac, dc = cols["pid"][0], cols["acc"][0], cols["date"][0]
-    keys = [i for i, h in enumerate(sheet.row_values(header)) if _norm(h) == "studykey"]
-    rows, seen = [], {}
-    for r in range(header + 1, sheet.nrows):
-        cells = sheet.row(r)
-        if max(pc, ac, dc) >= len(cells):
-            continue
-        if cells[pc].ctype != xlrd.XL_CELL_TEXT or cells[ac].ctype != xlrd.XL_CELL_TEXT:
-            continue
-        pid, acc = str(cells[pc].value).strip(), str(cells[ac].value).strip()
-        exam = _exam_day(cells[dc].value) if cells[dc].ctype == xlrd.XL_CELL_TEXT else None
-        if not PATIENT_ID.match(pid) or not pid.strip("0") or not ACCESSION.match(acc) or not exam:
-            continue
-        if (pid, acc) in seen:
-            if seen[pid, acc] != exam:
-                raise ValueError("同一病歷號與檢單號有不同檢查日，請先核對名單。")
-            continue
-        seen[pid, acc] = exam
-        rows.append(Row(pid, acc, exam, study_key_of(cells, keys)))
-    if not rows:
-        raise ValueError("名單中沒有可用的病歷號／檢單號／檢查日。")
-    return rows
 
 
 def patients(rows: list[Row]) -> list[tuple[str, str]]:

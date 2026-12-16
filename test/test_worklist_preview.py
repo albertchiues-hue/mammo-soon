@@ -275,3 +275,11 @@ def test_import_window_queries_only_checked_orders(tmp_path, monkeypatch):
         assert w.status.get() == "PACS stub"
     finally:
         root.destroy()
+
+
+def test_missing_id_column_is_rejected_and_times_are_dropped():
+    with pytest.raises(ValueError, match="唯一的病歷號、檢單號、檢查日"):
+        p.preview_sheet(Sheet(["病歷號", "檢單號"], ["0012345", "MG-000000000001"]), p.Rules())
+    pv = p.preview_sheet(Sheet(["檢查日", "病歷號", "檢單號"],
+                               ["2026-12-15 08:01:02.0", "0012345", "MG-000000000001"]), p.Rules())
+    assert pv.entries[0].row == b.Row("0012345", "MG-000000000001", "20261215")
