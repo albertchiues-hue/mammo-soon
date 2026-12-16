@@ -1,10 +1,10 @@
-"""Import and review windows for batch prior lookups (assistant PC).
+"""Typist screen: import a RIS worklist, review each case, publish it to the NAS.
 
-ImportWindow: RIS worklist XLS -> preview (checked orders only) -> G3PACS
+Import: RIS worklist XLS -> preview (checked orders only) -> G3PACS
 (PacsBatch.exe) -> local review store.
-ReviewWindow: the assistant checks each case (Impression text, BI-RADS, source),
-edits if needed, then publishes it to the shared folder. Nothing reaches the
-shared folder from the import step.
+Review: the typist checks each case (prior dates, BI-RADS, masses, surgery and
+mastectomy sides), then presses Enter to publish it to the shared folder and
+move to the next. Nothing reaches the shared folder from the import step.
 """
 from __future__ import annotations
 
@@ -23,18 +23,42 @@ from . import worklist_preview as preview
 from .preview_window import PreviewWindow
 
 FONT = "Microsoft JhengHei UI"
+NO_FOLDER = "請先按上方「選擇資料夾…」設定 NAS 共用資料夾。"
 
 
 class Busy:
-    """Run `fn` off the Tk thread; call `done(value)` or `fail(message)` on it."""
+    """One task at a time for a window: run `fn` off the Tk thread, then call
+    `done(value)` or `fail(message)` on it.
+
+    While it runs, inputs under `win` are disabled (other Toplevels keep their
+    own Busy), so a late answer can never land under another case. The window
+    itself stays movable and keeps showing progress.
+    """
+
+    FROZEN = (ttk.Entry, ttk.Button, ttk.Checkbutton, ttk.Treeview)
 
     def __init__(self, win: tk.Misc):
         self.win = win
         self.active = False
 
-    def run(self, fn, done, fail, failure="操作失敗。"):
+    def run(self, fn, done, fail, failure="操作失敗。", progress=None):
+        if self.active:
+            return
         self.active = True
-        self.win.attributes("-disabled", True)
+        frozen = []
+
+        def freeze(widget):
+            if isinstance(widget, tk.Toplevel) and widget is not self.win:
+                return
+            if isinstance(widget, self.FROZEN):
+                frozen.append((widget, widget.state(["disabled"])))
+            elif isinstance(widget, tk.Checkbutton):
+                frozen.append((widget, widget.cget("state")))
+                widget.configure(state="disabled")
+            for child in widget.winfo_children():
+                freeze(child)
+
+        freeze(self.win)
         q: Queue = Queue()
 
         def worker():
@@ -46,169 +70,40 @@ class Busy:
                 q.put((False, failure))
 
         def poll():
+            if progress:
+                progress()
             try:
                 ok, value = q.get_nowait()
             except Empty:
                 self.win.after(100, poll)
                 return
+            for widget, state in frozen:
+                if not widget.winfo_exists():
+                    continue
+                if isinstance(widget, tk.Checkbutton):
+                    widget.configure(state=state)
+                else:
+                    widget.state(state)
             self.active = False
-            self.win.attributes("-disabled", False)
             (done if ok else fail)(value)
 
         threading.Thread(target=worker, daemon=True).start()
         self.win.after(100, poll)
 
 
-class ImportWindow:
-    def __init__(self, master: tk.Misc, open_review):
-        self.win = tk.Toplevel(master)
-        self.win.title("Mammo Soon　｜　匯入名單查舊片")
-        self.win.minsize(560, 260)
-        self.open_review = open_review
-        self.busy = Busy(self.win)
-        self.preview_window = None
-        self.status = tk.StringVar(value="1. G3PACS 停在查詢畫面，選好「病例號」及「儀器」兩個查詢欄位。\n"
-                                         "2. 選 RIS 匯出的名單（.xls），在預覽勾選要查詢的乳攝檢單。\n"
-                                         "結果只存在本機，需在審核視窗確認後才會同步到共用資料夾。")
-        body = ttk.Frame(self.win, padding=18)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="匯入名單查舊片", font=(FONT, 15, "bold")).pack(anchor="w")
-        ttk.Label(body, textvariable=self.status, wraplength=520, justify="left").pack(anchor="w", pady=12)
-        bar = ttk.Frame(body)
-        bar.pack(fill="x", side="bottom")
-        self.start_btn = ttk.Button(bar, text="選擇名單並開始…", command=self.start)
-        self.start_btn.pack(side="left")
-        ttk.Button(bar, text="開啟審核視窗", command=self.open_review).pack(side="right")
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
-
-    def close(self):
-        if self.busy.active:
-            messagebox.showinfo("查詢中", "PACS 查詢進行中，請等完成。", parent=self.win)
-            return
-        self.win.destroy()
-
-    def fail(self, message):
-        self.start_btn.configure(state="normal")
-        self.status.set(message)
-
-    def start(self):
-        if self.busy.active:
-            return
-        if self.preview_window is not None and self.preview_window.win.winfo_exists():
-            self.preview_window.show()
-            return
-        path = filedialog.askopenfilename(parent=self.win, title="選取 RIS 匯出的名單",
-                                          filetypes=[("Excel 97–2003", "*.xls")])
-        if not path:
-            return
-        self.start_btn.configure(state="disabled")
-        self.status.set("正在讀取名單…")
-
-        def load():
-            rules, notice = preview.load_rules()
-            return rules, notice, preview.read_preview(Path(path), rules)
-
-        self.busy.run(load, self.show_preview, self.fail,
-                      failure="無法讀取名單。請使用 RIS 直接匯出的 XLS。")
-
-    def show_preview(self, value):
-        rules, notice, pv = value
-        self.status.set("請在預覽視窗勾選要查詢的檢單，按「確認匯入」後才會查 PACS。")
-        self.preview_window = PreviewWindow(self.win, pv, rules, notice, self.query,
-                                            lambda: self.fail("已取消，PACS 未動作，名單未匯入。"))
-
-    def query(self, rows):
-        """Only the checked orders reach PACS and the local review store."""
-        self.status.set("正在核對 PACS 畫面…")
-
-        def prepare():
-            people = batch.patients(rows)
-            if len(people) > preview.MAX_PATIENTS:
-                raise ValueError(f"一次最多查詢 {preview.MAX_PATIENTS} 位病人，請分批匯出。")
-            return rows, people, batch.start(people, rows)
-
-        self.busy.run(prepare, self.ready, self.back_to_preview,
-                      failure="無法啟動 PACS 查詢。請確認名單與 G3PACS 查詢畫面。")
-
-    def back_to_preview(self, message):
-        """PACS never started: show the hidden preview again with the assistant's checks."""
-        self.fail(message)
-        if self.preview_window is not None and self.preview_window.win.winfo_exists():
-            self.preview_window.show()
-
-    def ready(self, value):
-        rows, people, (proc, ready) = value
-        if not messagebox.askokcancel("確認查詢 PACS 舊片", (
-                f"名單 {len(rows)} 筆，共 {len(people)} 位病人。\n\n"
-                "將依名單順序在 G3PACS 以病例號＋儀器 MG 查詢每位病人（其他查詢條件會清空），"
-                "找出早於本次檢查日的乳攝，預填 BI-RADS，判讀失敗時保留報告末 15 行供人工核對。"
-                f"\n\n{batch.side_check(ready, rows)}\n\n"
-                "完成後 PACS 停在最後一位病人。\n\n期間請勿操作 PACS。\n"
-                "結果只存在本機，待審核後才發布。\n\n開始？"),
-                default="cancel", parent=self.win):
-            batch.cancel(proc)
-            self.back_to_preview("已取消，PACS 未動作。可在預覽調整勾選後再確認匯入。")
-            return
-        if self.preview_window is not None:
-            self.preview_window.done()
-            self.preview_window = None
-        progress: Queue = Queue()
-        self.status.set("正在查詢 PACS 舊片…")
-
-        def go():
-            run = batch.execute(proc, people, progress.put)
-            counts = review.save_batch(rows, people, run.outcomes, batch.why)
-            index = {pid: i for i, (pid, _) in enumerate(people)}
-            results = [run.outcomes[index[r.pid]].sides(r) for r in rows
-                       if run.outcomes[index[r.pid]].state]
-            return run, counts, results
-
-        def poll_progress():
-            try:
-                while True:
-                    self.status.set(progress.get_nowait())
-            except Empty:
-                pass
-            if self.busy.active:
-                self.win.after(200, poll_progress)
-
-        self.busy.run(go, self.finished, self.fail,
-                      failure="查詢中斷，本機只保存了已完成的部分。請到審核視窗核對。")
-        poll_progress()
-
-    def finished(self, value):
-        run, counts, results = value
-        lines = [f"已存到本機待審核：有舊片 {counts['found']}、查無舊片 {counts['none']}、"
-                 f"查詢失敗 {counts['failed']}（以名單筆數計）。"]
-        matched = sum(1 for image, _ in results if image and not image.unknown)
-        lines.append(f"本次影像側別已辨識 {matched} / {len(results)} 筆。")
-        for code, n in Counter(error or "UNKNOWN" for image, error in results if not image or image.unknown).items():
-            reason = prior_images.ERRORS.get(code, "有影像側別不明")
-            lines.append(f"　{reason} {n} 筆，請人工核對。")
-        for label, n in batch.reasons(run.outcomes).items():
-            lines.append(f"　查詢失敗 {n} 位：{label}")
-        if counts["errors"]:
-            lines.append(f"{counts['errors']} 筆無法儲存，請核對。")
-        if run.stop:
-            lines.append(f"批次提前停止：{run.stop}")
-        lines.append("請到審核視窗逐筆核對後發布。")
-        text = "\n".join(lines)
-        self.status.set(text)
-        self.start_btn.configure(state="normal")
-        (messagebox.showwarning if run.stop else messagebox.showinfo)("查詢完成", text, parent=self.win)
-        self.open_review()
-
-
 class ReviewWindow:
+    """Import + review in one frame, packed into `master`."""
+
     COLS = ("檢查日", "病歷號", "檢查單號", "狀態", "打字員", "完成時間")
     PCOLS = ("舊片日期", "檢查結果")
 
-    def __init__(self, master: tk.Misc, shared_folder):
-        self.win = tk.Toplevel(master)
-        self.win.title("Mammo Soon　｜　打字員舊片審核")
-        self.win.minsize(1060, 620)
+    def __init__(self, master: tk.Misc, shared_folder, busy: Busy | None = None):
+        self.win = ttk.Frame(master, padding=(8, 10))
+        self.win.pack(fill="both", expand=True)
+        self.top = self.win.winfo_toplevel()
         self.shared_folder = shared_folder
-        self.busy = Busy(self.win)
+        self.busy = busy or Busy(self.top)
+        self.preview_window = None
         self.records = []
         self.snapshots = {}
         self.errors = set()
@@ -233,14 +128,23 @@ class ReviewWindow:
         self.masses = {site: tk.BooleanVar() for site in sync.SITES}
         self.history = tk.StringVar()
         self.warning = tk.StringVar()
+        self.import_status = tk.StringVar(
+            value="G3PACS 停在查詢畫面，選好「病例號」及「儀器」兩個查詢欄位後，匯入 RIS 匯出的名單（.xls），"
+                  "在預覽勾選要查詢的乳攝檢單。結果先存本機，逐筆確認後才傳至 NAS。")
 
-        body = ttk.Frame(self.win, padding=12)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(1, weight=1)
+        body = self.win
+        body.columnconfigure(0, weight=0)   # the case list keeps its width;
+        body.columnconfigure(1, weight=1)   # extra room goes to the editor
+        body.rowconfigure(2, weight=1)
+        imports = ttk.Frame(body)
+        imports.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.import_btn = ttk.Button(imports, text="匯入名單查舊片…", command=self.start)
+        self.import_btn.pack(side="left")
+        ttk.Label(imports, textvariable=self.import_status, wraplength=820, justify="left").pack(
+            side="left", padx=10)
+        ttk.Separator(body).grid(row=0, column=0, columnspan=2, sticky="sew")
         top = ttk.Frame(body)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        top.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 10))
         ttk.Label(top, text="舊片審核", font=(FONT, 15, "bold")).pack(side="left")
         ttk.Label(top, textvariable=self.counts, foreground="#085b75").pack(side="left", padx=16)
         ttk.Button(top, text="重新整理", command=self.reload).pack(side="right")
@@ -256,13 +160,15 @@ class ReviewWindow:
         self.last_filter = self.view.get()
 
         left = ttk.Frame(body)
-        left.grid(row=1, column=0, sticky="nsew", padx=(0, 12))
+        left.grid(row=2, column=0, sticky="nsew", padx=(0, 12))
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
-        self.cases = ttk.Treeview(left, columns=self.COLS, show="headings", selectmode="browse", height=14)
-        for i, w in enumerate((92, 80, 132, 78, 78, 118)):
+        # 完成時間 stays in the row values (sorting) but shows only on the right.
+        self.cases = ttk.Treeview(left, columns=self.COLS, displaycolumns=self.COLS[:5],
+                                  show="headings", selectmode="browse", height=14)
+        for i, w in enumerate((84, 64, 134, 62, 60)):
             self.cases.heading(self.COLS[i], text=self.COLS[i], command=lambda i=i: self.sort(i))
-            self.cases.column(self.COLS[i], width=w, anchor="center", minwidth=65)
+            self.cases.column(self.COLS[i], width=w, anchor="center", minwidth=56, stretch=False)
         self.cases.tag_configure("done", foreground="#146453", background="#e8f5ee")
         self.cases.tag_configure("warn", foreground="#984600", background="#fff3de")
         self.cases.grid(row=0, column=0, sticky="nsew")
@@ -291,15 +197,15 @@ class ReviewWindow:
                 self.history_buttons[key, side] = button
         ttk.Label(history, text="依本次影像預選，可手動更改。部分切除只勾手術史。", foreground="#506070").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        ttk.Label(history, textvariable=self.history_note, wraplength=500,
+        ttk.Label(history, textvariable=self.history_note, wraplength=400,
                   foreground="#86420e", font=(FONT, 10, "bold")).grid(
             row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         right = ttk.Frame(body)
-        right.grid(row=1, column=1, sticky="nsew")
+        right.grid(row=2, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
         right.rowconfigure(6, weight=1)
-        ttk.Label(right, textvariable=self.header, font=(FONT, 11, "bold"), wraplength=510).grid(
+        ttk.Label(right, textvariable=self.header, font=(FONT, 11, "bold"), wraplength=600).grid(
             row=0, column=0, sticky="w")
         bar = ttk.Frame(right)
         bar.grid(row=1, column=0, sticky="ew", pady=5)
@@ -307,7 +213,7 @@ class ReviewWindow:
         self.state_box.pack(side="left")
         self.state_box.bind("<<ComboboxSelected>>", self.change_state)
         ttk.Label(bar, textvariable=self.history).pack(side="left", padx=8)
-        ttk.Label(bar, textvariable=self.warning, foreground="#a04500", wraplength=255).pack(side="right")
+        ttk.Label(bar, textvariable=self.warning, foreground="#a04500", wraplength=330).pack(side="right")
 
         self.priors = ttk.Treeview(right, columns=self.PCOLS, show="headings", selectmode="browse", height=3)
         for c in self.PCOLS:
@@ -350,17 +256,145 @@ class ReviewWindow:
         scroll.pack(side="right", fill="y")
         self.text.pack(fill="both", expand=True)
         bottom = ttk.Frame(body)
-        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        bottom.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         ttk.Label(bottom, textvariable=self.status, foreground="#085b75", wraplength=670).pack(side="left")
         self.publish_btn = ttk.Button(bottom, text="完成並傳至 NAS　Enter →", command=self.publish)
         self.publish_btn.pack(side="right")
         ttk.Button(bottom, text="刪除本機這筆", command=self.drop).pack(side="right", padx=8)
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.enter_case = None
+        # Enter publishes only while focus is inside this frame, never from the
+        # preview or progress window: give every widget here its own bind tag.
+        keys = f"ReviewKeys{id(self)}"
         for key in ("Return", "KP_Enter"):
-            self.win.bind(f"<KeyPress-{key}>", self.enter)
-            self.win.bind(f"<KeyRelease-{key}>", self.release)
+            self.win.bind_class(keys, f"<KeyPress-{key}>", self.enter)
+            self.win.bind_class(keys, f"<KeyRelease-{key}>", self.release)
+        def tag(widget):
+            tags = list(widget.bindtags())
+            tags.insert(2, keys)
+            widget.bindtags(tags)
+            for child in widget.winfo_children():
+                tag(child)
+        tag(self.win)
         self.reload()
+
+    # -------------------------------- worklist -> preview -> PACS -> local store
+
+    def start(self):
+        if self.busy.active:
+            return
+        if self.preview_window is not None and self.preview_window.win.winfo_exists():
+            self.preview_window.show()
+            return
+        if not self.discard():
+            return
+        path = filedialog.askopenfilename(parent=self.top, title="選取 RIS 匯出的名單",
+                                          filetypes=[("Excel 97–2003", "*.xls")])
+        if not path:
+            return
+        self.import_btn.configure(state="disabled")
+        self.import_status.set("正在讀取名單…")
+
+        def load():
+            rules, notice = preview.load_rules()
+            return rules, notice, preview.read_preview(Path(path), rules)
+
+        self.busy.run(load, self.show_preview, self.import_failed,
+                      failure="無法讀取名單。請使用 RIS 直接匯出的 XLS。")
+
+    def import_failed(self, message):
+        self.import_btn.configure(state="normal")
+        self.import_status.set(message)
+
+    def show_preview(self, value):
+        rules, notice, pv = value
+        self.import_status.set("請在預覽視窗勾選要查詢的檢單，按「確認匯入」後才會查 PACS。")
+        self.preview_window = PreviewWindow(self.top, pv, rules, notice, self.query,
+                                            lambda: self.import_failed("已取消，PACS 未動作，名單未匯入。"))
+
+    def query(self, rows):
+        """Only the checked orders reach PACS and the local review store."""
+        self.import_status.set("正在核對 PACS 畫面…")
+
+        def prepare():
+            people = batch.patients(rows)
+            if len(people) > preview.MAX_PATIENTS:
+                raise ValueError(f"一次最多查詢 {preview.MAX_PATIENTS} 位病人，請分批匯出。")
+            return rows, people, batch.start(people, rows)
+
+        self.busy.run(prepare, self.ready, self.back_to_preview,
+                      failure="無法啟動 PACS 查詢。請確認名單與 G3PACS 查詢畫面。")
+
+    def back_to_preview(self, message):
+        """PACS never started: show the hidden preview again with the assistant's checks."""
+        self.import_failed(message)
+        if self.preview_window is not None and self.preview_window.win.winfo_exists():
+            self.preview_window.show()
+
+    def ready(self, value):
+        rows, people, (proc, ready) = value
+        if not messagebox.askokcancel("確認查詢 PACS 舊片", (
+                f"名單 {len(rows)} 筆，共 {len(people)} 位病人。\n\n"
+                "將依名單順序在 G3PACS 以病例號＋儀器 MG 查詢每位病人（其他查詢條件會清空），"
+                "找出早於本次檢查日的乳攝，預填 BI-RADS，判讀失敗時保留報告末 15 行供人工核對。"
+                f"\n\n{batch.side_check(ready, rows)}\n\n"
+                "完成後 PACS 停在最後一位病人。\n\n期間請勿操作 PACS。\n"
+                "結果只存在本機，逐筆確認後才傳至 NAS。"
+                + ("\n目前這筆未傳送的修改將會放棄。" if self.has_edits() else "") + "\n\n開始？"),
+                default="cancel", parent=self.top):
+            batch.cancel(proc)
+            self.back_to_preview("已取消，PACS 未動作。可在預覽調整勾選後再確認匯入。")
+            return
+        if self.preview_window is not None:
+            self.preview_window.done()
+            self.preview_window = None
+        progress: Queue = Queue()
+        self.import_status.set("正在查詢 PACS 舊片，請勿操作 G3PACS。")
+        self.show(None)   # nothing to edit (or publish) while the list is rewritten
+
+        def go():
+            run = batch.execute(proc, people, progress.put)
+            counts = review.save_batch(rows, people, run.outcomes, batch.why)
+            index = {pid: i for i, (pid, _) in enumerate(people)}
+            results = [run.outcomes[index[r.pid]].sides(r) for r in rows
+                       if run.outcomes[index[r.pid]].state]
+            return run, counts, results
+
+        def poll_progress():
+            try:
+                while True:
+                    self.import_status.set(progress.get_nowait())
+            except Empty:
+                pass
+
+        def interrupted(message):
+            self.import_btn.configure(state="normal")
+            self.reload(force=True)
+            self.import_status.set(message)
+
+        self.busy.run(go, self.finished, interrupted, progress=poll_progress,
+                      failure="查詢中斷，本機只保存了已完成的部分，請核對清單。")
+
+    def finished(self, value):
+        run, counts, results = value
+        summary = (f"本次匯入：有舊片 {counts['found']}、查無舊片 {counts['none']}、"
+                   f"查詢失敗 {counts['failed']}（以名單筆數計）。")
+        matched = sum(1 for image, _ in results if image and not image.unknown)
+        sides = [f"本次影像側別已辨識 {matched} / {len(results)} 筆。"]
+        for code, n in Counter(error or "UNKNOWN" for image, error in results if not image or image.unknown).items():
+            reason = prior_images.ERRORS.get(code, "有影像側別不明")
+            sides.append(f"{reason} {n} 筆，請人工核對。")
+        problems = [f"　查詢失敗 {n} 位：{label}" for label, n in batch.reasons(run.outcomes).items()]
+        if counts["errors"]:
+            problems.append(f"{counts['errors']} 筆無法儲存，請核對。")
+        if run.stop:
+            problems.append(f"批次提前停止：{run.stop}")
+        self.import_btn.configure(state="normal")
+        self.reload(force=True)
+        self.import_status.set(summary + "".join(sides) + "請逐筆核對，按 Enter 傳至 NAS。")
+        if problems:
+            messagebox.showwarning("請核對匯入結果", "\n".join([summary, *problems]), parent=self.top)
+
+    # ------------------------------------------------------------------ review
 
     def remember(self, event=None):
         try:
@@ -369,15 +403,18 @@ class ReviewWindow:
             self.status.set("無法記住打字員，下次開啟請重新選擇。")
 
     def discard(self):
-        return not self.busy.active and (not (self.dirty or self.taken.get().strip()) or
-            messagebox.askyesno("放棄修改", "目前這筆尚未發布，確定放棄修改？", parent=self.win))
+        return not self.busy.active and (not self.has_edits() or
+            messagebox.askyesno("放棄修改", "目前這筆尚未發布，確定放棄修改？", parent=self.top))
+
+    def has_edits(self):
+        return bool(self.dirty or self.taken.get().strip())
 
     def close(self):
         if self.discard():
             self.win.destroy()
 
-    def reload(self):
-        if not self.discard():
+    def reload(self, force=False):
+        if self.busy.active or not (force or self.discard()):
             return
         review.purge()
         self.records = review.load_all()
@@ -389,7 +426,7 @@ class ReviewWindow:
         self.cases.delete(*self.cases.get_children())
         self.show(None)
         if not self.folder:
-            self.status.set("請先在主視窗設定共用資料夾，再重新整理。")
+            self.status.set(NO_FOLDER)
             return
         folder = self.folder
         cases = [r.case for r in self.records]
@@ -449,7 +486,7 @@ class ReviewWindow:
         for iid, values, tag in rows:
             if view not in ("全部", values[4], "已完成" if tag == "done" else "待處理"):
                 continue
-            self.cases.insert("", "end", iid=iid, tags=(tag,), values=(*values[:5], values[5][5:16]))
+            self.cases.insert("", "end", iid=iid, tags=(tag,), values=values)
             visible.append(iid)
             if tag != "done" and values[3] != "NAS 異常":
                 pending.append(iid)
@@ -521,7 +558,9 @@ class ReviewWindow:
                 if rec.state == "failed":
                     self.warning.set(rec.reason or "PACS 查詢失敗")
                 elif snap and snap.completion:
-                    self.warning.set(f"已載入 NAS 第 {snap.revision} 版")
+                    done = snap.completion
+                    self.warning.set(f"{done.assistant}　{done.at[5:16].replace('T', ' ')} 完成"
+                                     f"　｜　NAS 第 {snap.revision} 版")
                 self.publish_btn.configure(state="normal")
         for side, var in self.surgery.items():
             var.set(bool(self.current and side in self.current.surgery))
@@ -534,6 +573,8 @@ class ReviewWindow:
         self.render_priors()
 
     def history_changed(self, key):
+        if not self.current:
+            return
         if key == "mastectomy":
             note = self.history_note.get().split("　預選")[0]
             if "已手動調整" not in note:
@@ -678,7 +719,7 @@ class ReviewWindow:
     def drop(self):
         rec = self.current
         if not rec or self.busy.active or not messagebox.askyesno(
-                "刪除此筆", "從本機刪除這筆審核資料？（不影響 NAS）", parent=self.win):
+                "刪除此筆", "從本機刪除這筆審核資料？（不影響 NAS）", parent=self.top):
             return
         review.delete(rec)
         self.dirty = False
@@ -728,25 +769,19 @@ class ReviewWindow:
         base = self.snapshots.get(rec.case.key, sync.Snapshot(rec.case))
         if base.completion and not messagebox.askyesno(
                 "確認更正", f"{rec.pid}　{rec.acc} 已有第 {base.revision} 版。\n"
-                "確定更新 NAS？首次完成的打字員和時間將保留。", default="no", parent=self.win):
+                "確定更新 NAS？首次完成的打字員和時間將保留。", default="no", parent=self.top):
             return
         order = list(self.cases.get_children())
         position = order.index(self.index)
         following = order[position+1:] + order[:position]
         self.status.set("正在發布至 NAS…")
-        self.win.attributes("-disabled", True)
 
         def done(snapshot):
-            self.win.attributes("-disabled", False)
             self.snapshots[snapshot.case.key] = snapshot
             self.redraw(after=following)
             self.cases.focus_set()
             self.status.set(f"{rec.pid} 已發布第 {snapshot.revision} 版。" +
                             ("已選下一筆。" if self.current else "目前清單沒有其他可處理的個案。"))
 
-        def fail(message):
-            self.win.attributes("-disabled", False)
-            self.status.set(message)
-
         self.busy.run(lambda: review.publish(rec, folder, overwrite=True, assistant=name, expected=base),
-                      done, fail, failure="發布失敗。請確認 NAS 連線與權限，重新整理核對。")
+                      done, self.status.set, failure="發布失敗。請確認 NAS 連線與權限，重新整理核對。")

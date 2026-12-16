@@ -111,7 +111,7 @@ def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
     root = ui.tk.Tk()
     root.withdraw()
     try:
-        win = ui.ReviewWindow(root, lambda: nas)
+        win = ui.ReviewWindow(ui.tk.Toplevel(root), lambda: nas)
         wait(root, win)
         assert win.current.state == "first"
         win.publish()
@@ -184,19 +184,9 @@ def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
         assert "3 份" in stats.summary.get() and not stats.rows
         assert not hasattr(stats, "choose") and stats.source.get() == "本機審核名單"
         stats.close()
-        from bridge.prior_window import PriorWindow
-        physician = PriorWindow(root)
-        physician.display(sync.read(nas, record(3).case))
-        assert "手術史　左乳" in physician.details.get()
-        assert "全乳切除　右乳" in physician.details.get()
-        assert "腫塊　右乳內上、左乳中央" in physician.details.get()
-        assert sync.ASSISTANTS[0] in physician.details.get()
-        assert len(physician.tree.get_children()) == 3 and len(physician.rows) == 5
-        physician.clear()
-        assert not physician.details.get()
     finally:
         root.destroy()
-        win = stats = physician = None
+        win = stats = None
         gc.collect()
 
 
@@ -211,7 +201,7 @@ def test_no_advance_on_offline_or_race(tmp_path, monkeypatch):
     root = ui.tk.Tk()
     root.withdraw()
     try:
-        win = ui.ReviewWindow(root, lambda: nas)
+        win = ui.ReviewWindow(ui.tk.Toplevel(root), lambda: nas)
         wait(root, win)
         nas.rename(tmp_path / "offline")
         win.publish()
@@ -249,7 +239,7 @@ def test_unsigned_nas_first_review_and_diagram(tmp_path, monkeypatch):
     root = ui.tk.Tk()
     root.withdraw()
     try:
-        win = ui.ReviewWindow(root, lambda: nas)
+        win = ui.ReviewWindow(ui.tk.Toplevel(root), lambda: nas)
         wait(root, win)
         assert win.current.state == "first"
         assert win.mastectomy["L"].get() and "預選左乳切除" in win.history_note.get()

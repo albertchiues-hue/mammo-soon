@@ -204,7 +204,7 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
     root = ui.tk.Tk()
     root.withdraw()
     try:
-        win = ui.ReviewWindow(root, lambda: shared)
+        win = ui.ReviewWindow(ui.tk.Toplevel(root), lambda: shared)
         deadline = time.monotonic() + 5
         while win.busy.active:
             assert time.monotonic() < deadline

@@ -132,9 +132,16 @@ def test_startup_and_standalone(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Tk on Windows")
-def test_hidden_windows_round_trip(tmp_path, monkeypatch):
+def test_one_screen_folder_and_task_lock(tmp_path, monkeypatch):
+    """One screen: the remembered folder reaches the review list, there is no
+    manual-entry form, and a running task locks every button (folder buttons
+    included) and the window cannot close until it ends."""
+    import threading
     from bridge import prior_window as ui
-    monkeypatch.setattr(ui.messagebox, "askyesno", lambda *args, **kwargs: True)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    s.configure(nas)
     root = ui.tk.Tk()
     root.withdraw()
     def wait(window):
@@ -143,32 +150,29 @@ def test_hidden_windows_round_trip(tmp_path, monkeypatch):
             assert time.monotonic() < deadline
             root.update()
             time.sleep(.005)
+    def buttons(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, ui.ttk.Button):
+                yield child
+            yield from buttons(child)
+    gate = threading.Event()
     try:
-        for pc in ("assistant", "physician"):
-            monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / pc))
-            s.configure(tmp_path)
-            window = ui.PriorWindow(root)
-            wait(window)
-            for var, value in zip(window.fields, ("0012345", "SYN-00019", "20260102")):
-                var.set(value)
-            window.load()
-            wait(window)
-            if pc == "assistant":
-                window.taken.set("20240229")
-                window.grade.set("BI-RADS 2")
-                window.add()
-                window.taken.set("20221030")
-                assert window.grade.get() == "院外片"
-                window.add()
-                window.save()
-                wait(window)
-            assert window.rows == [s.Prior(GRADED.taken, "unknown", "reported", "2"), EXTERNAL], window.status.get()
-            assert window.base.revision == 1
-            window.clear()
-            assert not window.rows and not window.tree.get_children() and not window.base
-            for widget in root.winfo_children():
-                widget.destroy()
+        window = ui.PriorWindow(root)
+        wait(window)
+        assert window.folder == nas and window.review.folder == nas
+        assert window.location.get() == str(nas)
+        assert not hasattr(window, "fields") and not hasattr(window, "load")
+        before = {b: b.instate(["disabled"]) for b in buttons(root)}
+        assert window.review.import_btn in before and not before[window.review.import_btn]
+        window.tasks.run(gate.wait, lambda _: None, window.review.status.set)
+        assert all(b.instate(["disabled"]) for b in before)
+        window.close()                                # refused while a task runs
+        assert root.winfo_exists() and "完成再關閉" in window.review.status.get()
+        gate.set()
+        wait(window)
+        assert {b: b.instate(["disabled"]) for b in before} == before
     finally:
+        gate.set()
         root.destroy()
         # PriorWindow holds Tk variables in reference cycles. Collect them here, on
         # the Tk thread: if the collector runs later in another thread (e.g. the
@@ -210,7 +214,7 @@ def test_folder_change_closes_totals_window(tmp_path, monkeypatch):
         stats.busy.active = True                      # still reading: keep everything
         window.choose()
         assert window.folder == old and window.progress is stats and stats.win.winfo_exists()
-        assert "進度與月統計" in window.status.get()
+        assert "進度與月統計" in window.review.status.get()
         stats.busy.active = False
 
         window.choose()                               # the old totals window goes

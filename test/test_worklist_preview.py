@@ -245,7 +245,7 @@ def test_preview_window_confirm_and_cancel(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
-def test_import_window_queries_only_checked_orders(tmp_path, monkeypatch):
+def test_import_queries_only_checked_orders(tmp_path, monkeypatch):
     from bridge import prior_review_window as rw
     monkeypatch.setattr(p, "rules_path", lambda: tmp_path / "rules.json")
     monkeypatch.setattr(rw.filedialog, "askopenfilename", lambda **kw: str(tmp_path / "list.xls"))
@@ -260,12 +260,12 @@ def test_import_window_queries_only_checked_orders(tmp_path, monkeypatch):
     root = rw.tk.Tk()
     root.withdraw()
     try:
-        w = rw.ImportWindow(root, lambda: None)
+        w = rw.ReviewWindow(rw.tk.Toplevel(root), lambda: None)
         w.start()
         wait(root, w)
         w.preview_window.close()
-        assert not started and "PACS 未動作" in w.status.get()
-        assert str(w.start_btn.cget("state")) == "normal"
+        assert not started and "PACS 未動作" in w.import_status.get()
+        assert str(w.import_btn.cget("state")) == "normal"
         w.start()
         wait(root, w)
         w.preview_window.ok()
@@ -273,7 +273,7 @@ def test_import_window_queries_only_checked_orders(tmp_path, monkeypatch):
         people, rows = started[0]
         assert [r.acc for r in rows] == ["MG-000001", "MG-000006"]
         assert people == [("0012345", "20261216"), ("0012349", "20261216")]
-        assert w.status.get() == "PACS stub"
+        assert w.import_status.get() == "PACS stub"
     finally:
         root.destroy()
         w = None
@@ -309,7 +309,7 @@ def test_failed_pacs_start_brings_back_the_preview_with_manual_checks(tmp_path, 
 
     rw, root = import_window(tmp_path, monkeypatch, start)
     try:
-        w = rw.ImportWindow(root, lambda: None)
+        w = rw.ReviewWindow(rw.tk.Toplevel(root), lambda: None)
         w.start()
         wait(root, w)
         pw = w.preview_window
@@ -317,7 +317,7 @@ def test_failed_pacs_start_brings_back_the_preview_with_manual_checks(tmp_path, 
         pw.ok()
         wait(root, w)
         assert [r.acc for r in started[0]] == ["MG-000006"]
-        assert w.status.get() == "請開啟 G3PACS 查詢畫面"
+        assert w.import_status.get() == "請開啟 G3PACS 查詢畫面"
         assert w.preview_window is pw and pw.win.winfo_exists() and pw.win.state() != "withdrawn"
         assert [r.acc for r in pw.selection.chosen()] == ["MG-000006"]
         w.start()                           # 開始 again only brings the same preview forward
@@ -341,18 +341,18 @@ def test_pacs_confirm_cancel_keeps_preview_and_go_closes_it(tmp_path, monkeypatc
 
     monkeypatch.setattr(rw.batch, "execute", execute)
     try:
-        w = rw.ImportWindow(root, lambda: None)
+        w = rw.ReviewWindow(rw.tk.Toplevel(root), lambda: None)
         w.start()
         wait(root, w)
         pw = w.preview_window
         pw.ok()
         wait(root, w)
-        assert cancelled == ["proc"] and "PACS 未動作" in w.status.get()
+        assert cancelled == ["proc"] and "PACS 未動作" in w.import_status.get()
         assert pw.win.winfo_exists() and pw.win.state() != "withdrawn"
         pw.ok()
         wait(root, w)
         assert w.preview_window is None and not pw.win.winfo_exists()
-        assert w.status.get() == "PACS stub stop"
+        assert w.import_status.get() == "PACS stub stop"
     finally:
         root.destroy()
         w = pw = None
