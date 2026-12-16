@@ -109,20 +109,25 @@ def test_failure_and_temporary_files(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows tray")
 def test_startup_and_standalone(tmp_path, monkeypatch):
-    from bridge import mammo_bridge_server as server, prior_window
+    from app import main as server
+    from bridge import prior_window
+    from types import SimpleNamespace
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "machine"))
     s.configure(tmp_path)
     s.publish(tmp_path, s.Snapshot(CASE), FOUND)
-    tray = server.Win32TrayApp(None)
-    tray.refresh_priors()
+    labels = []
+    tray = server.RightPcController.__new__(server.RightPcController)
+    tray._prior_action = SimpleNamespace(setText=labels.append)
+    tray._ui_bridge = SimpleNamespace(priorStatus=SimpleNamespace(emit=labels.append))
+    tray._refresh_priors()
     for _ in range(100):
-        if tray._prior_status != "載入中":
+        if len(labels) == 2:
             break
         time.sleep(.02)
-    assert tray._prior_status == "索引 1 筆"
+    assert labels[-1] == "舊片同步…（索引 1 筆）"
     calls = []
     monkeypatch.setattr(prior_window, "main", lambda: calls.append(True))
-    monkeypatch.setattr(server, "acquire_single_instance_mutex", lambda: pytest.fail("bridge started"))
+    monkeypatch.setattr(server, "_acquire_single_instance", lambda: pytest.fail("bridge started"))
     assert server.main(["--prior-sync"]) == 0 and calls == [True]
 
 

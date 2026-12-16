@@ -163,8 +163,6 @@ class CaptureResult:
     elapsed_ms: float = 0.0
     # Screen grab time before OCR started (0 when analysing a supplied image)
     capture_ms: float = 0.0
-    # None for callers predating viewport tracking. An empty list means no local PID was read.
-    viewport_pid_candidates: list[str] | None = None
 
 
 def set_dpi_aware() -> None:
@@ -437,6 +435,10 @@ def _has_adjacent_act_box(
     return best
 
 
+# Measurements whose centre is below this fraction of the screen height are scale labels
+_SCALE_BAR_FOOTER_Y = 0.88
+
+
 def _is_scale_bar_measurement(
     box: OcrBox,
     raw_val: float,
@@ -450,17 +452,17 @@ def _is_scale_bar_measurement(
         return False
 
     rx, ry = box.cx / img_w, box.cy / img_h
-    # Across the very bottom, or higher up at a column centre / edge.
-    # Do not extend the full 12% exclusion band to arbitrary lesion lengths.
+    # The scale label always sits in the footer band at the bottom of the screen, at
+    # whatever x the layout puts it (column centre, edge, or quarter on wide monitors).
+    if ry >= _SCALE_BAR_FOOTER_Y:
+        return True
     column_x = (rx * 2) % 1.0
     aligned = min(column_x, 1 - column_x, abs(column_x - 0.5)) <= 0.16
-    if ry >= 0.95 or (ry >= 0.88 and aligned):
-        return True
 
     # Keep the older 10 mm border rule for side scales and incomplete headers.
     mm_val = raw_val if unit.lower() == "mm" else raw_val * 10.0
     if abs(mm_val - 10.0) < 0.05:
-        return (ry >= 0.88 or rx <= 0.05 or rx >= 0.95
+        return (rx <= 0.05 or rx >= 0.95
                 or (0.46 <= ry < 0.5)
                 or (0.44 <= ry < 0.5 and (column_x <= 0.16 or column_x >= 0.84)))
 
@@ -533,8 +535,13 @@ def parse_measurements_from_boxes(
     right_half_side: str | None = None,
     active_side: str | None = None,
     require_act: bool = True,
+    single_view_column: bool = False,
 ) -> list[MeasurementCandidate]:
-    """Extract clinical ruler measurements in cm, scoped for 2-up/4-up viewports."""
+    """Extract clinical ruler measurements in cm, scoped for 2-up/4-up viewports.
+
+    single_view_column: the cursor's column shows one full-height image (2-up), so the
+    whole column is the cursor's viewport rather than only its quadrant.
+    """
     cur_hx = _half_x(cursor_x, img_w) if img_w > 0 else "L"
     cur_hy = _half_y(cursor_y, img_h) if img_h > 0 else "T"
 
@@ -575,7 +582,7 @@ def parse_measurements_from_boxes(
             # Opposite breast viewport — exclude so contralateral rulers do not pollute chips
             continue
 
-        if box_hx == cur_hx and box_hy == cur_hy:
+        if box_hx == cur_hx and (box_hy == cur_hy or single_view_column):
             scope = "viewport"
         elif box_hx == cur_hx:
             scope = "same_side"
@@ -693,6 +700,26 @@ def parse_measurements_from_boxes(
     return deduped
 
 
+def is_single_view_column(boxes: list[OcrBox], cursor_x: float, img_w: float, img_h: float) -> bool:
+    """True when the cursor's column holds one full-height image (2-up), not two rows (4-up).
+
+    Each viewport has its own view tag at the top, so a view tag anywhere in the lower half
+    of the screen means a second row (4-up), even when the cursor column's own lower tag was
+    missed. Otherwise the cursor column must show its upper tag: without one the layout is
+    unknown, so keep quadrants.
+    """
+    if img_w <= 0 or img_h <= 0:
+        return False
+    tags = [
+        b for b in boxes
+        if b.score >= 0.65 and (_RE_TAG_PREFIX.search(b.text) or _RE_TAG_SUFFIX.search(b.text))
+    ]
+    if any(_half_y(b.cy, img_h) == "B" for b in tags):
+        return False
+    cur_hx = _half_x(cursor_x, img_w)
+    return any(_half_x(b.cx, img_w) == cur_hx for b in tags)
+
+
 def _safe_date(year: int, month: int, day: int) -> datetime.date | None:
     if not (2010 <= year <= 2035):
         return None
@@ -787,8 +814,8 @@ def parse_pid_candidates_from_boxes(
     Labeled IDs come before bare numbers. When the cursor position is given, boxes are
     ranked cursor viewport -> same half -> rest; within each scope sharper OCR passes come
     before the downscaled monitor pass (so a blurred duplicate reading of the same ID cannot
-    win), then reading order. Callers must restrict the input to the cursor viewport
-    when choosing an ID for automatic entry.
+    win), then reading order. The PACS shows one patient at a time, so the first candidate
+    anywhere on the screen is used for automatic entry.
     """
     if cursor_x is not None and cursor_y is not None and img_w > 0 and img_h > 0:
         cur_hx = _half_x(cursor_x, img_w)
@@ -1172,7 +1199,6 @@ def _build_annotated_preview(
 
 
 OCR_MODE_DETECT_ONCE = "detect_once"
-OCR_MODE_LEGACY = "legacy_2pass"
 
 
 def _crop_quad(img: np.ndarray, quad: np.ndarray) -> np.ndarray | None:
@@ -1359,35 +1385,6 @@ def _ocr_local_retry(
     return boxes
 
 
-def _ocr_local_crop(
-    monitor_img: Image.Image,
-    cursor_x: float,
-    cursor_y: float,
-    config: dict[str, Any],
-    ocr: OcrEngine,
-) -> list[OcrBox]:
-    """Detect + recognise an upscaled crop around the cursor (catches tiny / dim ruler labels)."""
-    w, h = monitor_img.size
-    x0, y0, x1, y1 = _local_window(w, h, cursor_x, cursor_y, int(config.get("local_crop_size", 960)))
-    local_img = monitor_img.crop((x0, y0, x1, y1))
-    up = float(config.get("upscale_local", 1.75))
-    if up > 1.0:
-        local_up = local_img.resize(
-            (max(1, int(local_img.width * up)), max(1, int(local_img.height * up))),
-            Image.Resampling.BICUBIC,
-        )
-    else:
-        up = 1.0
-        local_up = local_img
-    return _transform_boxes(
-        ocr.detect_image(local_up, source_pass="local"),
-        scale_x=1.0 / up,
-        scale_y=1.0 / up,
-        offset_x=float(x0),
-        offset_y=float(y0),
-    )
-
-
 def _finalize_capture(
     all_boxes: list[OcrBox],
     monitor_img: Image.Image | np.ndarray,
@@ -1414,6 +1411,7 @@ def _finalize_capture(
         left_half_side=lat_match.left_half_side,
         right_half_side=lat_match.right_half_side,
         active_side=side,
+        single_view_column=is_single_view_column(all_boxes, cursor_x, w, h),
     )
     study_date, study_date_source = parse_study_date_from_boxes(
         all_boxes, cursor_x, cursor_y, w, h
@@ -1423,22 +1421,6 @@ def _finalize_capture(
     pid_candidates = parse_pid_candidates_from_boxes(
         all_boxes, cursor_x, cursor_y, w, h, labeled_only=labeled_only
     )
-    # Two full-height columns and four quadrants can share the same laterality
-    # mapping, so use the configured layout rather than inferring it from R/L.
-    layout = config.get("pid_layout", "auto")
-    column = [b for b in all_boxes if _half_x(b.cx, w) == _half_x(cursor_x, w)]
-    viewport_boxes = [
-        b for b in column if layout == "2up" or _half_y(b.cy, h) == _half_y(cursor_y, h)
-    ]
-    viewport_pids = parse_pid_candidates_from_boxes(
-        viewport_boxes, cursor_x, cursor_y, w, h, labeled_only=labeled_only
-    )
-    if layout == "auto" and not viewport_pids and labeled_only and len(pid_candidates) == 1:
-        sides = {match[0] for b in column if (match := _classify_laterality_box(b, w, h))}
-        zone = (config.get("monitor_zones") or {}).get(str(monitor.index), "auto")
-        split = zone in ("split_x_rl", "split_x_lr") or (zone == "auto" and monitor.is_5mp_portrait)
-        if len(sides) == 1 or (not sides and split):
-            viewport_pids = parse_pid_candidates_from_boxes(column, labeled_only=True)
 
     lat_boxes = [b for b in all_boxes if _classify_laterality_box(b, w, h) is not None]
     act_tag_boxes = [
@@ -1468,7 +1450,6 @@ def _finalize_capture(
         study_date=study_date,
         study_date_source=study_date_source,
         pid_candidates=pid_candidates,
-        viewport_pid_candidates=viewport_pids,
         all_boxes=all_boxes,
         laterality_boxes=lat_boxes,
         measurement_boxes=meas_boxes,
@@ -1490,130 +1471,83 @@ def analyze_image_2pass(
 ) -> CaptureResult:
     """OCR a captured monitor image and parse it for the cursor position.
 
-    config["ocr_mode"] picks the pipeline:
-      - "detect_once" (default): one detection on a downscaled monitor + native-res recognition.
-      - "legacy_2pass": the original local-crop + full-monitor (+ viewport) passes.
-    The name is kept for backwards compatibility with callers and the packaged selftest.
+    One detection on a downscaled monitor + native-resolution recognition, with a local
+    retry around the cursor for missing or unresolved rulers. The name is kept for the
+    packaged selftest and older callers.
     monitor_img is a PIL image or an HxWx3 uint8 RGB array (as _grab_rgb returns).
     """
     ocr = engine or OcrEngine.get_instance()
-    mode = str(config.get("ocr_mode", OCR_MODE_DETECT_ONCE))
     t0 = time.perf_counter()
-    if mode == OCR_MODE_LEGACY:
-        res = _analyze_legacy_passes(
-            _as_pil(monitor_img), cursor_x, cursor_y, monitor, config, ocr, include_preview
-        )
+    mode = OCR_MODE_DETECT_ONCE
+    if isinstance(monitor_img, np.ndarray):
+        full = np.ascontiguousarray(monitor_img)
     else:
-        mode = OCR_MODE_DETECT_ONCE
-        if isinstance(monitor_img, np.ndarray):
-            full = np.ascontiguousarray(monitor_img)
-        else:
-            rgb = monitor_img if monitor_img.mode == "RGB" else monitor_img.convert("RGB")
-            full = np.ascontiguousarray(np.asarray(rgb))
-        boxes = _ocr_detect_once(full, ocr, int(config.get("det_max_dim", 1600)))
+        rgb = monitor_img if monitor_img.mode == "RGB" else monitor_img.convert("RGB")
+        full = np.ascontiguousarray(np.asarray(rgb))
+    boxes = _ocr_detect_once(full, ocr, int(config.get("det_max_dim", 1600)))
+    res = _finalize_capture(
+        boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
+    )
+    h, w = full.shape[:2]
+    unresolved, bare = _ruler_retry_targets(res, w, h, int(config.get("retry_crop_size", 640)))
+    local_boxes = []
+    if unresolved or not any(m.scope == "viewport" for m in res.measurements):
+        known = [b for b in boxes if b not in unresolved and b not in bare]
+        local_boxes = _ocr_local_retry(full, cursor_x, cursor_y, config, ocr, known)
+        mode = f"{OCR_MODE_DETECT_ONCE}+local_retry"
+    elif bare:
+        local_boxes = _read_extended_rulers(full, bare, ocr)
+        if local_boxes is not None:
+            mode = f"{OCR_MODE_DETECT_ONCE}+line_reread"
+    if local_boxes:
         res = _finalize_capture(
-            boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
+            boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
+            include_preview,
         )
-        h, w = full.shape[:2]
-        unresolved, bare = _ruler_retry_targets(res, w, h, int(config.get("retry_crop_size", 640)))
-        local_boxes = []
-        if unresolved or not any(m.scope == "viewport" for m in res.measurements):
-            known = [b for b in boxes if b not in unresolved and b not in bare]
-            local_boxes = _ocr_local_retry(full, cursor_x, cursor_y, config, ocr, known)
-            mode = f"{OCR_MODE_DETECT_ONCE}+local_retry"
-        elif bare:
-            local_boxes = _read_extended_rulers(full, bare, ocr)
-            if local_boxes is not None:
-                mode = f"{OCR_MODE_DETECT_ONCE}+line_reread"
-        if local_boxes:
-            res = _finalize_capture(
-                boxes + local_boxes, monitor_img, cursor_x, cursor_y, monitor, config,
-                include_preview,
-            )
     res.ocr_mode = mode
     res.ocr_backend = getattr(ocr, "backend", "")
     res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return res
 
 
-def _analyze_legacy_passes(
-    monitor_img: Image.Image,
-    cursor_x: float,
-    cursor_y: float,
-    monitor: MonitorInfo,
-    config: dict[str, Any],
-    ocr: OcrEngine,
-    include_preview: bool,
-) -> CaptureResult:
-    """Original pipeline: local-crop + full-monitor OCR, plus a viewport pass if < 2 (Act) found."""
-    w, h = monitor_img.size
+@dataclass
+class ScreenGrab:
+    """The monitor under the cursor, grabbed before any Mammo Soon window is drawn over it."""
 
-    # Pass 1: Local high-res crop around cursor
-    local_boxes = _ocr_local_crop(monitor_img, cursor_x, cursor_y, config, ocr)
+    monitor: MonitorInfo
+    image: np.ndarray
+    cursor_x: float
+    cursor_y: float
+    capture_ms: float
 
-    # Pass 2: Full monitor pass downscaled to <= max_monitor_dim
-    max_dim = int(config.get("max_monitor_dim", 1600))
-    down = min(1.0, max_dim / max(w, h))
-    if down < 1.0:
-        mon_scaled = monitor_img.resize(
-            (max(1, int(w * down)), max(1, int(h * down))),
-            Image.Resampling.BILINEAR,
-        )
-    else:
-        down = 1.0
-        mon_scaled = monitor_img
-    mon_boxes = _transform_boxes(
-        ocr.detect_image(mon_scaled, source_pass="monitor"),
-        scale_x=1.0 / down,
-        scale_y=1.0 / down,
-        offset_x=0.0,
-        offset_y=0.0,
+
+def grab_monitor_at(mx: int, my: int) -> ScreenGrab:
+    """Grab the monitor containing physical (mx, my). Raises when no monitor is found."""
+    mon = find_monitor_for_point(mx, my, get_monitors())
+    if mon is None:
+        raise RuntimeError("No monitor detected")
+    t0 = time.perf_counter()
+    img = _grab_rgb({"left": mon.left, "top": mon.top, "width": mon.width, "height": mon.height})
+    return ScreenGrab(
+        monitor=mon,
+        image=img,
+        cursor_x=float(max(0, min(mon.width - 1, mx - mon.left))),
+        cursor_y=float(max(0, min(mon.height - 1, my - mon.top))),
+        capture_ms=(time.perf_counter() - t0) * 1000.0,
     )
 
-    all_boxes = local_boxes + mon_boxes
 
-    lat_match = parse_laterality_from_boxes(all_boxes, cursor_x, cursor_y, w, h)
-    side = lat_match.side
-    side_source = lat_match.source
-    if side is None:
-        side, side_source = resolve_zone_fallback(monitor, cursor_x, cursor_y, config)
-
-    measurements = parse_measurements_from_boxes(
-        all_boxes,
-        cursor_x,
-        cursor_y,
-        w,
-        h,
-        left_half_side=lat_match.left_half_side,
-        right_half_side=lat_match.right_half_side,
-        active_side=side,
-    )
-
-    # Pass 1b: If < 2 (Act) measurements found on a high-res monitor (e.g. 5MP),
-    # scan the cursor's entire 4-up viewport quadrant upscaled 1.35x so distant rulers aren't lost.
-    if sum(1 for c in measurements if c.is_act) < 2 and max(w, h) > max_dim:
-        qx0 = 0 if cursor_x < w / 2.0 else int(w // 2)
-        qx1 = int(w // 2) if cursor_x < w / 2.0 else w
-        qy0 = 0 if cursor_y < h / 2.0 else int(h // 2)
-        qy1 = int(h // 2) if cursor_y < h / 2.0 else h
-        quad_img = monitor_img.crop((qx0, qy0, qx1, qy1))
-        q_up = 1.35
-        quad_scaled = quad_img.resize(
-            (max(1, int(quad_img.width * q_up)), max(1, int(quad_img.height * q_up))),
-            Image.Resampling.BICUBIC,
+def analyze_grab(grab: ScreenGrab, config: dict[str, Any], include_preview: bool = False) -> CaptureResult:
+    """Run OCR analysis on a screen grab taken earlier with grab_monitor_at."""
+    try:
+        res = analyze_image_2pass(
+            grab.image, grab.cursor_x, grab.cursor_y, grab.monitor, config,
+            include_preview=include_preview,
         )
-        quad_boxes = _transform_boxes(
-            ocr.detect_image(quad_scaled, source_pass="viewport"),
-            scale_x=1.0 / q_up,
-            scale_y=1.0 / q_up,
-            offset_x=float(qx0),
-            offset_y=float(qy0),
-        )
-        all_boxes = all_boxes + quad_boxes
-
-    return _finalize_capture(
-        all_boxes, monitor_img, cursor_x, cursor_y, monitor, config, include_preview
-    )
+        res.capture_ms = grab.capture_ms
+        return res
+    except Exception as exc:
+        return CaptureResult(side=None, side_source="擷取失敗", error=str(exc))
 
 
 def analyze_at_cursor(
@@ -1622,27 +1556,12 @@ def analyze_at_cursor(
     config: dict[str, Any],
     include_preview: bool = False,
 ) -> CaptureResult:
-    """Capture the monitor under (mx, my) and run 2-pass OCR analysis."""
+    """Capture the monitor under (mx, my) and run OCR analysis."""
     try:
-        monitors = get_monitors()
-        mon = find_monitor_for_point(mx, my, monitors)
-        if mon is None:
-            return CaptureResult(side=None, side_source="找不到螢幕", error="No monitor detected")
-
-        t0 = time.perf_counter()
-        mon_img = _grab_rgb(
-            {"left": mon.left, "top": mon.top, "width": mon.width, "height": mon.height}
-        )
-        capture_ms = (time.perf_counter() - t0) * 1000.0
-        rel_x = float(max(0, min(mon.width - 1, mx - mon.left)))
-        rel_y = float(max(0, min(mon.height - 1, my - mon.top)))
-        res = analyze_image_2pass(
-            mon_img, rel_x, rel_y, mon, config, include_preview=include_preview
-        )
-        res.capture_ms = capture_ms
-        return res
+        grab = grab_monitor_at(mx, my)
     except Exception as exc:
         return CaptureResult(side=None, side_source="擷取失敗", error=str(exc))
+    return analyze_grab(grab, config, include_preview=include_preview)
 
 
 def ocr_region_snip(left: int, top: int, width: int, height: int) -> tuple[list[MeasurementCandidate], list[str]]:

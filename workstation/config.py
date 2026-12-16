@@ -31,6 +31,12 @@ THEME_CHOICES = [
     ("light", "淺色 (日間)"),
 ]
 
+TRANSPORT_CHOICES = [
+    ("serial_then_clipboard", "優先序列線（無連線自動剪貼簿）"),
+    ("serial", "僅使用序列線 (COM)"),
+    ("clipboard", "僅使用剪貼簿"),
+]
+
 UI_SCALE_CHOICES = [
     ("auto", "自動依螢幕 DPI"),
     ("100%", "100%"),
@@ -40,28 +46,18 @@ UI_SCALE_CHOICES = [
     ("200%", "200%"),
 ]
 
-OCR_MODE_CHOICES = [
-    ("detect_once", "快速 (偵測一次 + 原解析度辨識)"),
-    ("legacy_2pass", "舊版 (游標放大 + 全螢幕多次掃描)"),
-]
-
 DEFAULT_CONFIG: dict[str, Any] = {
     "hotkey": "Ctrl+S",
     "mouse_button": "none",
     "theme": "dark",
     "ui_scale": "auto",
-    # OCR pipeline: "detect_once" (fast) or "legacy_2pass" (original multi-pass)
-    "ocr_mode": "detect_once",
-    "pid_layout": "auto",
-    # detect_once: longest side of the downscaled image used to *find* text (recognition stays native)
+    "transport": "serial_then_clipboard",
+    "serial_port": "auto",
+    # Longest side of the downscaled image used to *find* text (recognition stays native)
     "det_max_dim": 1600,
     # Retry near the cursor for missing rulers or unresolved mm/cm lines.
     "retry_crop_size": 640,
     "retry_upscale": 1.5,
-    # legacy_2pass tuning
-    "local_crop_size": 960,
-    "upscale_local": 1.75,
-    "max_monitor_dim": 1600,
     "monitor_zones": {},
 }
 

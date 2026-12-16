@@ -14,6 +14,30 @@ $javac = Join-Path $JdkDir 'bin\javac.exe'
 $jarExe = Join-Path $JdkDir 'bin\jar.exe'
 
 if (-not (Test-Path -LiteralPath $javac)) {
+    $candidates = @()
+    if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
+    $candidates += (Get-ChildItem -Path 'C:\Users\*\Java\jdk*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $candidates += (Get-ChildItem -Path 'C:\Program Files\Java\jdk*', 'C:\Program Files (x86)\Java\jdk*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    foreach ($cand in $candidates) {
+        $jCand = Join-Path $cand 'bin\javac.exe'
+        $rCand = Join-Path $cand 'bin\jar.exe'
+        if ((Test-Path -LiteralPath $jCand) -and (Test-Path -LiteralPath $rCand)) {
+            $javac = $jCand
+            $jarExe = $rCand
+            break
+        }
+    }
+    if (-not (Test-Path -LiteralPath $javac)) {
+        $cmdJavac = Get-Command javac.exe -ErrorAction SilentlyContinue
+        $cmdJar = Get-Command jar.exe -ErrorAction SilentlyContinue
+        if ($cmdJavac -and $cmdJar) {
+            $javac = $cmdJavac.Source
+            $jarExe = $cmdJar.Source
+        }
+    }
+}
+
+if (-not (Test-Path -LiteralPath $javac)) {
     throw "找不到 javac.exe: $javac"
 }
 if (-not (Test-Path -LiteralPath $jarExe)) {
