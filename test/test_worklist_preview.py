@@ -2,6 +2,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import time
 
 import pytest
 import xlrd
@@ -196,3 +197,81 @@ def test_manual_decisions_survive_rematch_and_views():
 def test_nothing_checked_without_hits():
     sel = p.Selection(p.preview_sheet(sheet(), p.Rules(keywords=())))
     assert sel.counts()[0] == 0 and sel.chosen() == []
+
+
+# ------------------------------------------------------------- windows
+
+
+def wait(root, window):
+    deadline = time.monotonic() + 5
+    root.update()
+    while window.busy.active:
+        assert time.monotonic() < deadline
+        time.sleep(.005)
+        root.update()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
+def test_preview_window_confirm_and_cancel(tmp_path, monkeypatch):
+    from bridge import preview_window as ui
+    monkeypatch.setattr(p, "rules_path", lambda: tmp_path / "rules.json")
+    root = ui.tk.Tk()
+    root.withdraw()
+    got, cancelled = [], []
+    try:
+        w = ui.PreviewWindow(root, p.preview_sheet(sheet(), p.Rules(keywords=())), p.Rules(keywords=()),
+                             "", got.append, lambda: cancelled.append(True))
+        root.update()
+        assert str(w.confirm_btn.cget("state")) == "disabled"
+        w.toggle("3")
+        w.toggle("4")             # 4 is invalid
+        w.view.set("已勾選")
+        w.redraw()
+        assert w.tree.get_children() == ("3",)
+        assert w.summary.get() == "已選 1 張檢單、1 位病人；未選 3 張。"   # valid: lines 2, 3, 6, 10
+        assert str(w.confirm_btn.cget("state")) == "normal"
+        w.keywords.insert("1.0", "乳\n")
+        w.rematch()
+        assert p.load_rules(tmp_path / "rules.json")[0].keywords == ("乳",)
+        w.ok()   # line 2 hits 乳; line 3 kept by hand; line 6 has a conflict; line 10 has no 乳
+        assert [r.acc for r in got[0]] == ["MG-000001", "AG-000002"] and not cancelled
+        w2 = ui.PreviewWindow(root, p.preview_sheet(sheet(), p.Rules()), p.Rules(), "", got.append,
+                              lambda: cancelled.append(True))
+        w2.close()
+        assert cancelled == [True] and len(got) == 1
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
+def test_import_window_queries_only_checked_orders(tmp_path, monkeypatch):
+    from bridge import prior_review_window as rw
+    monkeypatch.setattr(p, "rules_path", lambda: tmp_path / "rules.json")
+    monkeypatch.setattr(rw.filedialog, "askopenfilename", lambda **kw: str(tmp_path / "list.xls"))
+    monkeypatch.setattr(rw.preview, "read_preview", lambda path, rules: p.preview_sheet(sheet(), rules))
+    started = []
+
+    def start(people, rows):
+        started.append((people, rows))
+        raise ValueError("PACS stub")
+
+    monkeypatch.setattr(rw.batch, "start", start)
+    root = rw.tk.Tk()
+    root.withdraw()
+    try:
+        w = rw.ImportWindow(root, lambda: None)
+        w.start()
+        wait(root, w)
+        w.preview_window.close()
+        assert not started and "PACS 未動作" in w.status.get()
+        assert str(w.start_btn.cget("state")) == "normal"
+        w.start()
+        wait(root, w)
+        w.preview_window.ok()
+        wait(root, w)
+        people, rows = started[0]
+        assert [r.acc for r in rows] == ["MG-000001", "MG-000006"]
+        assert people == [("0012345", "20261216"), ("0012349", "20261216")]
+        assert w.status.get() == "PACS stub"
+    finally:
+        root.destroy()
