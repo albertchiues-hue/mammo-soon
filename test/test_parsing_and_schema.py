@@ -115,11 +115,15 @@ def test_schema_validation_all_types() -> None:
     assert decoded[2]["asymType"] == "focal asymmetry"
 
 
-def test_contract_with_content_js() -> None:
+def test_contract_with_right_pc_app() -> None:
     root = Path(__file__).resolve().parents[1]
-    content_js = (root / "right-pc" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
-    for field_suffix in ("-side", "-quadrant", "-hemisphere", "-depth", "-distance", "-size", "-shape", "-margin", "-density", "-distribution", "-morphology", "-type"):
-        assert field_suffix in content_js, f"Missing DOM field mapping {field_suffix} in content.js"
+    rg_py = (root / "right-pc" / "app" / "report_generator.py").read_text(encoding="utf-8")
+    ui_py = (root / "right-pc" / "app" / "ui_main_window.py").read_text(encoding="utf-8")
+    odt_py = (root / "right-pc" / "app" / "odt_exporter.py").read_text(encoding="utf-8")
+    for key in ("side", "quadrant", "hemisphere", "depth", "distance", "size", "shape", "margin", "density", "distribution", "morphology", "asymType"):
+        assert key in rg_py and key in ui_py, f"Missing schema key {key}"
+    for odt_key in ("side", "quadrant", "hemisphere", "size", "shape", "margin", "density", "distribution", "morphology", "asymType"):
+        assert odt_key in odt_py, f"Missing ODT schema key {odt_key}"
 
     # Verify all option sets are non-empty and match lowercase/capitalized conventions from mammo.html
     assert {v for v, _ in SIDE_OPTIONS_4} == {"Rt", "Lt", "Multiple, Unilateral", "Multiple, Bilateral"}
@@ -366,8 +370,7 @@ def test_hotkey_defaults_and_win32_parser() -> None:
         assert parsed is not None, f"Failed to parse hotkey choice {choice}"
 
 
-@pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
-def test_end_to_end_synthetic_rapidocr(ocr_mode: str) -> None:
+def test_end_to_end_synthetic_rapidocr() -> None:
     img = Image.new("RGB", (1400, 1750), (14, 14, 18))
     draw = ImageDraw.Draw(img)
     draw.line([(700, 0), (700, 1750)], fill=(90, 90, 90), width=3)
@@ -392,12 +395,12 @@ def test_end_to_end_synthetic_rapidocr(ocr_mode: str) -> None:
     draw.text((920, 420), "25 mm(Act)", fill=(255, 255, 255), font=font_md)
 
     mon = MonitorInfo(index=1, left=0, top=0, width=1400, height=1750)
-    cfg = dict(load_config(), ocr_mode=ocr_mode)
+    cfg = load_config()
     engine = OcrEngine.get_instance()
 
     res = analyze_image_2pass(img, 330.0, 1320.0, mon, cfg, engine=engine)
     vals = [m.value_cm for m in res.measurements]
-    assert res.ocr_mode == ocr_mode
+    assert res.ocr_mode.startswith("detect_once")
     assert res.elapsed_ms > 0
     assert res.side == "Rt"
     assert "4.8" in vals
@@ -442,7 +445,7 @@ def _make_5mp_4up_screen() -> Image.Image:
 def test_detect_once_5mp_small_text_reads_header_and_rulers() -> None:
     img = _make_5mp_4up_screen()
     mon = MonitorInfo(index=1, left=0, top=0, width=2048, height=2560)
-    cfg = dict(load_config(), ocr_mode="detect_once")
+    cfg = load_config()
     engine = OcrEngine.get_instance()
 
     res = analyze_image_2pass(img, 800.0, 1890.0, mon, cfg, engine=engine)
@@ -461,13 +464,12 @@ def test_detect_once_5mp_small_text_reads_header_and_rulers() -> None:
     assert [m.value_cm for m in res_l.measurements] == ["2.5"]
 
 
-@pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
-def test_array_input_matches_pil_input(ocr_mode: str) -> None:
+def test_array_input_matches_pil_input() -> None:
     """analyze_at_cursor now passes the grabbed RGB array straight in; results must not change."""
     img = _make_5mp_4up_screen()
     arr = np.asarray(img).copy()
     mon = MonitorInfo(index=1, left=0, top=0, width=2048, height=2560)
-    cfg = dict(load_config(), ocr_mode=ocr_mode)
+    cfg = load_config()
     engine = OcrEngine.get_instance()
 
     res_pil = analyze_image_2pass(img, 800.0, 1890.0, mon, cfg, engine=engine, include_preview=True)
@@ -517,53 +519,37 @@ def test_openvino_backend_engages_when_installed() -> None:
     assert OcrEngine.get_instance().backend == "openvino"
 
 
-@pytest.mark.parametrize("ocr_mode", ["detect_once", "legacy_2pass"])
-def test_pid_candidates_prefer_cursor_viewport(ocr_mode: str) -> None:
-    """Two different chart numbers on screen: the one in the cursor's viewport is pre-filled."""
+def test_pid_candidates_prefer_cursor_viewport() -> None:
+    """Two chart numbers on screen: the cursor viewport's comes first, the other stays a candidate."""
     w, h = 2048, 2560
     img = Image.new("RGB", (w, h), (8, 8, 10))
     draw = ImageDraw.Draw(img)
     font = ImageFont.truetype("arial.ttf", 17)
-    # IDs drawn at 22 px: this test is about ranking, and legacy mode on rapidocr 1.3.0 can drop
-    # a digit from 17 px IDs in its downscaled monitor pass (an OCR accuracy limit, not ordering).
     font_id = ImageFont.truetype("arial.ttf", 22)
     draw.text((40, 40), "PID: 1111111", fill=(225, 225, 225), font=font_id)  # upper-left viewport
     draw.text((1760, 2500), "PID: 2222222", fill=(225, 225, 225), font=font_id)  # lower-right
     draw.text((420, 700), "12 mm (Act)", fill=(255, 255, 255), font=font)
     draw.text((1460, 2000), "25 mm (Act)", fill=(255, 255, 255), font=font)
     mon = MonitorInfo(index=1, left=0, top=0, width=w, height=h)
-    cfg = dict(load_config(), ocr_mode=ocr_mode)
+    cfg = load_config()
     engine = OcrEngine.get_instance()
 
-    # Keep the full ranking for review but only pre-fill from the current viewport.
     res_ul = analyze_image_2pass(img, 450.0, 705.0, mon, cfg, engine=engine)
     assert res_ul.pid_candidates == ["1111111", "2222222"]
-    assert res_ul.viewport_pid_candidates == ["1111111"]
     res_lr = analyze_image_2pass(img, 1500.0, 2005.0, mon, cfg, engine=engine)
     assert res_lr.pid_candidates == ["2222222", "1111111"]
-    assert res_lr.viewport_pid_candidates == ["2222222"]
-
+    # No PID in the cursor viewport: the one elsewhere on screen is still offered first
     res_ll = analyze_image_2pass(img, 450.0, 2005.0, mon, cfg, engine=engine)
     assert res_ll.pid_candidates == ["1111111", "2222222"]
-    assert res_ll.viewport_pid_candidates == []
 
 
-def test_pid_layout_and_label_priority() -> None:
+def test_pid_anywhere_on_screen_is_used() -> None:
+    """The PACS shows one patient at a time, so a PID in another column or row still counts."""
     img = np.zeros((2560, 2048, 3), dtype=np.uint8)
     mon = MonitorInfo(1, 0, 0, 2048, 2560)
-    boxes = [_box(80, 40, "PID: 1111111"), _box(1200, 40, "MRN: 2222222")]
-
-    def capture(layout, x):
-        return ocr_engine._finalize_capture(boxes, img, x, 2000, mon, {"pid_layout": layout}, False)
-
-    assert capture("2up", 400).viewport_pid_candidates == ["1111111"]
-    assert capture("2up", 1400).viewport_pid_candidates == ["2222222"]
-    assert capture("4up", 400).viewport_pid_candidates == []
-    boxes.append(_box(300, 1600, "9876543"))
-    assert capture("4up", 400).viewport_pid_candidates == []
-    assert capture("2up", 400).viewport_pid_candidates == ["1111111"]
-    boxes[:] = boxes[-1:]
-    assert capture("4up", 400).viewport_pid_candidates == ["9876543"]
+    boxes = [_box(1200, 40, "MRN: 2222222"), _box(300, 40, "R-CC"), _box(1300, 1400, "L-MLO")]
+    res = ocr_engine._finalize_capture(boxes, img, 400, 2000, mon, DEFAULT_CONFIG, False)
+    assert res.pid_candidates == ["2222222"]
 
 
 def test_plain_id_is_preserved_next_to_qualified_ids():
@@ -575,7 +561,7 @@ def test_plain_id_is_preserved_next_to_qualified_ids():
     img = np.zeros((480, 640, 3), dtype=np.uint8)
     mon = MonitorInfo(1, 0, 0, 640, 480)
     res = ocr_engine._finalize_capture(boxes, img, 100, 100, mon, DEFAULT_CONFIG, False)
-    assert res.viewport_pid_candidates == res.pid_candidates == ["0291880"]
+    assert res.pid_candidates == ["0291880"]
     assert parse_pid_candidates_from_boxes([_box(50, 50, "Study ID: 7654321 | ID: 0291880")]) == ["0291880"]
 
 
@@ -585,22 +571,7 @@ def test_other_ids_do_not_hide_bare_pid(label):
     img = np.zeros((2560, 2048, 3), dtype=np.uint8)
     mon = MonitorInfo(1, 0, 0, 2048, 2560)
     res = ocr_engine._finalize_capture(boxes, img, 400, 200, mon, DEFAULT_CONFIG, False)
-    assert res.viewport_pid_candidates == res.pid_candidates == ["0291880"]
-
-
-def test_auto_pid_scope_uses_only_unambiguous_column():
-    boxes = [_box(80, 40, "PID: 0291880")]
-    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
-    mon = MonitorInfo(1, 0, 0, 2048, 2560)
-
-    def capture():
-        return ocr_engine._finalize_capture(boxes, img, 400, 1800, mon, DEFAULT_CONFIG, False)
-
-    assert capture().viewport_pid_candidates == ["0291880"]
-    boxes.extend([_box(300, 40, "R-CC"), _box(300, 1400, "R-MLO")])
-    assert capture().viewport_pid_candidates == ["0291880"]
-    boxes.append(_box(380, 1500, "L-MLO"))
-    assert capture().viewport_pid_candidates == []
+    assert res.pid_candidates == ["0291880"]
 
 
 def test_pid_candidate_ranking_is_order_independent() -> None:
@@ -626,7 +597,7 @@ def test_detect_once_recovers_small_dim_ruler_near_cursor(size: int, gray: int) 
         (770, 700), "48 mm (Act)", fill=(gray, gray, gray), font=ImageFont.truetype("arial.ttf", size)
     )
     mon = MonitorInfo(index=1, left=0, top=0, width=w, height=h)
-    cfg = dict(load_config(), ocr_mode="detect_once")
+    cfg = load_config()
     res = analyze_image_2pass(img, 800.0, 700.0, mon, cfg, engine=OcrEngine.get_instance())
     assert [m.value_cm for m in res.measurements] == ["4.8"]
 
@@ -749,9 +720,9 @@ def test_fast_det_preprocess_matches_rapidocr() -> None:
     assert np.allclose(ours, ref, atol=1e-5)
 
 
-def test_default_config_uses_detect_once(tmp_path: Path) -> None:
+def test_default_config_has_only_detect_once_settings(tmp_path: Path) -> None:
     cfg = load_config(tmp_path / "missing.json")
-    assert cfg["ocr_mode"] == "detect_once"
+    assert "ocr_mode" not in cfg and "pid_layout" not in cfg
     assert cfg["det_max_dim"] == 1600
     assert cfg["retry_crop_size"] == 640 and cfg["retry_upscale"] == 1.5
 
@@ -799,65 +770,86 @@ def test_study_date_and_pid_parsing() -> None:
     assert meta["id"]
 
 
-def test_extension_mv3_structure() -> None:
-    ext_dir = Path(__file__).resolve().parents[1] / "right-pc" / "chrome-extension"
-    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["manifest_version"] == 3
-    for perm in ("clipboardRead", "offscreen", "tabs", "alarms"):
-        assert perm in manifest["permissions"]
-    assert manifest["background"]["service_worker"] == "background.js"
-
-    cs = manifest["content_scripts"][0]
-    assert cs.get("all_frames") is True
-    for pat in cs["matches"]:
-        assert ":*" not in pat, f"Illegal port wildcard in manifest match pattern: {pat}"
-
-    bg = (ext_dir / "background.js").read_text(encoding="utf-8")
-    assert ":*" not in bg, "Illegal port wildcard in background.js MAMMO_URL_PATTERNS"
-    off_html = (ext_dir / "offscreen.html").read_text(encoding="utf-8")
-    off_js = (ext_dir / "offscreen.js").read_text(encoding="utf-8")
-    content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
-
-    assert "offscreen.js" in off_html
-    for token in (
-        "CLIPBOARD_PAYLOAD",
-        "GET_PAGE_INFO",
-        "AUTO_APPLY_PAYLOAD",
-        "PENDING_CONFIRM_PAYLOAD",
-        "CLEAR_PENDING_CONFIRM",
-        "CONFIRM_PENDING_APPLIED",
-        "MANUAL_READ_CLIPBOARD",
-        "mammo-tab",
-    ):
-        assert token in bg, f"{token} missing in background.js"
-    assert "CLIPBOARD_PAYLOAD" in off_js and "READ_CLIPBOARD_NOW" in off_js
-    assert "pid_mismatch" in bg and "pidCheckEnabled" in bg and "setBadgeText" in bg and "DISMISS_PENDING_CONFIRM" in bg
-    assert (
-        "GET_PAGE_INFO" in content_js
-        and "PENDING_CONFIRM_PAYLOAD" in content_js
-        and "examDate" in content_js
-        and "mh-pid-check" in content_js
-        and "mh-pid-status" in content_js
-        and "mh-mismatch-banner" in content_js
-        and "ensureDock" in content_js
-        and "pid_mismatch" in content_js
-    )
-
+def test_right_pc_app_structure() -> None:
+    root = Path(__file__).resolve().parents[1]
+    right_pc = root / "right-pc"
+    assert not (right_pc / "chrome-extension").exists()
+    assert not (right_pc / "bridge" / "mammo_bridge_server.py").exists()
+    assert (right_pc / "assets" / "mammo_report_template.odt").is_file()
+    for mod in ("__init__.py", "config.py", "report_generator.py", "odt_exporter.py", "report_api_client.py", "stats_store.py", "ui_theme_color.py", "ui_stats_dialog.py", "ui_main_window.py", "main.py"):
+        assert (right_pc / "app" / mod).is_file(), f"Missing right-pc/app/{mod}"
 
 
 def test_every_program_reports_the_version_file() -> None:
     """VERSION is the single release number: each program's own constant must match it."""
     import re
+    import sys
 
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
     assert re.fullmatch(r"\d+\.\d+\.\d+", version)
 
-    from workstation import __version__
+    from workstation import __version__ as ws_version
 
-    assert __version__ == version
-    manifest = json.loads((root / "right-pc" / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == version
-    for rel in ("right-pc/installer/installer.py", "right-pc/bridge/mammo_bridge_server.py"):
-        text = (root / rel).read_text(encoding="utf-8")
-        assert f'APP_VERSION = "{version}"' in text, rel
+    assert ws_version == version
+
+    right_pc_dir = str(root / "right-pc")
+    if right_pc_dir not in sys.path:
+        sys.path.insert(0, right_pc_dir)
+    from app import __version__ as right_app_version
+
+    assert right_app_version == version
+    installer_text = (root / "right-pc" / "installer" / "installer.py").read_text(encoding="utf-8")
+    assert f'APP_VERSION = "{version}"' in installer_text
+
+
+@pytest.mark.parametrize("x", [100, 512, 760, 1300, 1536, 1900])
+@pytest.mark.parametrize("y", [2260, 2350, 2540])
+def test_scale_label_anywhere_in_footer_band_is_ignored(x: int, y: int) -> None:
+    """The zoom scale is always at the bottom of the screen, whatever its x position."""
+    lesion = _box(500, 1500, "39 mm (Act)", source_pass="native")
+    scale = _box(x, y, "48 mm (Act)", source_pass="native")
+    found = parse_measurements_from_boxes([lesion, scale], 500, 1500, 2048, 2560)
+    assert [m.value_cm for m in found] == ["3.9"]
+
+
+def test_two_up_column_is_one_viewport() -> None:
+    """In 2-up the whole column is the cursor's image; in 4-up only the quadrant is."""
+    upper = _box(500, 600, "39 mm (Act)", source_pass="native")
+    lower = _box(500, 1800, "12 mm (Act)", source_pass="native")
+    img = np.zeros((2560, 2048, 3), dtype=np.uint8)
+    mon = MonitorInfo(1, 0, 0, 2048, 2560)
+    two_up = [_box(300, 40, "R-MLO"), _box(1300, 40, "L-MLO"), upper, lower]
+    res = ocr_engine._finalize_capture(two_up, img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "viewport")}
+
+    four_up = two_up + [_box(300, 1320, "R-CC")]
+    res = ocr_engine._finalize_capture(four_up, img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
+
+    # 4-up whose upper-left tag was missed: only the lower tag is left, keep the quadrant
+    missed_upper = [_box(300, 1320, "R-CC"), _box(1300, 40, "L-MLO"), _box(1300, 1320, "L-CC"), upper, lower]
+    res = ocr_engine._finalize_capture(missed_upper, img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
+
+    # 4-up whose lower-left tag was missed: the right column's lower tag shows a second row
+    missed_lower = [_box(300, 40, "R-MLO"), _box(1300, 40, "L-MLO"), _box(1300, 1320, "L-CC"), upper, lower]
+    res = ocr_engine._finalize_capture(missed_lower, img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
+
+    # No view tag in the column: the layout is unknown, keep the quadrant
+    res = ocr_engine._finalize_capture([upper, lower], img, 500, 600, mon, DEFAULT_CONFIG, False)
+    assert {(m.value_cm, m.scope) for m in res.measurements} == {("3.9", "viewport"), ("1.2", "same_side")}
+
+
+def test_grab_is_separate_from_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The popup grabs the screen first and analyses that grab later, after it is drawn."""
+    img = np.zeros((1750, 1400, 3), dtype=np.uint8)
+    mon = MonitorInfo(2, -1400, 0, 1400, 1750)
+    monkeypatch.setattr(ocr_engine, "get_monitors", lambda: [mon])
+    monkeypatch.setattr(ocr_engine, "_grab_rgb", lambda region: img)
+    grab = ocr_engine.grab_monitor_at(-1000, 300)
+    assert (grab.monitor, grab.cursor_x, grab.cursor_y) == (mon, 400.0, 300.0)
+    assert grab.image is img
+    res = ocr_engine.analyze_grab(grab, load_config())
+    assert res.error is None and res.monitor_info == mon

@@ -2,7 +2,8 @@
 # then puts the installers in 安裝檔\workstation\ and 安裝檔\右邊電腦用\, replacing older versions there.
 #
 # The version comes only from the VERSION file at the repo root. Every program's own version
-# constant must match it, and a version that already has a dist\v<VERSION> folder or an existing git tag is refused: one version number always means one build.
+# constant must match it, and a version that already has a dist\v<VERSION> folder or a git tag
+# on another commit is refused: one version number always means one build.
 #
 # To release: bump VERSION and the constants listed in $VersionSources, commit, then run
 #   powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1
@@ -17,9 +18,8 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
 # 1. Every program reports the same version
 $VersionSources = @(
     @{ Path = 'workstation\__init__.py'; Pattern = '__version__\s*=\s*"([^"]+)"' },
-    @{ Path = 'right-pc\installer\installer.py'; Pattern = '(?m)^APP_VERSION\s*=\s*"([^"]+)"' },
-    @{ Path = 'right-pc\bridge\mammo_bridge_server.py'; Pattern = '(?m)^APP_VERSION\s*=\s*"([^"]+)"' },
-    @{ Path = 'right-pc\chrome-extension\manifest.json'; Pattern = '"version"\s*:\s*"([^"]+)"' }
+    @{ Path = 'right-pc\app\__init__.py'; Pattern = '__version__\s*=\s*"([^"]+)"' },
+    @{ Path = 'right-pc\installer\installer.py'; Pattern = '(?m)^APP_VERSION\s*=\s*"([^"]+)"' }
 )
 foreach ($src in $VersionSources) {
     $text = Get-Content -LiteralPath (Join-Path $RootDir $src.Path) -Raw -Encoding UTF8
@@ -35,11 +35,23 @@ $OutDir = Join-Path $RootDir "dist\v$Version"
 if (Test-Path -LiteralPath $OutDir) {
     throw "dist\v$Version already exists. Bump VERSION instead of rebuilding the same version."
 }
-$Commit = (& git -C $RootDir rev-parse HEAD).Trim()
-$Dirty = [bool](& git -C $RootDir status --porcelain --untracked-files=no)
-$TagCommit = & git -C $RootDir rev-parse -q --verify "refs/tags/v$Version^{commit}" 2>$null
-if ($TagCommit) {
-    throw "Tag v$Version already exists ($TagCommit). Do not rebuild a published version."
+$GitExe = (Get-Command git -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $GitExe) {
+    foreach ($cand in @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'),
+        'C:\Program Files\Git\cmd\git.exe',
+        'C:\Program Files (x86)\Git\cmd\git.exe'
+    )) {
+        if (Test-Path -LiteralPath $cand) { $GitExe = $cand; break }
+    }
+}
+if (-not $GitExe) { throw 'git.exe not found' }
+
+$Commit = (& $GitExe -C $RootDir rev-parse HEAD).Trim()
+$Dirty = [bool](& $GitExe -C $RootDir status --porcelain --untracked-files=no)
+$TagCommit = & $GitExe -C $RootDir rev-parse -q --verify "refs/tags/v$Version^{commit}" 2>$null
+if ($TagCommit -and $TagCommit.Trim() -ne $Commit) {
+    throw "Tag v$Version already points at another commit ($TagCommit). Bump VERSION."
 }
 
 # 3. Windows version resources, so the exe's Properties > Details tab shows the version
@@ -68,7 +80,7 @@ VSVersionInfo(
     return $path
 }
 $WsVersion = New-VersionFile 'MammoSoon' "Mammo Soon Workstation v$Version" 'MammoSoon.exe'
-$BridgeVersion = New-VersionFile 'MammoRisBridge' "Mammo Soon RIS Bridge v$Version" 'MammoRisBridge.exe'
+$BridgeVersion = New-VersionFile 'MammoSoonRight' "Mammo Soon Right-PC v$Version" 'MammoSoonRight.exe'
 $SetupVersion = New-VersionFile 'MammoSoon-RightPC-Setup' "Mammo Soon Right-PC Setup v$Version" "MammoSoon-RightPC-Setup-v$Version.exe"
 
 New-Item -ItemType Directory -Path $OutDir | Out-Null

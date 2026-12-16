@@ -107,29 +107,11 @@ def test_failure_and_temporary_files(tmp_path, monkeypatch):
     assert len(list(tmp_path.iterdir())) == 1
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows tray")
-def test_startup_and_standalone(tmp_path, monkeypatch):
-    from bridge import mammo_bridge_server as server, prior_window
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "machine"))
-    s.configure(tmp_path)
-    s.publish(tmp_path, s.Snapshot(CASE), FOUND)
-    tray = server.Win32TrayApp(None)
-    tray.refresh_priors()
-    for _ in range(100):
-        if tray._prior_status != "載入中":
-            break
-        time.sleep(.02)
-    assert tray._prior_status == "索引 1 筆"
-    calls = []
-    monkeypatch.setattr(prior_window, "main", lambda: calls.append(True))
-    monkeypatch.setattr(server, "acquire_single_instance_mutex", lambda: pytest.fail("bridge started"))
-    assert server.main(["--prior-sync"]) == 0 and calls == [True]
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="Tk on Windows")
 def test_hidden_window_folder_setting(tmp_path, monkeypatch):
     """The one screen connects to the remembered folder; 停用同步 forgets it
     and closes the totals window, but not while it is still reading."""
+    import gc
     from bridge import prior_window as ui
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     told = []
@@ -150,6 +132,8 @@ def test_hidden_window_folder_setting(tmp_path, monkeypatch):
         assert window.folder is None and "選擇資料夾" in window.review.status.get()
         for widget in root.winfo_children():
             widget.destroy()
+        window = None
+        gc.collect()      # on the Tk thread, not in the totals window's worker below
         s.configure(nas)
         window = ui.PriorWindow(root)
         wait(window)
@@ -157,8 +141,11 @@ def test_hidden_window_folder_setting(tmp_path, monkeypatch):
         assert window.review.folder == nas
         window.track()                                # totals read this folder
         stats = window.progress
+        deadline = time.monotonic() + 5
         while stats.busy.active:
+            assert time.monotonic() < deadline
             root.update()
+            time.sleep(.005)
         stats.busy.active = True                      # still reading: keep the folder
         window.disable()
         assert told and window.folder == nas and stats.win.winfo_exists()
@@ -173,6 +160,5 @@ def test_hidden_window_folder_setting(tmp_path, monkeypatch):
         # the Tk thread: if the collector runs later in another thread (e.g. the
         # bridge HTTP server in test_ris_inject), Variable.__del__ calls into Tcl
         # from that thread and can stall it.
-        window = None
-        import gc
+        window = stats = None
         gc.collect()

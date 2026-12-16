@@ -129,7 +129,7 @@ class PriorWindow:
 
 
 def main():
-    """MammoSoon-Priors.exe and the RIS bridge's --prior-sync open the same window."""
+    """MammoSoon-Priors.exe: the same window for typists and physicians."""
     root = tk.Tk()
     PriorWindow(root)
     root.mainloop()

@@ -1,6 +1,6 @@
 # Mammo Soon（乳攝結構化報告雙機輔助工具）
 
-專為 **右邊聯網報告電腦（Microsoft Edge）+ Wormhole Switch + 左邊離線 5MP Workstation（2-port / 4-port 閱片）** 設計，並完全對應院內乳攝報告頁 `mammo.html` 的 4 種病灶（Mass、Calcifications、Asymmetry、Architectural Distortion）。
+專為 **右邊聯網報告電腦（原生彩色 Rad Soon 桌面 App `MammoSoonRight.exe`）+ Wormhole Switch + 左邊離線 5MP Workstation（2-port / 4-port 閱片）** 設計，完全取代舊版 Edge 擴充功能，並與院內乳攝結構化報告伺服器（`report_api.php` / `mammo_docx/`）及 Java RIS 報告系統整合。
 
 ---
 
@@ -10,19 +10,20 @@
 
 - `安裝檔\workstation\MammoSoon-Workstation-v<版本>.zip`（解壓後為 `MammoSoon\`）：**左邊離線 Workstation 專用免安裝執行包**（內含 Python + RapidOCR 離線模型，直接複製整包過去即可執行，不需網路）。
 - `安裝檔\Check-MammoOCR.cmd`：離線比較目前 OCR 引擎和 ONNX Runtime。工作站 ZIP 內也有同一份測試檔，解壓後雙擊 `MammoSoon.exe` 旁的測試檔即可。它使用 1400 × 1750 合成圖，包含底部刻度和影像內同為 20 mm 的量測，不截取螢幕。實際 5MP 耗時請用設定中的截圖測試。
-- `安裝檔\右邊電腦用\MammoSoon-RightPC-Setup-v<版本>.exe`：**右邊報告電腦一鍵安裝程式**（內附 `RisBridgeAgent.jar` Java 1.4.2 橋接模組、`MammoRisBridge.exe` 本機橋接服務與最新版 Edge 擴充功能）。
-- `right-pc\chrome-extension\`：右邊報告電腦的 **Edge / Chrome 擴充功能（MV3 全自動寫入＋多分頁病歷號防呆＋RIS 自動注入版）**。
-- `right-pc\bridge\` & `right-pc\ris_bridge\` & `right-pc\installer\`：右邊報告電腦的本地 RIS 橋接服務、Java 1.4.2 `RisBridgeAgent` 與 GUI 安裝程式原始碼（編譯腳本：`right-pc\Build-RightPcInstaller.ps1`）。
-- `right-pc\mammo_bridge_v1.ahk` / `right-pc\mammo_bridge_v2.ahk`：（選用備援）AutoHotkey 剪貼簿提示與 `F8` 快速切窗貼上腳本；使用全自動擴充功能時**無需執行 AHK**。
+- `安裝檔\右邊電腦用\MammoSoon-RightPC-Setup-v<版本>.exe`：**右邊報告電腦一鍵安裝程式**（內附 `RisBridgeAgent.jar` Java 1.4.2 橋接模組與原生桌面 App `MammoSoonRight.exe`，升級安裝時會自動清理舊版 Edge 擴充功能與 Native Messaging 登錄檔）。
+- `right-pc\app\`：右邊報告電腦的 **原生彩色 Rad Soon PySide6 桌面 App**（監聽剪貼簿 `MAMMO_HELPER_V1:`、向 RIS 讀取完整 9 項病人資料、生成與 `mammo.html` 100% 相同句型與 ODT 檔案、上傳至 `report_api.php` 的 `mammo_docx/` / `mammo_json/`、提供「另存 ODT」與依病歷號去重之統計查詢）。
+- `right-pc\assets\mammo_report_template.odt`：與院內 `mammo.html` 一致之 ODT 報告範本。
+- `right-pc\bridge\` & `right-pc\ris_bridge\` & `right-pc\installer\`：右邊報告電腦的 Java 1.4.2 `RisBridgeAgent`、RIS 寫入與病人資料讀取模組及 GUI 安裝程式原始碼（編譯腳本：`right-pc\Build-RightPcInstaller.ps1`）。
+- `right-pc\mammo_bridge_v1.ahk` / `right-pc\mammo_bridge_v2.ahk`：（選用備援）AutoHotkey 剪貼簿提示與 `F8` 快速切窗貼上腳本；使用右側原生 App 時**無需執行 AHK**。
 - `workstation\`：左邊離線工作站 Python 原始碼與離線打包腳本。
 
 ---
 
 ## 版本號
 
-- 版本號只有一個來源：根目錄的 `VERSION` 檔。工作站、右側安裝程式、RIS 橋接與 Edge 擴充功能的版本常數都必須與它相同（測試會檢查）。
-- 程式裡看版本：工作站系統匣右鍵選單第一行與滑鼠提示、設定視窗標題；右側安裝程式視窗標題；RIS 橋接系統匣選單；Edge 擴充功能頁；任一 exe 右鍵 → 內容 → 詳細資料。
-- 發行：改 `VERSION` 與各版本常數、commit 後執行 `powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1`。已經有 `dist\v<版本>` 或已有同名 tag 時會拒絕打包，**同一個版本號只會有一份檔案**；程式有任何改動就要升版本號。
+- 版本號只有一個來源：根目錄的 `VERSION` 檔。工作站、右側桌面 App 與右側安裝程式的版本常數都必須與它相同（測試會檢查）。
+- 程式裡看版本：工作站系統匣右鍵選單第一行與滑鼠提示、設定視窗標題；右側桌面 App 系統匣選單、視窗標題列徽章；右側安裝程式視窗標題；任一 exe 右鍵 → 內容 → 詳細資料。
+- 發行：改 `VERSION` 與各版本常數、commit 後執行 `powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1`。已經有 `dist\v<版本>` 或同名 tag 指向別的 commit 時會拒絕打包，**同一個版本號只會有一份檔案**；程式有任何改動就要升版本號。
 
 ---
 
@@ -44,16 +45,20 @@
 
 ---
 
-## 三、右邊聯網報告電腦安裝步驟（一鍵安裝程式＋Microsoft Edge）
+## 三、右邊聯網報告電腦安裝與工作流程（`MammoSoonRight.exe` 原生 App）
 
 1. **執行右邊電腦一鍵安裝程式（含自帶 Java RIS 橋接）**：
    - 在右邊報告電腦執行 `安裝檔\右邊電腦用\MammoSoon-RightPC-Setup-v<版本>.exe`（若 Java 報告系統正在執行中，安裝完成後請重新啟動一次 RIS）。
-   - 安裝程式會自動將內附的 `RisBridgeAgent.jar` 安裝至 `C:\Program Files (x86)\Java\j2re1.4.2_19`（不影響 `jre6`），註冊 Edge/Chrome Native Messaging 自動喚醒並常駐 `MammoRisBridge.exe`。
+   - 安裝程式會自動安裝 `MammoSoonRight.exe` 並將內附的 `RisBridgeAgent.jar`（v7）安裝至 `C:\Program Files (x86)\Java\j2re1.4.2_19`（不影響 `jre6`），無須再於 Edge 安裝或更新任何擴充功能。
    - 若本機同時安裝有 **Rad Soon** 或 **PACS-RIS Guard**，會透過版本檢查與 `risbridge_users` 標記安全共用 `RisBridgeAgent.jar`。
-2. **載入 Edge 擴充功能（首次或更新時執行）**：
-   - 安裝完成後點擊精靈左下角 **「複製擴充功能路徑並開啟 Edge」**（或手動開啟 `edge://extensions/`）。
-   - 開啟 **「開發人員模式（Developer mode）」** → **「載入解壓縮（Load unpacked）」** → 貼上安裝程式複製的擴充功能資料夾路徑（預設為 `%LOCALAPPDATA%\MammoSoonRisBridge\chrome-extension`）。
-   - 開啟 `http://xray1101.pohai.org.tw/report/mammo.html?...` 後，右下角面板會顯示 **`自動監聽寫入中`** 與即時 **`RIS 病歷號比對狀態`**。
+
+2. **自動抓取 RIS 完整病人資料與防呆核對**：
+   - 左側工作站送出病灶後，`MammoSoonRight.exe` 會自動偵測剪貼簿並跳出結構化報告視窗，同步透過 `RisBridgeAgent`（v7）直接從 RIS 讀取 **病歷號、檢查單號、姓名、身分證字號、生日、攝影日期、醫令代碼、報告醫師**（含 `HMAMM041A21001` 自動清空醫院名稱規則），並與左側 PACS 病歷號交叉核對；不符時立即顯示紅色攔截條。
+
+3. **ODT 輸出、上傳 `mammo_docx/` 與統計計數**：
+   - **「另存 ODT」**：可隨時於本機指定位置另存 `.odt` 檢視排版（`MMReport_{病歷號}_{攝影日期}.odt`），不影響伺服器統計。
+   - **「儲存上傳並注入 RIS」**：複製英文報告至剪貼簿、生成 `.odt` 並上傳至 `http://xray1101.pohai.org.tw/report/report_api.php`（`examname="mammo"`，存於 `mammo_docx/` 與 `mammo_json/`），同時自動注入 Java RIS `Exam` 欄。
+   - **依病人去重計數與統計查詢**：標題列即時顯示 `今日已儲存：X 人（本次：Y 人）`，同一位病人多病灶或重複修改僅計為 1 人；點擊即可查詢任意區間的總人數、異常人數與陽性率（資料存於 `%LOCALAPPDATA%\MammoSoon\mammo_stats.db`，不含姓名／身分證／生日等個資）。
 
 ---
 
@@ -77,37 +82,28 @@
 
 ### 共用資料夾與報告端
 
-1. 打字員端雙擊 `MammoSoon-Priors.exe`。醫師端可使用相同的獨立版，或在新版右側 Mammo Soon RIS Bridge 系統匣按右鍵，選「舊片同步」，開啟的是同一個畫面。兩端分別按「選擇資料夾」，選同一處。只會在目前 Windows 使用者的本機設定記住路徑。「停用同步」會清除此設定，共用檔案保留。
-2. 報告端啟動時在背景讀取索引，系統匣顯示上次掃描筆數。載入個案時會重查資料夾，僅讀取該次最新一版。未設定、讀取失敗或查不到同步紀錄都不能視為已查無舊片。資料供醫師人工覆核，不會自動套用。
+1. 打字員端與醫師端都雙擊 `MammoSoon-Priors.exe`。兩端分別按「選擇資料夾」，選同一處。只會在目前 Windows 使用者的本機設定記住路徑。「停用同步」會清除此設定，共用檔案保留。
+2. 右側報告程式（`MammoSoonRight.exe`）目前不讀取舊片同步資料。醫師查看進度用 `MammoSoon-Priors.exe` 的「進度與月統計」。未設定、讀取失敗或查不到同步紀錄都不能視為已查無舊片。
 3. 更正已完成的個案時，在匯入該名單的電腦選取該筆，修改後按 Enter。每次修改將新版本寫入同一資料夾內的暫存檔，完成後更名，不覆蓋既有版本。若有人先發布，請重新整理、核對後再修改。連線中斷時先確認最新版本再重試。請使用支援同目錄更名且拒絕覆蓋既有檔名的共用檔案系統，不適用延後合併變更的雲端同步資料夾。
 
 共用檔使用病歷號與本次檢查單號的 SHA-256 雜湊值比對。檔案含版本、日期、來源、查詢與報告狀態、分級、腫塊位置、手術側別、首次審核人與時間，不含原始病歷號、檢單號、病人姓名、影像或報告文字。**雜湊沒有加密資料，也無法防止具寫入權限的人變更內容。** 正式使用前須依院內規範設定存取權、傳輸與儲存保護、保留期限及備份，包含所有歷史版本。不要把共用資料夾放進程式碼儲存庫。
 
-開發時可用 `.venv\Scripts\python.exe right-pc\prior_app.py` 執行。建置環境需有 xlrd、PyInstaller。使用 `.\right-pc\Build-Priors.ps1` 自動編譯並包入 PacsBatch，輸出於 `build\priors\preview\MammoSoon-Priors.exe`。新版報告端也支援 `MammoRisBridge.exe --prior-sync` 單獨開啟此視窗。
+開發時可用 `.venv\Scripts\python.exe right-pc\prior_app.py` 執行。建置環境需有 xlrd、PyInstaller。使用 `.\right-pc\Build-Priors.ps1` 自動編譯並包入 PacsBatch，輸出於 `build\priors\preview\MammoSoon-Priors.exe`。
 
-## 三之二、由 `mammo.html` 結構化報告自動注入 Java RIS 報告系統
+## 三之二、由 `MammoSoonRight.exe` 自動注入 Java RIS 報告系統
 
-- **觸發時機**：在 `mammo.html` 點擊 **`Copy, Save & Close`** 完成複製與儲存後（或在右下角工具列點擊 **`注入 RIS`**），系統會自動透過 `MammoRisBridge` 注入 Pohai Java 1.4.2 RIS 的 `Exam` 欄。
-- **僅限指定放射科醫師（共用電腦保護）**：依 `mammo.html` 的 **`放射科醫師`**（`#radiologist`，由 RIS 連結的 `doctor=`／`d_name=` 帶入）判斷；只有 `content.js` 中 `RIS_ALLOWED_RADIOLOGISTS`（目前為 `邱則誠`）的報告頁會自動注入、可按 `注入 RIS`、並喚醒 RIS 橋接。其他醫師的報告頁按 `Copy, Save & Close` 只複製與儲存，完全不碰 RIS。符合者仍可在面板取消勾選 **`複製報告後自動注入 RIS`**，僅對該頁有效。
-- **只在院內報告頁運作**：擴充功能只在 `http(s)://xray1101.pohai.org.tw/report/mammo.html`（及本機 `file:///…/mammo.html`）載入，其他網站即使網址含 `mammo.html` 也收不到工作站病灶、無法讀取 RIS 病歷號或注入 RIS；且只接受使用者真實點擊觸發注入。若報告頁網址變更，需同步修改 `manifest.json` 與 `background.js` 的網址清單。
-- **寫入前強制確認病歷號**：
-  - 寫入前於 Python 橋接與 Java RIS Swing EDT 雙重核對網頁 `#patientId` 與 RIS 目前畫面的病歷號（自動忽略純數字前導零差異，例如 `0291880` 與 `291880`）；**不相符或缺少病歷號時絕不寫入**。
-- **乳攝預設陰性範本智慧替換**：
-  - 若 RIS `Exam` 欄包含以下兩句預設陰性範本（以及其下方既有文字）：
-    ```
-    > No evident mass lesion, suspicious calcification, architectural distortion are identified.
-    > Small lymph nodes in the bilateral axilla, benign finding is considered.
-    ```
-    系統會**保留這兩句上方原有的臨床／比較文字**，並將這兩句及其下方文字替換為 `mammo.html` 的結構化報告內容。
-  - 若 `Exam` 欄為空白則直接填入；若既有內容非空且未偵測到上述兩句範本，系統會**暫停寫入並彈出確認視窗**（可選擇從第一句往下替換、整欄取代、接在後面或取消），**仍需醫師於 RIS 確認無誤後自行存檔／送出**。
+- **觸發時機**：點擊 **`儲存上傳並注入 RIS`** 後，系統會自動透過 `RisBridgeAgent` 注入 Pohai Java 1.4.2 RIS 的 `Exam` 欄。
+- **僅限指定放射科醫師（共用電腦保護）**：依目前選取之 **`放射科醫師`** 判斷；只有 `right-pc/app/config.py` 中 `RIS_ALLOWED_RADIOLOGISTS`（目前為 `邱則誠`）的報告會啟用自動注入。其他醫師僅複製、上傳 ODT 與記錄統計，完全不碰 RIS。
+- **寫入前強制確認病歷號與陰性範本智慧替換**：寫入前於 Python 與 Java Swing EDT 雙重核對病歷號與檢查單號；若 `Exam` 欄包含預設兩句陰性範本則保留上方臨床文字並替換範本以下內容；若已有其他文字則彈出確認視窗由醫師選擇替換或附加。
 
 ---
 
 ## 四、雙向病歷號核對、多分頁安全機制與攝影日期自動帶入
 
 - **左邊工作站即時病歷號辨識與編輯**：
-  - **PID 辨識範圍** 預設為「自動」。游標象限沒有病歷號時，若全畫面只有一個有標籤的病歷號，且同欄側別一致或無側別標記但設定為左右分割，會採用同欄病歷號。也可固定為 4-up（四象限）或 2-up（左右）。
-  - 畫面有明確病歷號標籤時，系統會排除無標籤數字。若只讀到其他視窗的病歷號，請從「其他視窗 PID」選取或直接輸入後送出。右側分頁比對只使用欄位中的病歷號。整個畫面均未讀到候選且欄位留白時，需先確認報告頁病人正確才能傳送。
+  - **PID 辨識範圍為整個螢幕**：工作站一次只能開一位病人的影像，所以螢幕上任何位置讀到的病歷號都會自動帶入，游標所在視窗的優先。其餘讀到的號碼列在「其他 PID 候選」，可點選替換或直接輸入。
+  - 按下熱鍵時會**先擷取 PACS 畫面再顯示輸入面板**，面板本身的文字（例如病歷號欄位的範例 `0291880`）不會被讀成病歷號，也不會擋住游標附近的病歷號與尺標。
+  - 畫面有明確病歷號標籤時，系統會排除無標籤數字。右側分頁比對只使用欄位中的病歷號。整個畫面均未讀到候選且欄位留白時，需先確認報告頁病人正確才能傳送。
 - **右邊報告電腦寫入前病歷號核對（單分頁與多分頁皆受保護）**：
   1. 擴充功能預設勾選 **「寫入前核對病歷號（不符時攔截確認）」**，並於右下角工具列即時顯示本頁 `#patientId` 與核對狀態。
   2. **單一報告分頁且病歷號不符**：系統會**立即攔截寫入**，改在右下角顯示紅色警示條：**「病歷號不符，已攔截寫入！工作站 PACS：XXXX ／ 目前報告頁：YYYY」**，需人工點選 **`仍強制寫入此頁`** 才寫入（支援自動寫入、立即讀取、貼上框與 `Ctrl+V`）。
@@ -122,10 +118,12 @@
 ## 五、快速操作與多病灶量測規則
 
 - **啟動熱鍵**：預設 **`Ctrl+S`**（可在設定改成 `F2`、滑鼠側鍵等）；完成選取後直接按 **`Enter`** 送出並複製到剪貼簿，Edge 擴充功能會在背景自動寫入 `mammo.html`。
-- **底部校正尺標** 隨縮放改變，程式依畫面底部的位置排除不同刻度，包含 10、20 mm 及小數值。若下排有攝影角度標示，也會檢查上排視窗底部。若實際量測文字恰好落在尺標區而被略過，可用手動框選辨識。
+- **底部校正尺標** 隨縮放改變，程式依位置排除：螢幕高度最下方 12% 內的 mm/cm 數值一律視為尺標（不論左右位置）。若下排有攝影角度標示，也會檢查上排視窗底部。設定中的 OCR 測試會列出每個文字的座標，方便確認尺標位置。若實際量測文字恰好落在尺標區而被略過，可用手動框選辨識。
 - **單位自動換算（`mm → cm`）**：SecurView 畫面上的 `xx mm(Act)` 尺標會自動除以 `10` 四捨五入到小數第 1 位（例如 `12 mm → 1.2 cm`、`45.5 mm → 4.6 cm`），與 `mammo.html` 的 `cm` 欄位完全對應。
-- **Mass / 非 Mass 自動填入規則**：
-  - **Mass**：偵測到 **2 個以上**量測值時，較小值自動填入 `Size`、**較大值自動填入 `Distance from nipple`**；若只有 **1 個**量測值則**不預設大小**，可於尺標膠囊旁一鍵點選 **`大小`** 或 **`距離`**（或按 **`互換`**）。
-  - **Calcifications / Asymmetry / Arch. Distortion**：第 1 個未使用的量測值直接自動填入 **`Distance from nipple`**。
+- **Mass / 非 Mass 自動填入規則**（只自動帶入標示「本圖」的量測值；其他位置的數值只列為候選膠囊）：
+  - 「本圖」指游標所在的影像：4-up 為游標象限；2-up（游標這一欄上半部有攝影角度標示，且整個螢幕下半部都沒有）為整欄。螢幕下半部任何一欄有標示（代表有第二排），或游標這一欄讀不到上方標示時，仍以象限判斷。
+  - **Mass**：本圖有 **2 個以上**量測值時，較小值填入 `Size`、較大值填入 `Distance from nipple`；只有 1 個時填入 `Size`。
+  - **Calcifications / Asymmetry / Arch. Distortion**：本圖第 1 個量測值填入 **`Distance from nipple`**。
+  - **兩個讀數自動配對**：本圖只有兩個讀數時，點選其中一個作為 `Size`，另一個自動填入 `Distance`（反之亦然）。其他影像的數值不會被自動配對，需要時直接點選。手動輸入、點選或按「互換」（兩個欄位都算）指定過的欄位不會再被自動改動。`自動` 模式下第一次點選為 `Size`，下一次為 `Distance`。
 - **同畫面多病灶依序套用**：點選 **`加入暫存`** 後，該病灶用過的尺標會標記為「已用」，下一筆病灶會**自動改用尚未輸入的剩餘量測值**（亦可點「重置已用」恢復）。
 

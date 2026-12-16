@@ -1,0 +1,530 @@
+"""Entrypoint for Mammo Soon Right-PC Native Desktop App (tray + clipboard watcher + RIS bridge)."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import sys
+import threading
+from typing import Optional
+
+if __package__ in (None, ""):
+    _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    _RIGHT_PC_DIR = os.path.dirname(_APP_DIR)
+    _REPO_ROOT = os.path.dirname(_RIGHT_PC_DIR)
+    for _p in (_RIGHT_PC_DIR, _REPO_ROOT):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+
+from app import __version__
+from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, load_config, save_config
+from app.odt_exporter import generate_odt_bytes
+from app.report_generator import build_form_data, generate_birads_report
+from app.stats_store import StatsStore
+from bridge import mammo_ris_inject, ris_bridge_setup
+from workstation.clipboard_win import get_clipboard_text
+from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
+from workstation.serial_link import SerialReceiverManager
+
+APP_TITLE = "Mammo Soon Right-PC"
+MUTEX_NAME = "Local\\MammoSoonRightApp"
+SHOW_EVENT_NAME = "Local\\MammoSoonRightShowEvent"
+ERROR_ALREADY_EXISTS = 183
+
+
+def _set_dpi_aware() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+def _resolve_icon_path() -> Optional[str]:
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "assets", "mammo_soon.ico"))
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "assets", "mammo_soon.ico"))
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidates.append(os.path.join(repo_root, "workstation", "mammo_soon.ico"))
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+def _settings_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _acquire_single_instance() -> tuple[Optional[int], bool]:
+    if sys.platform != "win32":
+        return None, False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return None, False
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None, True
+    return int(handle), False
+
+
+def _signal_existing_instance() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ev = kernel32.OpenEventW(0x0002, False, SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+        if ev:
+            kernel32.SetEvent(ev)
+            kernel32.CloseHandle(ev)
+    except Exception:
+        pass
+
+
+def _make_fallback_tray_icon():
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor("#0284C7"))
+    p.setPen(QPen(QColor("#E0F2FE"), 2.5))
+    p.drawRoundedRect(QRectF(2, 2, 60, 60), 16, 16)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor("#FFFFFF"), 3.4))
+    p.drawEllipse(QRectF(14, 17, 19, 30))
+    p.drawEllipse(QRectF(31, 17, 19, 30))
+    p.end()
+    return QIcon(pm)
+
+
+def run_self_test(out_path: str | None = None) -> int:
+    """Headless smoke check for packaged Right-PC exe (theme, ODT, BI-RADS text, stats, Qt UI)."""
+    import tempfile
+    import traceback
+
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+        from PySide6.QtWidgets import QApplication
+        from app.ui_main_window import RightPcMainWindow
+
+        app = QApplication.instance() or QApplication([])
+        app.setStyle("Fusion")
+
+        sample_finding = {
+            "type": "mass",
+            "side": "Rt",
+            "quadrant": ["UOQ"],
+            "depth": "middle third",
+            "distance": "4.5",
+            "size": "1.2",
+            "shape": "oval",
+            "margin": "spiculated",
+            "density": "high density",
+        }
+        txt = generate_birads_report([sample_finding], {})
+        assert "Right breast: A 1.2 cm, oval, spiculated, high density mass" in txt
+        assert "ASSESSMENT: BI-RADS 0 - Incomplete." in txt
+
+        pinfo = {
+            "patientId": "0291880",
+            "patientName": "測試病人",
+            "nationalId": "A123456789",
+            "foreignId": "",
+            "birthDate": "1975-05-06",
+            "examDate": "2026-12-15",
+            "hospital": "醫療財團法人羅許基金會羅東博愛醫院",
+            "radiologist": DEFAULT_RADIOLOGIST,
+        }
+        fd = build_form_data([sample_finding], {}, pinfo["birthDate"], pinfo["examDate"])
+        odt_bytes = generate_odt_bytes([sample_finding], fd, pinfo)
+        assert len(odt_bytes) > 10000
+
+        with tempfile.TemporaryDirectory() as td:
+            store = StatsStore(Path(td) / "stats.db")
+            store.record_save(
+                "0291880",
+                accession_no="HX1",
+                exam_date="2026-12-15",
+                save_date="2026-12-15",
+                finding_count=1,
+            )
+            assert store.get_today_and_session_counts("2026-12-15") == (1, 1)
+
+            cfg = load_config(Path(td) / "cfg.json")
+            win = RightPcMainWindow(
+                config_getter=lambda: cfg,
+                stats_store=store,
+                ris_demographics_reader=lambda: {"ok": False, "bridgeRunning": False, "message": "offline"},
+            )
+            win.close()
+            win.deleteLater()
+            app.processEvents()
+            del win, store
+
+        output = f"Mammo Soon Right-PC v{__version__} ({EXAM_NAME})\nSELF_TEST_OK"
+        if out_path:
+            Path(out_path).write_text(output + "\n", encoding="utf-8")
+        if sys.stdout is not None:
+            try:
+                print(output)
+            except Exception:
+                pass
+        return 0
+    except Exception as exc:
+        err_out = f"Mammo Soon Right-PC v{__version__} ({EXAM_NAME})\nSELF_TEST_FAILED: {exc}\n{traceback.format_exc()}"
+        if out_path:
+            try:
+                Path(out_path).write_text(err_out, encoding="utf-8")
+            except Exception:
+                pass
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(err_out)
+                sys.stderr.flush()
+            except Exception:
+                pass
+        return 1
+
+
+class RightPcController:
+    """Tray-resident controller hosting RightPcMainWindow, clipboard watcher, and RIS auto-sync."""
+
+    def __init__(self, *, minimized: bool = False) -> None:
+        from PySide6.QtCore import QObject, Qt, QTimer, Signal
+        from PySide6.QtGui import QAction, QGuiApplication, QIcon
+        from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+        class _SerialUiBridge(QObject):
+            payloadReceived = Signal(str, str, object)
+
+        _set_dpi_aware()
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+
+        self.qt_app = QApplication(sys.argv)
+        self.qt_app.setStyle("Fusion")
+        self.qt_app.setQuitOnLastWindowClosed(False)
+
+        self.config = load_config()
+        self.stats = StatsStore()
+
+        from app.ui_main_window import RightPcMainWindow
+
+        self.window = RightPcMainWindow(
+            config_getter=lambda: self.config,
+            stats_store=self.stats,
+            on_config_changed=self._on_config_saved,
+        )
+        ico_path = _resolve_icon_path()
+        self._tray_icon = QIcon(ico_path) if ico_path else _make_fallback_tray_icon()
+        self.window.setWindowIcon(self._tray_icon)
+
+        self._last_clip_seq: int = -1
+        self._last_payload_key: str = ""
+        self._closing = False
+        self._ris_bridge_status = "檢查中..."
+
+        # Tray setup
+        self.tray = QSystemTrayIcon(self._tray_icon, self.qt_app)
+        self.tray.setToolTip(f"{APP_TITLE} v{__version__}")
+
+        menu = QMenu()
+        hdr_act = QAction(f"{APP_TITLE} v{__version__}", menu)
+        hdr_act.setEnabled(False)
+        menu.addAction(hdr_act)
+        menu.addSeparator()
+
+        open_act = QAction("開啟報告視窗", menu)
+        open_act.triggered.connect(self.show_window)
+        menu.addAction(open_act)
+
+        stats_act = QAction("篩檢統計查詢", menu)
+        stats_act.triggered.connect(self._open_stats)
+        menu.addAction(stats_act)
+
+        test_ris_act = QAction("測試 RIS 連線", menu)
+        test_ris_act.triggered.connect(self._test_ris_popup)
+        menu.addAction(test_ris_act)
+
+        serial_act = QAction("查看序列埠連線狀態", menu)
+        serial_act.triggered.connect(self._serial_status_popup)
+        menu.addAction(serial_act)
+
+        repair_act = QAction("安裝／修復 Java RIS 外掛", menu)
+        repair_act.triggered.connect(self._repair_java_popup)
+        menu.addAction(repair_act)
+
+        menu.addSeparator()
+        quit_act = QAction("結束", menu)
+        quit_act.triggered.connect(self.quit)
+        menu.addAction(quit_act)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        # Timers: clipboard watch (450 ms) & RIS status poll (2.5 s)
+        self._clip_timer = QTimer(self.qt_app)
+        self._clip_timer.timeout.connect(self._poll_clipboard)
+        self._clip_timer.start(450)
+
+        self._ris_timer = QTimer(self.qt_app)
+        self._ris_timer.timeout.connect(self.window.poll_ris_status_light)
+        self._ris_timer.start(2500)
+
+        # Single-instance wake event listener
+        self._show_event_handle = None
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateEventW.restype = wintypes.HANDLE
+            self._show_event_handle = kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
+            self._wake_timer = QTimer(self.qt_app)
+            self._wake_timer.timeout.connect(self._check_wake_event)
+            self._wake_timer.start(250)
+
+        if ris_bridge_setup.ris_agent_auto_install_enabled(_settings_dir()):
+            threading.Thread(target=self._ris_bridge_install_loop, daemon=True).start()
+
+        self._serial_bridge = _SerialUiBridge(self.qt_app)
+        self._serial_bridge.payloadReceived.connect(self._handle_serial_payload_ui)
+        self._serial_mgr = SerialReceiverManager(
+            self._on_serial_payload_bg,
+            port_setting=str(self.config.get("serial_port") or "auto"),
+        )
+        if self.config.get("serial_enabled", True):
+            self._serial_mgr.start()
+
+        if not minimized:
+            self.show_window()
+
+        self._QMessageBox = QMessageBox
+
+    def _on_config_saved(self, new_cfg: dict) -> None:
+        self.config = dict(new_cfg)
+        save_config(self.config)
+        self._serial_mgr.reconfigure(
+            bool(self.config.get("serial_enabled", True)),
+            str(self.config.get("serial_port") or "auto"),
+        )
+
+    def show_window(self) -> None:
+        self.window.position_and_show()
+        self.window.sync_from_ris(load_server_if_new=False)
+
+    def _open_stats(self) -> None:
+        self.show_window()
+        self.window.open_stats_dialog()
+
+    def _on_tray_activated(self, reason) -> None:
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_window()
+
+    def _check_wake_event(self) -> None:
+        if not self._show_event_handle:
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if kernel32.WaitForSingleObject(self._show_event_handle, 0) == 0:
+            self.show_window()
+
+    def _poll_clipboard(self) -> None:
+        if not self.config.get("auto_clipboard", True):
+            return
+        if sys.platform == "win32":
+            try:
+                seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
+                if seq == self._last_clip_seq:
+                    return
+                self._last_clip_seq = seq
+            except Exception:
+                pass
+        try:
+            txt = get_clipboard_text()
+        except Exception:
+            return
+        if not txt or not txt.strip().startswith(PAYLOAD_PREFIX):
+            return
+        meta = decode_payload_meta(txt)
+        if not meta or not meta.get("findings"):
+            return
+        key = f"id:{meta['id']}" if meta.get("id") else txt.strip()
+        if key == self._last_payload_key:
+            return
+        self._last_payload_key = key
+        self.window.position_and_show()
+        self.window.apply_workstation_payload(txt, sync_ris=True, force=False)
+
+    def _on_serial_payload_bg(self, port_name: str, raw_text: str) -> dict:
+        box: dict = {"done": threading.Event(), "result": None}
+        self._serial_bridge.payloadReceived.emit(port_name, raw_text, box)
+        deadline = 3.0
+        elapsed = 0.0
+        while not box["done"].wait(0.05):
+            elapsed += 0.05
+            if self._closing or elapsed >= deadline:
+                return {"status": "error", "risPid": "", "message": "右機處理逾時"}
+        return box["result"] or {"status": "error", "risPid": "", "message": "未知錯誤"}
+
+    def _handle_serial_payload_ui(self, port_name: str, raw_text: str, box: dict) -> None:
+        try:
+            meta = decode_payload_meta(raw_text)
+            if not meta or not meta.get("findings"):
+                box["result"] = {"status": "error", "risPid": "", "message": "病灶格式無效"}
+                return
+            key = f"id:{meta['id']}" if meta.get("id") else raw_text.strip()
+            if key == self._last_payload_key:
+                cur_pid = self.window._last_ris_pid or self.window._pid_field.text()
+                box["result"] = {
+                    "status": "applied",
+                    "risPid": cur_pid,
+                    "message": f"已透過序列線 ({port_name}) 套用",
+                }
+                return
+            self.window.position_and_show()
+            applied = self.window.apply_workstation_payload(raw_text, sync_ris=True, force=False)
+            cur_pid = self.window._last_ris_pid or self.window._pid_field.text()
+            if applied:
+                self._last_payload_key = key
+                box["result"] = {
+                    "status": "applied",
+                    "risPid": cur_pid,
+                    "message": f"已透過序列線 ({port_name}) 套用",
+                }
+            elif self.window._pending_payload is not None:
+                box["result"] = {
+                    "status": "mismatch",
+                    "risPid": cur_pid,
+                    "message": f"右機 RIS 病歷號不符（RIS: {cur_pid or '空白'}）",
+                }
+            else:
+                box["result"] = {"status": "error", "risPid": cur_pid, "message": "套用病灶失敗"}
+        finally:
+            box["done"].set()
+
+    def _serial_status_popup(self) -> None:
+        if not self.config.get("serial_enabled", True):
+            self._QMessageBox.information(self.window, APP_TITLE, "目前設定為停用 USB 序列線接收。")
+            return
+        ports = self._serial_mgr.active_ports()
+        if ports:
+            msg = f"USB 序列線監聽中：{', '.join(ports)}"
+        else:
+            msg = "目前未偵測到可用序列埠（僅監聽剪貼簿）"
+        self._QMessageBox.information(self.window, APP_TITLE, msg)
+
+    def _ris_bridge_install_loop(self) -> None:
+        import time
+
+        while not self._closing:
+            try:
+                res = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
+            except Exception as exc:
+                res = f"error:{exc}"
+            self._ris_bridge_status = res
+            if res != "pending_ris_running":
+                return
+            for _ in range(180):
+                if self._closing:
+                    return
+                time.sleep(1.0)
+
+    def _test_ris_popup(self) -> None:
+        demo = mammo_ris_inject.read_ris_patient_demographics()
+        if demo.get("ok"):
+            msg = (
+                f"RIS Java 橋接連線正常（Agent v{demo.get('agentVersion')}）\n\n"
+                f"病歷號：{demo.get('patientId') or '(空白)'}\n"
+                f"檢查單號：{demo.get('accessionNo') or '(空白)'}\n"
+                f"姓名：{demo.get('patientName') or '(空白)'}\n"
+                f"完整欄位支援：{'是' if demo.get('demographicsComplete') else '否（請重開 RIS 升級至 v7）'}"
+            )
+            self._QMessageBox.information(self.window, APP_TITLE, msg)
+        else:
+            self._QMessageBox.warning(self.window, APP_TITLE, str(demo.get("message") or demo.get("error")))
+
+    def _repair_java_popup(self) -> None:
+        summary = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
+        if summary == "need_admin" and getattr(sys, "frozen", False):
+            if ris_bridge_setup.run_elevated(sys.executable, "--install-ris-bridge"):
+                summary = "ok"
+        self._ris_bridge_status = summary
+        msg_map = {
+            "ok": "Java 1.4.2 RIS 橋接已安裝／更新，請重新啟動一次 RIS 報告系統。",
+            "already": "Java 1.4.2 RIS 橋接已是最新版本。",
+            "no_jre": "本機未偵測到 Java 1.4.2 JRE（例如 j2re1.4.2_19）。",
+            "pending_ris_running": "RIS 目前開啟中，無法覆寫 JAR；請先關閉 RIS 再試一次。",
+            "need_admin": "需要系統管理員權限才能寫入 Program Files (x86)\\Java。",
+            "no_bundle": "找不到內建的 RisBridgeAgent.jar。",
+        }
+        self._QMessageBox.information(self.window, APP_TITLE, msg_map.get(summary, f"安裝結果：{summary}"))
+
+    def quit(self) -> None:
+        self._closing = True
+        try:
+            self._serial_mgr.stop()
+        except Exception:
+            pass
+        self.tray.hide()
+        self.qt_app.quit()
+
+    def run(self) -> int:
+        return int(self.qt_app.exec())
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument("--minimized", action="store_true", help="啟動時常駐系統匣不顯示主視窗")
+    parser.add_argument("--install-ris-bridge", action="store_true", help="安裝／更新 Java RIS 外掛後結束")
+    parser.add_argument("--self-test", action="store_true", help="執行離線自我測試後結束")
+    parser.add_argument("--self-test-out", default=None, help="將自我測試輸出寫入指定檔案")
+    args = parser.parse_args(argv)
+
+    if args.install_ris_bridge:
+        res = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
+        return 0 if res in ("ok", "already", "no_jre") else 1
+
+    if args.self_test:
+        return run_self_test(args.self_test_out)
+
+    mutex, already_exists = _acquire_single_instance()
+    if already_exists:
+        if not args.minimized:
+            _signal_existing_instance()
+        return 0
+
+    ctrl = RightPcController(minimized=args.minimized)
+    try:
+        return ctrl.run()
+    finally:
+        if mutex is not None and sys.platform == "win32":
+            ctypes.WinDLL("kernel32").CloseHandle(wintypes.HANDLE(mutex))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
