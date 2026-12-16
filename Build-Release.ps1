@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 # Endpoint antivirus (Bitdefender here) briefly locks files that were just written, such as the
 # freshly built cv2.pyd, so reading them for the zip can fail with "being used by another process".
 # Retry such a step a few times with a growing pause instead of failing the whole release.
-function Invoke-WithRetry([scriptblock]$Step, [string]$What, [scriptblock]$Cleanup = {}, [int]$Tries = 6) {
+function Invoke-WithRetry([scriptblock]$Step, [string]$What, [scriptblock]$Cleanup = {}, [int]$Tries = 10) {
     for ($try = 1; ; $try++) {
         try {
             & $Step
