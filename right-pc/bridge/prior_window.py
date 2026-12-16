@@ -55,16 +55,31 @@ class PriorWindow:
         return self.tasks.active
 
     def close(self):
-        if self.busy or (self.progress and self.progress.win.winfo_exists() and
-                         self.progress.busy.active):
+        if self.busy or self.totals_busy():
             messagebox.showinfo("處理中", "請等 PACS 查詢或 NAS 存取完成再關閉。", parent=self.root)
             return
         if self.review.discard():
             self.root.destroy()
 
+    def totals_busy(self):
+        return bool(self.progress and self.progress.win.winfo_exists() and self.progress.busy.active)
+
+    def leave_folder(self):
+        """Before the folder changes: no task running, edits discarded, and the
+        totals window (which reads one folder) closed."""
+        if self.totals_busy():
+            messagebox.showinfo("處理中", "請等進度與月統計讀取完成再更換資料夾。", parent=self.root)
+            return False
+        if not self.review.discard():
+            return False
+        if self.progress and self.progress.win.winfo_exists():
+            self.progress.close()
+        self.progress = None
+        return True
+
     def choose(self):
         path = filedialog.askdirectory(parent=self.root, mustexist=True, title="選擇院內專用共用資料夾")
-        if path and self.review.discard():
+        if path and self.leave_folder():
             self.connect(Path(path), remember=True)
 
     def connect(self, folder, remember):
@@ -86,7 +101,7 @@ class PriorWindow:
         self.tasks.run(open_folder, ready, failed, "無法讀取共用資料夾，請確認連線與權限。")
 
     def disable(self):
-        if self.review.discard():
+        if self.leave_folder():
             try:
                 sync.configure(None)
             except OSError:

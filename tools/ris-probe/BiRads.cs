@@ -11,6 +11,9 @@
 //   Conclusion section (up to the next section heading) must agree with it and
 //   be readable, and no token may name two categories ("2/4", "2, 4"). Otherwise
 //   "" (e.g. "Right: BI-RADS 2" then "Left: BI-RADS 4").
+// - A standalone ACR label (outside any Impression section) has no section to
+//   check, so every other undated, non-history token in the report must agree
+//   with it and be readable (e.g. "ACR BI-RADS Category 2" then "Left: BI-RADS 4").
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
@@ -43,7 +46,8 @@ static class BiRads
         var lines = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         var accepted = new HashSet<string>();   // tokens right under a heading (the rule)
         var nearby = new HashSet<string>();     // other tokens in the same section (must agree)
-        bool section = false, history = false;
+        var loose = new HashSet<string>();      // tokens outside any section ("" = unreadable)
+        bool section = false, history = false, standalone = false;
         for (int i = 0; i < lines.Length; ++i) {
             var line = lines[i];
             if (Heading.IsMatch(line)) { section = true; history = false; }
@@ -59,14 +63,16 @@ static class BiRads
                 var rest = line.Substring(m.Index + m.Length);
                 bool acr = m.Groups["acr"].Success && CategoryLabel.IsMatch(rest);
                 if (acr && history) continue;
-                if (acr && (section || Regex.IsMatch(before, @"^\s*(?:(?:assessment|final assessment|result)\s*[:：])?\s*$", Opt)))
+                if (acr && (section || Regex.IsMatch(before, @"^\s*(?:(?:assessment|final assessment|result)\s*[:：])?\s*$", Opt))) {
                     direct = true;
-                if (!direct && !section) continue;
-                var g = Grade.Match(rest);
-                if (!g.Success) return "";
-                var value = g.Groups[1].Value + g.Groups[2].Value.ToUpperInvariant();
-                if (Array.IndexOf(Grades, value) < 0) return "";
-                if (SecondGrade.IsMatch(rest.Substring(g.Length))) return "";
+                    if (!section) standalone = true;
+                }
+                if (!direct && !section) {
+                    if (!history) loose.Add(Read(rest));
+                    continue;
+                }
+                var value = Read(rest);
+                if (value.Length == 0) return "";
                 if (direct && acr) acrLine = line.Trim();
                 (direct ? accepted : nearby).Add(value);
             }
@@ -75,7 +81,19 @@ static class BiRads
         string result = "";
         foreach (var v in accepted) result = v;
         foreach (var v in nearby) if (v != result) return "";
+        if (standalone) foreach (var v in loose) if (v != result) return "";
         return result;
+    }
+
+    // The single category right after a token, or "" if missing, unknown or doubled ("2/4").
+    static string Read(string rest)
+    {
+        var g = Grade.Match(rest);
+        if (!g.Success) return "";
+        var value = g.Groups[1].Value + g.Groups[2].Value.ToUpperInvariant();
+        if (Array.IndexOf(Grades, value) < 0) return "";
+        if (SecondGrade.IsMatch(rest.Substring(g.Length))) return "";
+        return value;
     }
 
     public const int ImpressionLimit = 4000;
@@ -131,6 +149,14 @@ static class BiRads
         { "ACR BI-RADS category 2\nACR BI-RADS category 4", "" },
         { "ACR BI-RADS category 1/4", "" },
         { "ACR BI-RADS category 7", "" },
+        // A standalone ACR label must agree with every other token in the report.
+        { "ACR BI-RADS Category 2\nLeft: BI-RADS 4", "" },
+        { "Right: ACR BI-RADS Category 4\nACR BI-RADS Category 2", "" },
+        { "ACR BI-RADS Category 2\nBI-RADS 4", "" },
+        { "ACR BI-RADS Category 2\nBI-RADS: pending", "" },
+        { "ACR BI-RADS Category 2\nBoth breasts BI-RADS 2", "2" },
+        { "ACR BI-RADS Category 2\nComparison: BI-RADS 3", "2" },
+        { "ACR BI-RADS Category 2\n2023/05/01 BI-RADS 3", "2" },
         { "IMPRESSION:\nBI-RADS 2", "2" },
         { "Impression\nBIRADS category 4a, suspicious", "4A" },
         { "CONCLUSION:\n\nBI-RADS: 0, need additional evaluation", "0" },

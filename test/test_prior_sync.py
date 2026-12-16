@@ -128,9 +128,12 @@ def test_startup_and_standalone(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Tk on Windows")
 def test_hidden_window_folder_setting(tmp_path, monkeypatch):
-    """The one screen connects to the remembered folder; 停用同步 forgets it."""
+    """The one screen connects to the remembered folder; 停用同步 forgets it
+    and closes the totals window, but not while it is still reading."""
     from bridge import prior_window as ui
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    told = []
+    monkeypatch.setattr(ui.messagebox, "showinfo", lambda *a, **k: told.append(a))
     nas = tmp_path / "nas"
     nas.mkdir()
     root = ui.tk.Tk()
@@ -152,7 +155,16 @@ def test_hidden_window_folder_setting(tmp_path, monkeypatch):
         wait(window)
         assert window.folder == nas and window.location.get() == str(nas)
         assert window.review.folder == nas
+        window.track()                                # totals read this folder
+        stats = window.progress
+        while stats.busy.active:
+            root.update()
+        stats.busy.active = True                      # still reading: keep the folder
         window.disable()
+        assert told and window.folder == nas and stats.win.winfo_exists()
+        stats.busy.active = False
+        window.disable()                              # the old totals window goes too
+        assert window.progress is None and not stats.win.winfo_exists()
         assert window.folder is None and s.configured_folder() is None
         assert window.location.get() == "未設定同步資料夾"
     finally:
