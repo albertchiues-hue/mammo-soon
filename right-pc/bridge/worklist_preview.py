@@ -241,3 +241,53 @@ def preview_sheet(sheet, rules: Rules) -> Preview:
 
 def read_preview(path: Path, rules: Rules) -> Preview:
     return batch.read_sheet(path, lambda sheet: preview_sheet(sheet, rules))
+
+
+# ---------------------------------------------------------------- selection
+
+VIEWS = ("全部", "已勾選", "未勾選")
+
+
+def display_order(entries) -> list[Entry]:
+    """Same names together, names by first appearance, Excel order within a name, blank names last."""
+    entries = list(entries)
+    rank: dict[str, int] = {}
+    for e in entries:
+        folded = _fold(e.name).strip()
+        if folded:
+            rank.setdefault(folded, len(rank))
+    last = len(rank)
+    return sorted(entries, key=lambda e: (rank.get(_fold(e.name).strip(), last), e.line))
+
+
+class Selection:
+    """The assistant's checks. Manual decisions survive view changes and rematching."""
+
+    def __init__(self, preview: Preview):
+        self.preview = preview
+        self.manual: dict[tuple[str, str], bool] = {}
+
+    def checked(self, entry: Entry) -> bool:
+        if entry.row is None:
+            return False
+        return self.manual.get(entry.key, bool(entry.hit))
+
+    def toggle(self, entry: Entry) -> None:
+        if entry.row is not None:
+            self.manual[entry.key] = not self.checked(entry)
+
+    def rematch(self, rules: Rules) -> None:
+        self.preview = apply_rules(self.preview, rules)
+
+    def visible(self, view: str) -> list[Entry]:
+        wanted = {"已勾選": True, "未勾選": False}.get(view)
+        return [e for e in display_order(self.preview.entries)
+                if wanted is None or self.checked(e) == wanted]
+
+    def counts(self) -> tuple[int, int, int]:
+        rows = self.chosen()
+        valid = sum(e.row is not None for e in self.preview.entries)
+        return len(rows), len({r.pid for r in rows}), valid - len(rows)
+
+    def chosen(self) -> list[Row]:
+        return [e.row for e in self.preview.entries if self.checked(e)]

@@ -150,3 +150,49 @@ def test_apply_rules_rematches_without_rereading():
     by = {e.line: e for e in again.entries}
     assert by[3].hit == "名稱含「血管」" and by[2].hit == ""
     assert [e.line for e in again.entries] == [e.line for e in pv.entries]
+
+
+# ------------------------------------------------------------- selection
+
+
+def entry(line, pid, acc, name, hit=""):
+    return p.Entry(line, b.Row(pid, acc, "20261216"), name, "", "", hit=hit)
+
+
+def test_display_groups_names_without_changing_import_order():
+    es = [entry(2, "01001", "A-00001", "乳房攝影", "x"), entry(3, "01002", "A-00002", "血管攝影"),
+          entry(4, "01003", "A-00003", ""), entry(5, "01004", "A-00004", "乳房攝影")]
+    assert [e.line for e in p.display_order(es)] == [2, 5, 3, 4]
+
+
+def test_display_groups_names_ignoring_width_and_case():
+    es = [entry(2, "01001", "A-00001", "Mammo"), entry(3, "01002", "A-00002", "血管"),
+          entry(4, "01003", "A-00003", "ＭＡＭＭＯ")]
+    assert [e.line for e in p.display_order(es)] == [2, 4, 3]
+
+
+def test_chosen_rows_keep_excel_order():
+    sel = p.Selection(p.Preview(tuple([entry(2, "01001", "A-00001", "乳", "x"),
+                                       entry(3, "01002", "A-00002", "血管"),
+                                       entry(4, "01001", "A-00003", "乳", "x")]), "醫囑名稱", True, True))
+    sel.toggle(sel.preview.entries[1])
+    assert [r.acc for r in sel.chosen()] == ["A-00001", "A-00002", "A-00003"]
+    assert sel.counts() == (3, 2, 0)
+
+
+def test_manual_decisions_survive_rematch_and_views():
+    sel = p.Selection(p.preview_sheet(sheet(), p.Rules()))
+    by = {e.line: e for e in sel.preview.entries}
+    sel.toggle(by[2])        # uncheck a keyword hit
+    sel.toggle(by[3])        # add the vessel order by hand
+    sel.toggle(by[4])        # invalid: no effect
+    sel.rematch(p.Rules(keywords=("乳", "血管")))   # line 2 still hits 乳
+    lines = lambda view: [e.line for e in sel.visible(view)]
+    assert 2 not in lines("已勾選") and 3 in lines("已勾選") and 4 in lines("未勾選")
+    assert lines("全部") == [e.line for e in p.display_order(sel.preview.entries)]
+    assert sel.counts() == (1, 1, 3)
+
+
+def test_nothing_checked_without_hits():
+    sel = p.Selection(p.preview_sheet(sheet(), p.Rules(keywords=())))
+    assert sel.counts()[0] == 0 and sel.chosen() == []
