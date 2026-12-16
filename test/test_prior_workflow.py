@@ -169,18 +169,9 @@ def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
         wait(root, stats)
         assert [v[3] for v in stats.rows] == ["已完成", "待處理"]
         stats.close()
-        from bridge.prior_window import PriorWindow
-        physician = PriorWindow(root)
-        physician.display(sync.read(nas, record(3).case))
-        assert "手術　左乳" in physician.details.get()
-        assert "腫塊　右乳內上、左乳中央" in physician.details.get()
-        assert sync.ASSISTANTS[0] in physician.details.get()
-        assert len(physician.tree.get_children()) == 3 and len(physician.rows) == 5
-        physician.clear()
-        assert not physician.details.get()
     finally:
         root.destroy()
-        win = stats = physician = None
+        win = stats = None
         gc.collect()
 
 
@@ -281,7 +272,7 @@ def test_legacy_surgery_is_not_a_mass(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
 def test_one_window_import_then_review(tmp_path, monkeypatch):
-    """Import and review share one tab: cancel, interruption and a finished
+    """Import and review share one screen: cancel, interruption and a finished
     import all land in the same list, and only Enter reaches the NAS."""
     from bridge import prior_window as main_ui
     nas = tmp_path / "nas"
@@ -314,10 +305,9 @@ def test_one_window_import_then_review(tmp_path, monkeypatch):
 
     root = ui.tk.Tk()
     try:
-        app = main_ui.PriorWindow(root, assistant=True)
+        app = main_ui.PriorWindow(root)
         tab = app.review
         wait(root, tab)
-        assert app.tabs.select() == str(tab.win)
         assert app.folder == nas and not tab.cases.get_children()
 
         tab.start()                                   # dialog: cancel
@@ -332,8 +322,8 @@ def test_one_window_import_then_review(tmp_path, monkeypatch):
         answers["fail"] = False
         tab.start()
         root.update()
-        assert tab.busy.active and app.tabs.instate(["disabled"])   # both tabs paused
-        assert app.inputs[0].instate(["disabled"]) and tab.import_btn.instate(["disabled"])
+        assert tab.busy.active and tab.cases.instate(["disabled"])   # inputs paused
+        assert tab.date_entry.instate(["disabled"]) and tab.import_btn.instate(["disabled"])
         app.close()                                   # cannot close mid-query
         assert calls[-1] == "busy" and root.winfo_exists()
         wait(root, tab)
@@ -342,16 +332,6 @@ def test_one_window_import_then_review(tmp_path, monkeypatch):
         assert len(tab.cases.get_children()) == 2 and tab.current.pid == rows[0].pid
         assert not sync.index(nas)                    # imported, not yet shared
 
-        manual = app.inputs[0]                        # Enter on the manual tab: nothing
-        app.tabs.select(1)
-        manual.focus_force()
-        root.update()
-        manual.event_generate("<Return>")
-        manual.event_generate("<KeyRelease-Return>")
-        root.update()
-        assert not tab.busy.active and not sync.index(nas)
-
-        app.tabs.select(0)
         tab.cases.focus_force()
         root.update()
         tab.cases.event_generate("<Return>")

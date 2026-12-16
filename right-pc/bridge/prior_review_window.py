@@ -1,4 +1,4 @@
-"""Typist tab: import a RIS worklist, review each case, publish it to the NAS.
+"""Typist screen: import a RIS worklist, review each case, publish it to the NAS.
 
 Import: RIS worklist XLS -> G3PACS (PacsBatch.exe) -> local review store.
 Review: the typist checks each case (prior dates, BI-RADS, masses, surgery),
@@ -26,10 +26,10 @@ class Busy:
     `done(value)` or `fail(message)` on it.
 
     While it runs, inputs under `win` are disabled (other Toplevels keep their
-    own Busy), so a late answer can never land under another case or tab.
+    own Busy), so a late answer can never land under another case.
     """
 
-    FROZEN = (ttk.Entry, ttk.Button, ttk.Checkbutton, ttk.Treeview, ttk.Notebook)
+    FROZEN = (ttk.Entry, ttk.Button, ttk.Checkbutton, ttk.Treeview)
 
     def __init__(self, win: tk.Misc):
         self.win = win
@@ -79,16 +79,14 @@ class Busy:
 
 
 class ReviewWindow:
-    """Import + review in one frame. Place `win` in a notebook tab; on a plain
-    window it packs itself."""
+    """Import + review in one frame, packed into `master`."""
 
     COLS = ("檢查日", "病歷號", "檢查單號", "狀態", "打字員", "完成時間")
     PCOLS = ("舊片日期", "檢查結果")
 
     def __init__(self, master: tk.Misc, shared_folder, busy: Busy | None = None):
         self.win = ttk.Frame(master, padding=(8, 10))
-        if not isinstance(master, ttk.Notebook):
-            self.win.pack(fill="both", expand=True)
+        self.win.pack(fill="both", expand=True)
         self.shared_folder = shared_folder
         self.busy = busy or Busy(master.winfo_toplevel())
         self.records = []
@@ -117,8 +115,8 @@ class ReviewWindow:
                   "結果先存本機，逐筆確認後才傳至 NAS。")
 
         body = self.win
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
+        body.columnconfigure(0, weight=0)   # the case list keeps its width;
+        body.columnconfigure(1, weight=1)   # extra room goes to the editor
         body.rowconfigure(2, weight=1)
         imports = ttk.Frame(body)
         imports.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
@@ -147,10 +145,12 @@ class ReviewWindow:
         left.grid(row=2, column=0, sticky="nsew", padx=(0, 12))
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
-        self.cases = ttk.Treeview(left, columns=self.COLS, show="headings", selectmode="browse", height=14)
-        for i, w in enumerate((86, 74, 120, 68, 64, 104)):
+        # 完成時間 stays in the row values (sorting) but shows only on the right.
+        self.cases = ttk.Treeview(left, columns=self.COLS, displaycolumns=self.COLS[:5],
+                                  show="headings", selectmode="browse", height=14)
+        for i, w in enumerate((84, 64, 134, 62, 60)):
             self.cases.heading(self.COLS[i], text=self.COLS[i], command=lambda i=i: self.sort(i))
-            self.cases.column(self.COLS[i], width=w, anchor="center", minwidth=65)
+            self.cases.column(self.COLS[i], width=w, anchor="center", minwidth=56, stretch=False)
         self.cases.tag_configure("done", foreground="#146453", background="#e8f5ee")
         self.cases.tag_configure("warn", foreground="#984600", background="#fff3de")
         self.cases.grid(row=0, column=0, sticky="nsew")
@@ -165,7 +165,7 @@ class ReviewWindow:
         right.grid(row=2, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
         right.rowconfigure(6, weight=1)
-        ttk.Label(right, textvariable=self.header, font=(FONT, 11, "bold"), wraplength=510).grid(
+        ttk.Label(right, textvariable=self.header, font=(FONT, 11, "bold"), wraplength=600).grid(
             row=0, column=0, sticky="w")
         bar = ttk.Frame(right)
         bar.grid(row=1, column=0, sticky="ew", pady=5)
@@ -173,7 +173,7 @@ class ReviewWindow:
         self.state_box.pack(side="left")
         self.state_box.bind("<<ComboboxSelected>>", self.change_state)
         ttk.Label(bar, textvariable=self.history).pack(side="left", padx=8)
-        ttk.Label(bar, textvariable=self.warning, foreground="#a04500", wraplength=255).pack(side="right")
+        ttk.Label(bar, textvariable=self.warning, foreground="#a04500", wraplength=330).pack(side="right")
 
         self.priors = ttk.Treeview(right, columns=self.PCOLS, show="headings", selectmode="browse", height=3)
         for c in self.PCOLS:
@@ -228,8 +228,8 @@ class ReviewWindow:
         self.publish_btn.pack(side="right")
         ttk.Button(bottom, text="刪除本機這筆", command=self.drop).pack(side="right", padx=8)
         self.enter_case = None
-        # Enter publishes only while focus is inside this tab, never from the
-        # manual-entry tab next to it: give every widget here its own bind tag.
+        # Enter publishes only while focus is inside this frame, never from the
+        # progress window: give every widget here its own bind tag.
         keys = f"ReviewKeys{id(self)}"
         for key in ("Return", "KP_Enter"):
             self.win.bind_class(keys, f"<KeyPress-{key}>", self.enter)
@@ -404,7 +404,7 @@ class ReviewWindow:
         for iid, values, tag in rows:
             if view not in ("全部", values[4], "已完成" if tag == "done" else "待處理"):
                 continue
-            self.cases.insert("", "end", iid=iid, tags=(tag,), values=(*values[:5], values[5][5:16]))
+            self.cases.insert("", "end", iid=iid, tags=(tag,), values=values)
             visible.append(iid)
             if tag != "done" and values[3] != "NAS 異常":
                 pending.append(iid)
@@ -455,7 +455,9 @@ class ReviewWindow:
                 if rec.state == "failed":
                     self.warning.set(rec.reason or "PACS 查詢失敗")
                 elif snap and snap.completion:
-                    self.warning.set(f"已載入 NAS 第 {snap.revision} 版")
+                    done = snap.completion
+                    self.warning.set(f"{done.assistant}　{done.at[5:16].replace('T', ' ')} 完成"
+                                     f"　｜　NAS 第 {snap.revision} 版")
                 self.publish_btn.configure(state="normal")
         for side, var in self.surgery.items():
             var.set(bool(self.current and side in self.current.surgery))

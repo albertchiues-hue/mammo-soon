@@ -127,9 +127,12 @@ def test_startup_and_standalone(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Tk on Windows")
-def test_hidden_windows_round_trip(tmp_path, monkeypatch):
+def test_hidden_window_folder_setting(tmp_path, monkeypatch):
+    """The one screen connects to the remembered folder; 停用同步 forgets it."""
     from bridge import prior_window as ui
-    monkeypatch.setattr(ui.messagebox, "askyesno", lambda *args, **kwargs: True)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    nas = tmp_path / "nas"
+    nas.mkdir()
     root = ui.tk.Tk()
     root.withdraw()
     def wait(window):
@@ -139,30 +142,19 @@ def test_hidden_windows_round_trip(tmp_path, monkeypatch):
             root.update()
             time.sleep(.005)
     try:
-        for pc in ("assistant", "physician"):
-            monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / pc))
-            s.configure(tmp_path)
-            window = ui.PriorWindow(root)
-            wait(window)
-            for var, value in zip(window.fields, ("0012345", "SYN-00019", "20260102")):
-                var.set(value)
-            window.load()
-            wait(window)
-            if pc == "assistant":
-                window.taken.set("20240229")
-                window.grade.set("BI-RADS 2")
-                window.add()
-                window.taken.set("20221030")
-                assert window.grade.get() == "院外片"
-                window.add()
-                window.save()
-                wait(window)
-            assert window.rows == [s.Prior(GRADED.taken, "unknown", "reported", "2"), EXTERNAL], window.status.get()
-            assert window.base.revision == 1
-            window.clear()
-            assert not window.rows and not window.tree.get_children() and not window.base
-            for widget in root.winfo_children():
-                widget.destroy()
+        window = ui.PriorWindow(root)
+        wait(window)
+        assert window.folder is None and "選擇資料夾" in window.review.status.get()
+        for widget in root.winfo_children():
+            widget.destroy()
+        s.configure(nas)
+        window = ui.PriorWindow(root)
+        wait(window)
+        assert window.folder == nas and window.location.get() == str(nas)
+        assert window.review.folder == nas
+        window.disable()
+        assert window.folder is None and s.configured_folder() is None
+        assert window.location.get() == "未設定同步資料夾"
     finally:
         root.destroy()
         # PriorWindow holds Tk variables in reference cycles. Collect them here, on

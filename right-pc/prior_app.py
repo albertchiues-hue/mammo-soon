@@ -3,4 +3,4 @@ from bridge.prior_window import main
 
 
 if __name__ == "__main__":
-    main(assistant=True)
+    main()
