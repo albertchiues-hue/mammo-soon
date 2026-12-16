@@ -1,6 +1,10 @@
 """Synthetic RIS worklist preview: rules, parsing, selection. No RIS, PACS or real data."""
 from pathlib import Path
+from types import SimpleNamespace
 import sys
+
+import pytest
+import xlrd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "right-pc"))
 from bridge import prior_batch as b
@@ -39,3 +43,110 @@ def test_bad_rules_file_falls_back(tmp_path):
         path.write_text(raw, encoding="utf-8")
         rules, notice = p.load_rules(path)
         assert rules == p.Rules() and "預設" in notice
+
+
+# ------------------------------------------------------------- sheet -> preview
+
+
+class Sheet:
+    def __init__(self, *rows):
+        self.rows = rows
+        self.nrows = len(rows)
+
+    def row(self, i):
+        return [SimpleNamespace(value=v, ctype=xlrd.XL_CELL_TEXT if isinstance(v, str)
+                                else xlrd.XL_CELL_NUMBER) for v in self.rows[i]]
+
+    def row_values(self, i):
+        return list(self.rows[i])
+
+
+HEAD = ["列", "檢查日", "病歷號", "檢單號", "醫囑名稱", "檢查別", "醫令代碼"]
+
+
+def sheet():
+    return Sheet(
+        HEAD,
+        ["", "20261216", "0012345", "MG-000001", "乳房攝影", "MG", "A1"],      # 2
+        ["", "20261216", "0012345", "AG-000002", "下肢血管攝影", "XA", "B9"],  # 3 same patient, other order
+        ["", "20261216", 12346.0, "MG-000003", "乳房攝影", "MG", "A1"],        # 4 numeric ID
+        ["", "", "", "", "", "", ""],                                       # 5 blank: skipped
+        ["", "20261216", "0012347", "MG-000004", "巡迴乳攝", "MG", "A1"],      # 6
+        ["", "20261216", "0012347", "MG-000004", "巡迴乳攝", "CR", "A1"],      # 7 dup, modality differs
+        ["", "20261216", "0012348", "MG-000005", "篩檢", "MG", "A1"],          # 8
+        ["", "20261215", "0012348", "MG-000005", "篩檢", "MG", "A1"],          # 9 dup, date differs
+        ["", "2026-12-16", "0012349", "MG-000006", "Mammography", "MG", "A1"],  # 10
+        ["", "2026-12-16", "0012349", "MG-000006", "Mammography", "MG", "A1"],  # 11 identical dup
+    )
+
+
+def test_entries_merge_and_hits():
+    pv = p.preview_sheet(sheet(), p.Rules())
+    assert [e.line for e in pv.entries] == [2, 3, 4, 6, 8, 10]
+    by = {e.line: e for e in pv.entries}
+    assert by[2].hit == "名稱含「乳」" and by[3].hit == ""
+    assert by[6].conflict == "第 6、7 列重複，檢查別不同" and by[6].hit == ""
+    assert by[8].row is None and by[8].error == "同一檢單有不同檢查日，請先更正"
+    assert by[10].row == b.Row("0012349", "MG-000006", "20261216")
+
+
+def test_invalid_rows_are_listed_with_reason():
+    by = {e.line: e for e in p.preview_sheet(sheet(), p.Rules()).entries}
+    assert by[4].row is None
+    assert by[4].error == "病歷號或檢單號不是文字格式（可能遺失前導零）"
+
+
+def test_each_invalid_reason_in_order():
+    pv = p.preview_sheet(Sheet(
+        ["檢查日", "病歷號", "檢單號", "醫囑名稱"],
+        ["20261216", "0012345"],                         # 2 short row
+        ["20261216", "12ab", "MG-000001", "乳"],          # 3
+        ["20261216", "0000", "MG-000002", "乳"],          # 4 all zeros
+        ["20261216", "0012345", "M", "乳"],               # 5
+        ["2026-13-40", "0012345", "MG-000003", "乳"],     # 6
+        [20261216.0, "0012345", "MG-000004", "乳"],       # 7 numeric date
+    ), p.Rules())
+    assert [(e.line, e.error) for e in pv.entries] == [
+        (2, "缺少欄位"), (3, "病歷號格式不符"), (4, "病歷號格式不符"),
+        (5, "檢單號格式不符"), (6, "檢查日無法辨識"), (7, "檢查日無法辨識")]
+    assert all(e.row is None and e.hit == "" for e in pv.entries)
+
+
+def test_duplicate_id_columns_are_rejected():
+    with pytest.raises(ValueError, match="唯一的病歷號、檢單號、檢查日"):
+        p.preview_sheet(Sheet(["檢查日", "病歷號", "病歷號碼", "檢單號"],
+                              ["20261216", "0012345", "0012345", "MG-000001"]), p.Rules())
+
+
+def test_name_column_fallback_and_missing():
+    pv = p.preview_sheet(Sheet(["檢查日", "病歷號", "檢單號", "檢查名稱"],
+                               ["20261216", "0012345", "MG-000001", "乳房攝影"]), p.Rules())
+    assert pv.name_header == "檢查名稱" and pv.entries[0].hit == "名稱含「乳」"
+    assert pv.notices == ("未找到「醫囑名稱」，改用「檢查名稱」比對。",)
+    pv = p.preview_sheet(Sheet(["檢查日", "病歷號", "檢單號", "醫囑名稱", "醫囑名稱"],
+                               ["20261216", "0012345", "MG-000001", "乳", "乳"]), p.Rules())
+    assert not pv.use_name and pv.entries[0].hit == ""
+    assert "名稱關鍵字預選已停用" in pv.notices[0]
+
+
+def test_no_rules_and_missing_code_column():
+    pv = p.preview_sheet(Sheet(["檢查日", "病歷號", "檢單號", "醫囑名稱"],
+                               ["20261216", "0012345", "MG-000001", "乳房攝影"]),
+                         p.Rules(keywords=(), codes=("A1",)))
+    assert pv.entries[0].hit == ""
+    assert pv.notices == ("未設定名稱關鍵字，名稱預選已停用。", "醫令代碼欄缺少或重複，代碼預選已停用。")
+
+
+def test_study_key_carried_into_rows():
+    pv = p.preview_sheet(Sheet(["檢查日", "病歷號", "檢單號", "Study Key"],
+                               ["20261215", "00001", "SYN-001", 9876.0],
+                               ["20261215", "00001", "SYN-002", "9877"]), p.Rules())
+    assert [e.row.study_key for e in pv.entries] == ["9876", "9877"]
+
+
+def test_apply_rules_rematches_without_rereading():
+    pv = p.preview_sheet(sheet(), p.Rules())
+    again = p.apply_rules(pv, p.Rules(keywords=("血管",)))
+    by = {e.line: e for e in again.entries}
+    assert by[3].hit == "名稱含「血管」" and by[2].hit == ""
+    assert [e.line for e in again.entries] == [e.line for e in pv.entries]
