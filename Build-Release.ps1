@@ -8,6 +8,25 @@
 #   powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1
 $ErrorActionPreference = 'Stop'
 
+# Endpoint antivirus (Bitdefender here) briefly locks files that were just written, such as the
+# freshly built cv2.pyd, so reading them for the zip can fail with "being used by another process".
+# Retry such a step a few times with a growing pause instead of failing the whole release.
+function Invoke-WithRetry([scriptblock]$Step, [string]$What, [scriptblock]$Cleanup = {}, [int]$Tries = 6) {
+    for ($try = 1; ; $try++) {
+        try {
+            & $Step
+            return
+        } catch {
+            if ($try -ge $Tries -or $_.Exception.Message -notmatch 'being used by another process|access .*denied|存取被拒') {
+                throw
+            }
+            Write-Warning "$What failed ($try/$Tries), retrying: $($_.Exception.Message)"
+            & $Cleanup
+            Start-Sleep -Seconds (5 * $try)
+        }
+    }
+}
+
 $RootDir = $PSScriptRoot
 $Version = (Get-Content -LiteralPath (Join-Path $RootDir 'VERSION') -Raw).Trim()
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
@@ -92,11 +111,16 @@ try {
         throw "Packaged workstation does not report v$Version"
     }
     Copy-Item -LiteralPath (Join-Path $RootDir 'workstation\Check-MammoOCR.cmd') -Destination (Join-Path $OutDir 'MammoSoon')
-    Compress-Archive -Path (Join-Path $OutDir 'MammoSoon') -DestinationPath (Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip")
+    $WsZip = Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip"
+    Invoke-WithRetry -What 'Workstation zip' -Step {
+        Compress-Archive -Path (Join-Path $OutDir 'MammoSoon') -DestinationPath $WsZip -ErrorAction Stop
+    } -Cleanup { Remove-Item -LiteralPath $WsZip -Force -ErrorAction SilentlyContinue }
 
     # 5. Right PC
     & (Join-Path $RootDir 'right-pc\Build-RightPcInstaller.ps1') -DistDir $OutDir -BridgeVersionFile $BridgeVersion -SetupVersionFile $SetupVersion
-    Rename-Item -LiteralPath (Join-Path $OutDir 'MammoSoon-RightPC-Setup.exe') -NewName "MammoSoon-RightPC-Setup-v$Version.exe"
+    Invoke-WithRetry -What 'Right-PC setup rename' -Step {
+        Rename-Item -LiteralPath (Join-Path $OutDir 'MammoSoon-RightPC-Setup.exe') -NewName "MammoSoon-RightPC-Setup-v$Version.exe" -ErrorAction Stop
+    }
 } catch {
     # Leave no half-built folder behind: it would block a retry of the same version
     Remove-Item -LiteralPath $OutDir -Recurse -Force -ErrorAction SilentlyContinue
