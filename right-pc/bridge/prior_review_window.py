@@ -1,6 +1,7 @@
 """Import and review windows for batch prior lookups (assistant PC).
 
-ImportWindow: RIS worklist XLS -> G3PACS (PacsBatch.exe) -> local review store.
+ImportWindow: RIS worklist XLS -> preview (checked orders only) -> G3PACS
+(PacsBatch.exe) -> local review store.
 ReviewWindow: the assistant checks each case (Impression text, BI-RADS, source),
 edits if needed, then publishes it to the shared folder. Nothing reaches the
 shared folder from the import step.
@@ -18,6 +19,8 @@ from . import prior_batch as batch
 from . import prior_images
 from . import prior_review as review
 from . import prior_sync as sync
+from . import worklist_preview as preview
+from .preview_window import PreviewWindow
 
 FONT = "Microsoft JhengHei UI"
 
@@ -63,8 +66,9 @@ class ImportWindow:
         self.win.minsize(560, 260)
         self.open_review = open_review
         self.busy = Busy(self.win)
+        self.preview_window = None
         self.status = tk.StringVar(value="1. G3PACS 停在查詢畫面，選好「病例號」及「儀器」兩個查詢欄位。\n"
-                                         "2. 選 RIS 匯出的待報告名單（.xls）。\n"
+                                         "2. 選 RIS 匯出的名單（.xls），在預覽勾選要查詢的乳攝檢單。\n"
                                          "結果只存在本機，需在審核視窗確認後才會同步到共用資料夾。")
         body = ttk.Frame(self.win, padding=18)
         body.pack(fill="both", expand=True)
@@ -90,22 +94,47 @@ class ImportWindow:
     def start(self):
         if self.busy.active:
             return
-        path = filedialog.askopenfilename(parent=self.win, title="選取 RIS 匯出的待報告名單",
+        if self.preview_window is not None and self.preview_window.win.winfo_exists():
+            self.preview_window.show()
+            return
+        path = filedialog.askopenfilename(parent=self.win, title="選取 RIS 匯出的名單",
                                           filetypes=[("Excel 97–2003", "*.xls")])
         if not path:
             return
         self.start_btn.configure(state="disabled")
-        self.status.set("正在讀取名單並核對 PACS 畫面…")
+        self.status.set("正在讀取名單…")
+
+        def load():
+            rules, notice = preview.load_rules()
+            return rules, notice, preview.read_preview(Path(path), rules)
+
+        self.busy.run(load, self.show_preview, self.fail,
+                      failure="無法讀取名單。請使用 RIS 直接匯出的 XLS。")
+
+    def show_preview(self, value):
+        rules, notice, pv = value
+        self.status.set("請在預覽視窗勾選要查詢的檢單，按「確認匯入」後才會查 PACS。")
+        self.preview_window = PreviewWindow(self.win, pv, rules, notice, self.query,
+                                            lambda: self.fail("已取消，PACS 未動作，名單未匯入。"))
+
+    def query(self, rows):
+        """Only the checked orders reach PACS and the local review store."""
+        self.status.set("正在核對 PACS 畫面…")
 
         def prepare():
-            rows = batch.worklist(Path(path))
             people = batch.patients(rows)
-            if len(people) > 300:
-                raise ValueError("一次最多查詢 300 位病人，請分批匯出。")
+            if len(people) > preview.MAX_PATIENTS:
+                raise ValueError(f"一次最多查詢 {preview.MAX_PATIENTS} 位病人，請分批匯出。")
             return rows, people, batch.start(people, rows)
 
-        self.busy.run(prepare, self.ready, self.fail,
+        self.busy.run(prepare, self.ready, self.back_to_preview,
                       failure="無法啟動 PACS 查詢。請確認名單與 G3PACS 查詢畫面。")
+
+    def back_to_preview(self, message):
+        """PACS never started: show the hidden preview again with the assistant's checks."""
+        self.fail(message)
+        if self.preview_window is not None and self.preview_window.win.winfo_exists():
+            self.preview_window.show()
 
     def ready(self, value):
         rows, people, (proc, ready) = value
@@ -118,8 +147,11 @@ class ImportWindow:
                 "結果只存在本機，待審核後才發布。\n\n開始？"),
                 default="cancel", parent=self.win):
             batch.cancel(proc)
-            self.fail("已取消，PACS 未動作。")
+            self.back_to_preview("已取消，PACS 未動作。可在預覽調整勾選後再確認匯入。")
             return
+        if self.preview_window is not None:
+            self.preview_window.done()
+            self.preview_window = None
         progress: Queue = Queue()
         self.status.set("正在查詢 PACS 舊片…")
 

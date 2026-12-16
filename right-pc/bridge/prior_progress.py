@@ -1,12 +1,14 @@
-"""Read-only NAS totals and optional local worklist matching. No PACS calls."""
+"""Read-only NAS totals and the local review list's progress. No PACS calls.
+
+Overall completion is read in RIS (temp-saved reports), so there is no Excel
+comparison here.
+"""
 from __future__ import annotations
 
 from datetime import date
-from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import ttk
 
-from . import prior_batch as batch
 from . import prior_review as review
 from . import prior_sync as sync
 from .prior_review_window import Busy, FONT
@@ -50,13 +52,12 @@ class ProgressWindow:
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.month = tk.StringVar(value=date.today().isoformat()[:7])
         self.summary = tk.StringVar()
-        self.source = tk.StringVar()
+        self.source = tk.StringVar(value="本機審核名單")
         self.status = tk.StringVar()
         self.view = tk.StringVar(value="全部")
         self.warning = tk.StringVar()
         self.totals = {}
         self.rows = []
-        self.xls = None
         self.column, self.descending = 0, False
         body = ttk.Frame(self.win, padding=16)
         body.pack(fill="both", expand=True)
@@ -80,8 +81,6 @@ class ProgressWindow:
                            values=("全部", "待處理", "已完成", "未署名", "NAS 異常", *sync.ASSISTANTS))
         box.pack(side="left", padx=12)
         box.bind("<<ComboboxSelected>>", self.render)
-        ttk.Button(bar, text="比對 Excel 名單…", command=self.choose).pack(side="right")
-        ttk.Button(bar, text="本機名單", command=self.local).pack(side="right", padx=6)
         table = ttk.Frame(body)
         table.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(table, columns=self.COLS, show="headings", height=15)
@@ -95,40 +94,24 @@ class ProgressWindow:
         scroll.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
         ttk.Label(body, textvariable=self.status, foreground="#085b75").pack(anchor="w", pady=8)
-        ttk.Label(body, text="比對 Excel 只讀取名單，不查 PACS。未署名代表 NAS 有資料，但沒有打字員完成紀錄。").pack(anchor="w")
+        ttk.Label(body, text="未署名代表 NAS 有資料，但沒有打字員完成紀錄。").pack(anchor="w")
         self.reload()
 
     def close(self):
         if not self.busy.active:
             self.win.destroy()
 
-    def choose(self):
-        if self.busy.active:
-            return
-        path = filedialog.askopenfilename(parent=self.win, title="比對 RIS 匯出名單",
-                                          filetypes=[("Excel 97–2003", "*.xls")])
-        if path:
-            self.xls = Path(path)
-            self.reload()
-
-    def local(self):
-        if not self.busy.active:
-            self.xls = None
-            self.reload()
-
     def reload(self):
         if self.busy.active:
             return
-        path = self.xls
         self.rows, self.totals = [], {}
         self.tree.delete(*self.tree.get_children())
-        self.source.set("Excel 名單" if path else "本機審核名單")
         self.summary.set("")
         self.warning.set("")
         self.status.set("正在讀取 NAS…")
 
         def load():
-            records = batch.worklist(path) if path else review.load_all()
+            records = review.load_all()
             snapshots, errors = sync.scan(self.folder)
             return monthly(snapshots), list(match_rows(records, snapshots, errors)), len(errors)
 
@@ -158,4 +141,4 @@ class ProgressWindow:
             if self.view.get() in ("全部", row[3], row[4]) or (self.view.get() == "待處理" and row[3] == "未署名"):
                 self.tree.insert("", "end", values=row, tags=(row[3],))
         self.status.set(f"名單共 {len(self.rows)} 筆　已完成 {completed} 筆　目前顯示 {len(self.tree.get_children())} 筆"
-                        if self.rows else "本機沒有名單。請按「比對 Excel 名單」查看各檢查單進度。")
+                        if self.rows else "本機沒有名單。整體完成進度請看 RIS 暫存狀態。")

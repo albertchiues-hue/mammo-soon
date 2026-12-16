@@ -1,10 +1,8 @@
 """Synthetic worklist / PacsBatch output -> prior-sync folder. No PACS, RIS or real data."""
 from pathlib import Path
-from types import SimpleNamespace
 import sys
 
 import pytest
-import xlrd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "right-pc"))
 from bridge import prior_batch as b
@@ -12,51 +10,19 @@ from bridge import prior_review as r
 from bridge import prior_sync as s
 
 
-# ------------------------------------------------------------- worklist
-
-class Sheet:
-    def __init__(self, *rows):
-        self.rows = rows
-        self.nrows = len(rows)
-
-    def row(self, i):
-        return [SimpleNamespace(value=v, ctype=xlrd.XL_CELL_TEXT if isinstance(v, str)
-                                else xlrd.XL_CELL_NUMBER) for v in self.rows[i]]
-
-    def row_values(self, i):
-        return list(self.rows[i])
+# ------------------------------------------------------------- worklist (read in test_worklist_preview)
 
 
-HEAD = ["狀態", "檢查日", "病歷號", "檢單號"]
-
-
-def test_worklist_rows_and_patients():
-    rows = b.rows_from_sheet(Sheet(
-        HEAD,
-        ["x", "2026-12-15 08:01:02.0", "0012345", "MG-000000000001"],
-        ["x", "2026-12-14 09:00:00.0", "0012345", "MG-000000000002"],
-        ["x", "2026-12-15 10:00:00.0", 12346.0, "MG-000000000003"],      # numeric ID: skipped
-        ["x", "2026-12-15 10:00:00.0", "0012347", "MG-000000000001"],
-        ["x", "2026-12-15 10:00:00.0", "0012347", "MG-000000000001"],    # repeated: skipped
-        ["x", "", "0012348", "MG-000000000009"],                        # no date: skipped
-    ))
-    assert rows == [b.Row("0012345", "MG-000000000001", "20261215"),
-                    b.Row("0012345", "MG-000000000002", "20261214"),
-                    b.Row("0012347", "MG-000000000001", "20261215")]
+def test_patients_query_through_latest_exam():
+    rows = [b.Row("0012345", "MG-000000000001", "20261215"),
+            b.Row("0012345", "MG-000000000002", "20261214"),
+            b.Row("0012347", "MG-000000000001", "20261215")]
     assert b.patients(rows) == [("0012345", "20261215"), ("0012347", "20261215")]
 
 
 def test_optional_study_key():
-    rows = b.rows_from_sheet(Sheet(
-        [*HEAD, "Study Key"], ["x", "20261215", "00001", "SYN-001", 9876.0],
-        ["x", "20261215", "00001", "SYN-002", "9877"]))
-    assert [row.study_key for row in rows] == ["9876", "9877"]
+    rows = [b.Row("00001", "SYN-001", "20261215", "9876"), b.Row("00001", "SYN-002", "20261215", "9877")]
     assert "20261215:SYN-001:9876 20261215:SYN-002:9877" in b.stdin_lines(b.patients(rows), rows)
-
-
-def test_worklist_needs_columns():
-    with pytest.raises(ValueError):
-        b.rows_from_sheet(Sheet(["病歷號", "檢單號"], ["0012345", "MG-000000000001"]))
 
 
 def test_stdin_has_ids_only_there():
@@ -292,9 +258,6 @@ def test_multiple_orders_for_one_patient(tmp_path):
     r.save_batch(rows, people, results, folder=tmp_path)
     assert [(rec.acc, rec.state) for rec in r.load_all(tmp_path)] == [
         ("TEST-01", "none"), ("TEST-02", "found")]
-    with pytest.raises(ValueError):
-        b.rows_from_sheet(Sheet(HEAD, ["", "20240101", "0012345", "TEST-01"],
-                               ["", "20250101", "0012345", "TEST-01"]))
 
 
 def test_batch_cut_short_or_missing_prior():
