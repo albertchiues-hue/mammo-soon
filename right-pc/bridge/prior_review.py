@@ -41,7 +41,7 @@ def store_dir() -> Path:
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return datetime.now().isoformat(timespec="microseconds")
 
 
 @dataclass
@@ -94,9 +94,10 @@ def save(record: Record, folder: Path | None = None) -> None:
     folder = folder or store_dir()
     folder.mkdir(parents=True, exist_ok=True)
     target = _path(folder, record)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(record), ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, target)
+    data = json.dumps(asdict(record), ensure_ascii=False, indent=1).encode("utf-8")
+    if len(data) > LIMIT:
+        raise ValueError("此筆資料超過本機儲存上限。")
+    sync._publish(target, data, replace=True)
 
 
 def delete(record: Record, folder: Path | None = None) -> None:
@@ -132,27 +133,29 @@ def load_all(folder: Path | None = None) -> list[Record]:
 
 
 def purge(folder: Path | None = None, now: datetime | None = None) -> int:
-    """Delete expired records (and unreadable leftovers). Returns how many."""
+    """Delete expired records and legacy review scratch files. Returns how many."""
     folder = folder or store_dir()
     now = now or datetime.now()
     if not folder.is_dir():
         return 0
     removed = 0
     for entry in folder.iterdir():
-        if entry.suffix == ".tmp" or (_NAME.fullmatch(entry.name) and _load(entry) is None):
+        if entry.name.startswith("review-") and entry.suffix == ".tmp":
             entry.unlink(missing_ok=True)
             removed += 1
             continue
         if not _NAME.fullmatch(entry.name):
             continue
         record = _load(entry)
+        if record is None:
+            continue
         try:
             if record.status == "published":
                 expired = datetime.fromisoformat(record.published) + timedelta(days=KEEP_PUBLISHED_DAYS) < now
             else:
                 expired = datetime.fromisoformat(record.created) + timedelta(days=KEEP_PENDING_DAYS) < now
-        except ValueError:
-            expired = True
+        except (TypeError, ValueError):
+            continue
         if expired:
             entry.unlink(missing_ok=True)
             removed += 1
@@ -193,22 +196,28 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
     return counts
 
 
-def publish(record: Record, shared: Path, overwrite: bool = False,
+def publish(record: Record, shared: Path, confirmed: sync.Snapshot | None = None,
             folder: Path | None = None) -> sync.Snapshot:
     """Publish a reviewed record to the shared folder and mark it published.
 
     Only the status changes locally: the stored record keeps the automatic
     result, whatever was edited in `record` before publishing.
 
-    Raises Exists when the shared folder already has a result and `overwrite`
-    is False, so the reviewer can compare before replacing it.
+    A replacement must use the exact snapshot shown to the reviewer.
     """
+    path = _path(folder or store_dir(), record)
+    stored = _load(path)
+    if stored is None or stored.created != record.created or stored.case != record.case:
+        raise sync.Conflict("本機紀錄已更新，請重新整理並核對。")
     result = record.result()
-    base = sync.read(shared, record.case)
-    if base.result is not None and not overwrite:
+    base = confirmed or sync.read(shared, record.case)
+    if base.case != record.case:
+        raise sync.Conflict("核對的個案已改變，請重新載入。")
+    if base.result is not None and confirmed is None:
         raise Exists(base)
     snapshot = sync.publish(shared, base, result)
-    stored = _load(_path(folder or store_dir(), record)) or record
+    if _load(path) != stored:
+        raise sync.Conflict("共用資料已發布。本機紀錄有更新，請重新整理。")
     done = replace(stored, status="published", published=_now())
     save(done, folder)
     return snapshot

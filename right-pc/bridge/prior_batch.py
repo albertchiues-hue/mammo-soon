@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import io
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -97,7 +98,7 @@ def rows_from_sheet(sheet) -> list[Row]:
     if header is None or any(len(v) != 1 for v in cols.values()):
         raise ValueError("名單需有唯一的病歷號、檢單號、檢查日欄位。")
     pc, ac, dc = cols["pid"][0], cols["acc"][0], cols["date"][0]
-    rows, seen = [], set()
+    rows, seen = [], {}
     for r in range(header + 1, sheet.nrows):
         cells = sheet.row(r)
         if max(pc, ac, dc) >= len(cells):
@@ -109,8 +110,10 @@ def rows_from_sheet(sheet) -> list[Row]:
         if not PATIENT_ID.match(pid) or not pid.strip("0") or not ACCESSION.match(acc) or not exam:
             continue
         if (pid, acc) in seen:
+            if seen[pid, acc] != exam:
+                raise ValueError("同一病歷號與檢單號有不同檢查日，請先核對名單。")
             continue
-        seen.add((pid, acc))
+        seen[pid, acc] = exam
         rows.append(Row(pid, acc, exam))
     if not rows:
         raise ValueError("名單中沒有可用的病歷號／檢單號／檢查日。")
@@ -118,15 +121,11 @@ def rows_from_sheet(sheet) -> list[Row]:
 
 
 def patients(rows: list[Row]) -> list[tuple[str, str]]:
-    """One (pid, earliest exam day) per patient, in first-seen order."""
-    order, earliest = [], {}
+    """Query through the latest exam. save_batch filters each order by its own date."""
+    latest = {}
     for row in rows:
-        if row.pid not in earliest:
-            order.append(row.pid)
-            earliest[row.pid] = row.exam
-        else:
-            earliest[row.pid] = min(earliest[row.pid], row.exam)
-    return [(pid, earliest[pid]) for pid in order]
+        latest[row.pid] = max(latest.get(row.pid, ""), row.exam)
+    return list(latest.items())
 
 
 # ---------------------------------------------------------------- protocol
@@ -164,7 +163,10 @@ def parse(line: str, outcomes: list[Outcome]) -> str | None:
         if parts[2] == "failed":
             out.state, out.priors, out.reason = "failed", [], " ".join(parts[3:])
         elif parts[2] == "done":
-            out.state = "found" if out.priors else "none"
+            if parts[3:] != [str(len(out.priors))]:
+                out.state, out.priors, out.reason = "failed", [], "CHECK_count"
+            else:
+                out.state = "found" if out.priors else "none"
         return None
     if len(parts) < 4:
         return None
@@ -191,15 +193,17 @@ def _root() -> Path:
 
 
 def exe_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "PacsBatch.exe"
     return _root() / "build" / "ris-probe" / "PacsBatch.exe"
 
 
 def g3_area() -> int:
     """The one visible G3PACS MDI query area (window handle)."""
-    import sys
-    tools = str(_root() / "tools" / "ris-probe")
-    if tools not in sys.path:
-        sys.path.insert(0, tools)
+    if not getattr(sys, "frozen", False):
+        tools = str(_root() / "tools" / "ris-probe")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
     from pacs_probe import g3_window_classes
     areas: list[int] = []
     g3_window_classes(areas)
@@ -211,6 +215,8 @@ def g3_area() -> int:
 def start(people: list[tuple[str, str]]):
     """Start PacsBatch.exe, hand over the cases on stdin, return (process, first line)."""
     import subprocess
+    if not 1 <= len(people) <= 300:
+        raise ValueError("每次可查詢 1 至 300 位病人，請分批匯出。")
     exe = exe_path()
     if not exe.is_file():
         raise ValueError("找不到 PacsBatch.exe，請先執行 tools\\ris-probe\\Build-Batch.ps1。")
@@ -224,6 +230,9 @@ def start(people: list[tuple[str, str]]):
     except OSError:
         proc.kill()
         raise ValueError("PACS 工具通訊中斷。") from None
+    if "modality_field=False" in first:
+        cancel(proc)
+        raise ValueError("請在 G3PACS 查詢畫面另選一組「儀器」欄位，再重新匯入。")
     if not first.startswith("READY"):
         proc.kill()
         reason = first if first.startswith(("STOP", "CANCELLED")) else "沒有回應"
@@ -277,18 +286,23 @@ class Run:
 def execute(proc, people: list[tuple[str, str]], progress=lambda text: None) -> Run:
     """Send RUN and follow PacsBatch.exe to the end."""
     run = Run([Outcome() for _ in people])
+    finished = False
     try:
         proc.stdin.write("RUN\n")
         proc.stdin.close()
         for raw in proc.stdout:
             line = raw.strip()
-            if line.startswith("STOP") and not run.stop:
+            if line == "DONE":
+                finished = True
+            elif line.startswith("STOP") and not run.stop:
                 run.stop = line
             else:
                 text = parse(line, run.outcomes)
                 if text:
                     progress(text)
-        proc.wait()
+        code = proc.wait()
+        if code or not finished or any(not out.state for out in run.outcomes):
+            run.stop = run.stop or "工具提前結束，請核對未完成的名單。"
     except OSError:
         run.stop = run.stop or "STOP pipe"
     return run

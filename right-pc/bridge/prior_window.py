@@ -164,6 +164,14 @@ class PriorWindow:
             messagebox.askyesno("放棄修改", "尚有未發布資料。確定放棄？", parent=self.root))
 
     def close(self):
+        for child in (self.imports, self.reviews):
+            if child and child.win.winfo_exists() and child.busy.active:
+                self.status.set("正在查詢或發布，請等完成再關閉。")
+                return
+        if self.reviews and self.reviews.win.winfo_exists():
+            self.reviews.close()
+            if self.reviews.win.winfo_exists():
+                return
         if self.discard():
             self.root.destroy()
 

@@ -43,7 +43,7 @@ def test_worklist_rows_and_patients():
     assert rows == [b.Row("0012345", "MG-000000000001", "20261215"),
                     b.Row("0012345", "MG-000000000002", "20261214"),
                     b.Row("0012347", "MG-000000000001", "20261215")]
-    assert b.patients(rows) == [("0012345", "20261214"), ("0012347", "20261215")]
+    assert b.patients(rows) == [("0012345", "20261215"), ("0012347", "20261215")]
 
 
 def test_worklist_needs_columns():
@@ -121,7 +121,7 @@ def test_batch_goes_to_local_review_not_shared(tmp_path):
         r.publish(first, shared, folder=local)
     assert exists.value.snapshot.revision == 1
     first.priors[0].grade = "2"
-    r.publish(first, shared, overwrite=True, folder=local)
+    r.publish(first, shared, confirmed=exists.value.snapshot, folder=local)
     assert s.read(shared, first.case).revision == 2
 
 
@@ -222,7 +222,7 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
     rec = r.Record("0012345", "MG-000000000001", "2026-12-15", "found",
                    priors=[r.Item("2025-12-01", "reported", "2", "2", IMP),
                            r.Item("2023-01-01", "unknown")],
-                   created="2026-12-15T08:00:00")
+                   created=r._now())
     r.save(rec)
     monkeypatch.setattr(ui.messagebox, "askyesno", lambda *a, **k: True)
     root = ui.tk.Tk()
@@ -235,7 +235,7 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
         assert win.text.get("1.0", "end").strip() == IMP     # newest prior selected first
         win.grade.set("3")
         win.source.set("院內")
-        win.apply()
+        win.editors[0].event_generate("<<ComboboxSelected>>")
         assert win.dirty and win.current.priors[0].grade == "3"
         assert list(shared.iterdir()) == []                   # still nothing shared
         win.publish()
@@ -254,3 +254,39 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
         root.destroy()
         win = None
         gc.collect()   # free Tk variables on this thread (see test_prior_sync)
+
+def test_multiple_orders_for_one_patient(tmp_path):
+    rows = [b.Row("0012345", "TEST-01", "20240101"), b.Row("0012345", "TEST-02", "20260101")]
+    people = b.patients(rows)
+    assert people == [("0012345", "20260101")]
+    results = run_batch(["PRIOR 0 20250101 unread", "CASE 0 done 1"], people)
+    r.save_batch(rows, people, results, folder=tmp_path)
+    assert [(rec.acc, rec.state) for rec in r.load_all(tmp_path)] == [
+        ("TEST-01", "none"), ("TEST-02", "found")]
+    with pytest.raises(ValueError):
+        b.rows_from_sheet(Sheet(HEAD, ["", "20240101", "0012345", "TEST-01"],
+                               ["", "20250101", "0012345", "TEST-01"]))
+
+
+def test_batch_cut_short_or_missing_prior():
+    people = [("0012345", "20260101")]
+    run = b.execute(FakeProc(["CASE 0 start", "CASE 0 done 1", "DONE"]), people)
+    assert run.outcomes[0].state == "failed"
+    assert b.execute(FakeProc(["CASE 0 start"]), people).stop
+
+
+def test_newer_review_or_shared_revision_blocks_stale_confirmation(tmp_path):
+    local = tmp_path / "assistant"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    rec = r.Record("0012345", "TEST-01", "2026-01-01", "none", created="2026-01-01T08:01:00")
+    r.save(rec, local)
+    initial = s.publish(shared, s.Snapshot(rec.case), s.Result("failed"))
+    newer = s.publish(shared, initial, s.Result("found", (s.Prior("2024-01-01", "external", "image_only"),)))
+    with pytest.raises(s.Conflict):
+        r.publish(rec, shared, confirmed=initial, folder=local)
+    r.save(r.replace(rec, created="2026-01-01T08:03:00"), local)
+    with pytest.raises(s.Conflict):
+        r.publish(rec, shared, confirmed=newer, folder=local)
+    assert s.read(shared, rec.case) == newer
+    assert r.load_all(local)[0].status == "pending"

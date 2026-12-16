@@ -8,6 +8,7 @@ shared folder from the import step.
 from __future__ import annotations
 
 from pathlib import Path
+from copy import deepcopy
 from queue import Empty, Queue
 import threading
 import tkinter as tk
@@ -29,6 +30,7 @@ class Busy:
 
     def run(self, fn, done, fail, failure="操作失敗。"):
         self.active = True
+        self.win.attributes("-disabled", True)
         q: Queue = Queue()
 
         def worker():
@@ -46,6 +48,7 @@ class Busy:
                 self.win.after(100, poll)
                 return
             self.active = False
+            self.win.attributes("-disabled", False)
             (done if ok else fail)(value)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -59,7 +62,7 @@ class ImportWindow:
         self.win.minsize(560, 260)
         self.open_review = open_review
         self.busy = Busy(self.win)
-        self.status = tk.StringVar(value="1. G3PACS 停在查詢畫面，一組欄位選為「病例號」。\n"
+        self.status = tk.StringVar(value="1. G3PACS 停在查詢畫面，選好「病例號」及「儀器」兩個查詢欄位。\n"
                                          "2. 選 RIS 匯出的待報告名單（.xls）。\n"
                                          "結果只存在本機，需在審核視窗確認後才會同步到共用資料夾。")
         body = ttk.Frame(self.win, padding=18)
@@ -222,8 +225,8 @@ class ReviewWindow:
             ttk.Label(edit, text=label).grid(row=0, column=i, sticky="w")
             box = ttk.Combobox(edit, textvariable=var, values=values, state="readonly", width=12)
             box.grid(row=1, column=i, sticky="w", padx=(0, 8))
+            box.bind("<<ComboboxSelected>>", self.apply)
             self.editors.append(box)
-        ttk.Button(edit, text="套用到此舊片", command=self.apply).grid(row=1, column=3)
         ttk.Button(edit, text="移除此舊片", command=self.remove).grid(row=1, column=4, padx=(6, 0))
 
         imp = ttk.LabelFrame(right, text="報告 Impression（唯讀）", padding=6)
@@ -256,6 +259,8 @@ class ReviewWindow:
         self.win.destroy()
 
     def reload(self):
+        if self.busy.active:
+            return
         if self.dirty and not messagebox.askyesno("放棄修改", "目前這筆有未發布的修改。確定重新整理？",
                                                   parent=self.win):
             return
@@ -275,12 +280,12 @@ class ReviewWindow:
         if not sel:
             return
         rec = self.records[int(sel[0])]
-        if rec is self.current:
+        if self.current and rec.case == self.current.case:
             return
         if self.dirty and not messagebox.askyesno("放棄修改", "目前這筆有未發布的修改。確定切換？", parent=self.win):
-            self.cases.selection_set(str(self.records.index(self.current)))
+            self.cases.selection_set(str(next(i for i, r in enumerate(self.records) if r.case == self.current.case)))
             return
-        self.show(rec)
+        self.show(deepcopy(rec))
 
     def show(self, rec):
         self.current = rec
@@ -352,7 +357,7 @@ class ReviewWindow:
         self.dirty = True
         self.status.set("已修改，尚未發布。")
 
-    def apply(self):
+    def apply(self, event=None):
         sel = self.priors.selection()
         if not sel or not self.current:
             self.status.set("請先選一筆舊片。")
@@ -416,9 +421,9 @@ class ReviewWindow:
                 f"{sync.STATES[result.state]}，舊片 {len(result.priors)} 筆，其中 {graded} 筆有 BI-RADS。\n\n"
                 "已核對 Impression 與分級，確定發布到共用資料夾？"), parent=self.win):
             return
-        self.attempt(rec, folder, overwrite=False)
+        self.attempt(deepcopy(rec), folder, confirmed=None)
 
-    def attempt(self, rec, folder, overwrite):
+    def attempt(self, rec, folder, confirmed):
         self.publish_btn.configure(state="disabled")
         self.status.set("正在發布…")
 
@@ -433,7 +438,7 @@ class ReviewWindow:
 
         def go():
             try:
-                return ("ok", review.publish(rec, folder, overwrite=overwrite))
+                return ("ok", review.publish(rec, folder, confirmed=confirmed))
             except review.Exists as e:
                 return ("exists", e.snapshot)
 
@@ -443,10 +448,15 @@ class ReviewWindow:
                 done(snap)
                 return
             old = snap.result
+            details = "\n".join(
+                f"{p.taken}  {sync.SOURCES[p.source]}  {sync.REPORTS[p.report]}  {p.grade or '—'}"
+                for p in old.priors[:8])
+            if len(old.priors) > 8:
+                details += f"\n另有 {len(old.priors) - 8} 筆，完整內容可於舊片同步視窗查看。"
             if messagebox.askyesno("共用資料夾已有資料", (
                     f"共用資料夾已有第 {snap.revision} 版：{sync.STATES[old.state]}，舊片 {len(old.priors)} 筆。\n"
-                    "可能是別人手動輸入或先前已發布。\n\n要用這次審核的內容取代嗎？"), parent=self.win):
-                self.attempt(rec, folder, overwrite=True)
+                    f"{details}\n\n要用這次審核的內容取代嗎？"), default="no", parent=self.win):
+                self.attempt(rec, folder, confirmed=snap)
             else:
                 fail("未發布，共用資料夾維持原樣。")
 

@@ -97,7 +97,8 @@ sealed class PacsBatch : PacsSession
         CheckLayout();
         var edit = Field();
         Check(Value(edit) == patient);   // nobody typed into PACS since our last step
-        PacsLocate.ClearOthers(list, Modality);
+        if (!PacsLocate.ClearOthers(list, Modality))
+            throw new InvalidOperationException("LOCATE_MODALITY");
         ((ValuePattern)edit.GetCurrentPattern(ValuePattern.Pattern)).SetValue(id);
         var handle = PatientBox(edit, id);
         patient = id;
@@ -133,13 +134,14 @@ sealed class PacsBatch : PacsSession
         foreach (var r in Selectable(rows)) usable.Add(r.Key);
         var byDay = new SortedDictionary<DateTime,string>(Comparer<DateTime>.Create((a, b) => b.CompareTo(a)));
         for (int i = 0; i < rows.Count; ++i) {
-            if (!IsMammo(Text(i, "儀器"))) continue;
+            Check(Text(i, "流水單號") == rows[i].Key);
+            Check(IsMammo(Text(i, "儀器")));
             var day = Day(Text(i, "檢查日期"));
-            if (day == null || day.Value >= exam) continue;
+            Check(day.HasValue);
+            if (day.Value >= exam) continue;
             string acc = usable.Contains(rows[i].Key) ? rows[i].Key : null;
-            string have;
-            if (!byDay.TryGetValue(day.Value, out have)) byDay[day.Value] = acc;
-            else if (have == null && acc != null) byDay[day.Value] = acc;
+            if (!byDay.ContainsKey(day.Value)) byDay[day.Value] = acc;
+            else byDay[day.Value] = null; // Same day, multiple studies: review manually.
         }
         return new List<KeyValuePair<DateTime,string>>(byDay);
     }
@@ -174,6 +176,12 @@ sealed class PacsBatch : PacsSession
                 }
                 Console.WriteLine("PRIOR {0} {1} unread", index, day);
             }
+            var current = Rows();
+            Check(current.Count == rows.Count);
+            for (int i = 0; i < rows.Count; ++i) Check(current[i].Key == rows[i].Key);
+            var confirmed = Priors(current, c.Exam);
+            Check(confirmed.Count == priors.Count);
+            for (int i = 0; i < priors.Count; ++i) Check(confirmed[i].Equals(priors[i]));
             Console.WriteLine("CASE {0} done {1}", index, priors.Count);
         } catch (InvalidOperationException e) {
             if ((e.Message ?? "").StartsWith("LOCATE_")) throw;
