@@ -176,9 +176,26 @@ class PriorWindow:
         if self.discard():
             self.root.destroy()
 
+    def totals_busy(self):
+        return bool(self.progress and self.progress.win.winfo_exists() and self.progress.busy.active)
+
+    def leave_folder(self):
+        """Before the folder changes: edits discarded and the totals window
+        (which reads only the folder it was opened with) closed. Not while
+        that window is still reading."""
+        if self.totals_busy():
+            self.status.set("請等進度與月統計讀取完成再更換資料夾。")
+            return False
+        if not self.discard():
+            return False
+        if self.progress and self.progress.win.winfo_exists():
+            self.progress.close()
+        self.progress = None
+        return True
+
     def choose(self):
         path = filedialog.askdirectory(parent=self.root, mustexist=True, title="選擇院內專用共用資料夾")
-        if path and self.discard():
+        if path and self.leave_folder():
             self.connect(Path(path), remember=True)
 
     def connect(self, folder, remember):
@@ -197,7 +214,7 @@ class PriorWindow:
         self.run(open_folder, ready)
 
     def disable(self):
-        if self.discard():
+        if self.leave_folder():
             try:
                 sync.configure(None)
             except OSError:

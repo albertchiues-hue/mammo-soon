@@ -177,3 +177,56 @@ def test_hidden_windows_round_trip(tmp_path, monkeypatch):
         window = None
         import gc
         gc.collect()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Tk on Windows")
+def test_folder_change_closes_totals_window(tmp_path, monkeypatch):
+    """The totals window reads only the folder it was opened with: changing or
+    disabling the folder closes it, but not while it is still reading."""
+    from bridge import prior_window as ui
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    old, new = tmp_path / "nas-old", tmp_path / "nas-new"
+    old.mkdir()
+    new.mkdir()
+    s.configure(old)
+    root = ui.tk.Tk()
+    root.withdraw()
+    def settle(window):
+        deadline = time.monotonic() + 5
+        while window.busy or (window.progress and window.progress.busy.active):
+            assert time.monotonic() < deadline
+            root.update()
+            time.sleep(.005)
+    try:
+        window = ui.PriorWindow(root)
+        settle(window)
+        assert window.folder == old
+        window.track()                                # totals read the old folder
+        stats = window.progress
+        settle(window)
+        assert stats.folder == old
+
+        monkeypatch.setattr(ui.filedialog, "askdirectory", lambda **kwargs: str(new))
+        stats.busy.active = True                      # still reading: keep everything
+        window.choose()
+        assert window.folder == old and window.progress is stats and stats.win.winfo_exists()
+        assert "進度與月統計" in window.status.get()
+        stats.busy.active = False
+
+        window.choose()                               # the old totals window goes
+        settle(window)
+        assert window.folder == new and s.configured_folder() == new
+        assert window.progress is None and not stats.win.winfo_exists()
+
+        window.track()                                # a new one reads the new folder
+        stats = window.progress
+        settle(window)
+        assert stats.folder == new
+        window.disable()                              # and 停用同步 closes it too
+        assert window.progress is None and not stats.win.winfo_exists()
+        assert window.folder is None and s.configured_folder() is None
+    finally:
+        root.destroy()
+        window = stats = None                         # collect Tk variables on this thread
+        import gc
+        gc.collect()
