@@ -2,8 +2,8 @@
 
 Patient IDs and accessions go to PacsBatch.exe on stdin and never appear on a
 command line or in a log. Reports are read and graded inside PacsBatch.exe
-(tools/ris-probe/BiRads.cs); only the BI-RADS category and the Impression
-section come back. Results go to the local review store (prior_review), not to
+(tools/ris-probe/BiRads.cs); only the BI-RADS category and a review excerpt
+(Impression or last 15 lines) come back. Results go to the local review store (prior_review), not to
 the shared folder: the assistant publishes each case after checking it.
 """
 from __future__ import annotations
@@ -174,7 +174,8 @@ def parse(line: str, outcomes: list[Outcome]) -> str | None:
         impression = ""
         if parts[5] != "-":
             try:
-                impression = base64.b64decode(parts[5], validate=True).decode("utf-8")[:4000]
+                excerpt = base64.b64decode(parts[5], validate=True).decode("utf-8")
+                impression = excerpt[:4000] if grade else "\n".join(excerpt.splitlines()[-15:])
             except (ValueError, UnicodeDecodeError):
                 impression = ""
         out.priors.append((taken, "reported", grade, impression))
@@ -191,6 +192,9 @@ def _root() -> Path:
 
 
 def exe_path() -> Path:
+    import sys
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "PacsBatch.exe"
     return _root() / "build" / "ris-probe" / "PacsBatch.exe"
 
 
@@ -198,7 +202,7 @@ def g3_area() -> int:
     """The one visible G3PACS MDI query area (window handle)."""
     import sys
     tools = str(_root() / "tools" / "ris-probe")
-    if tools not in sys.path:
+    if not getattr(sys, "frozen", False) and tools not in sys.path:
         sys.path.insert(0, tools)
     from pacs_probe import g3_window_classes
     areas: list[int] = []

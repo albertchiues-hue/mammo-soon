@@ -1,23 +1,27 @@
-"""Standalone assistant and physician review window. No bridge or RIS calls."""
+"""Standalone typist and physician window. No bridge or RIS calls.
+
+One window, two tabs sharing one NAS folder and one task lock:
+- 匯入舊片與打字員確認: RIS worklist -> PACS -> local store -> review -> NAS.
+- 手動輸入與查閱: load one case from the NAS, view or correct it.
+"""
 from __future__ import annotations
 
 from pathlib import Path
-from queue import Empty, Queue
-import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import prior_review_window as review_window
+from .prior_progress import ProgressWindow
 from . import prior_sync as sync
 
 
 class PriorWindow:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, assistant=False):
         self.root = root
-        root.title("Mammo Soon　｜　舊片同步")
-        root.minsize(750, 500)
+        root.title("Mammo Soon　｜　乳攝舊片")
+        root.minsize(1000, 720)
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
         root.option_add("*Font", "{Microsoft JhengHei UI} 10")
         style = ttk.Style()
         style.configure("Treeview", rowheight=29, font=("Microsoft JhengHei UI", 10))
@@ -25,20 +29,32 @@ class PriorWindow:
         self.base = None
         self.dirty = False
         self.rows = []
-        self.busy = False
-        self.imports = None
-        self.reviews = None
+        self.tasks = review_window.Busy(root)
+        self.progress = None
+        self.details = tk.StringVar()
         self.status = tk.StringVar(value="選擇兩台電腦都能存取的院內資料夾。")
         self.location = tk.StringVar(value="未設定同步資料夾")
         self.fields = [tk.StringVar() for _ in range(3)]
         self.state = tk.StringVar()
         self.taken = tk.StringVar()
-        self.source = tk.StringVar()
-        self.report = tk.StringVar()
         self.grade = tk.StringVar()
 
-        body = ttk.Frame(root, padding=18)
-        body.grid(sticky="nsew")
+        top = ttk.Frame(root, padding=(14, 10, 14, 6))
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top, text="乳攝舊片", font=("Microsoft JhengHei UI", 16, "bold")).pack(side="left")
+        ttk.Button(top, text="停用同步", command=self.disable).pack(side="right")
+        ttk.Button(top, text="選擇資料夾…", command=self.choose).pack(side="right", padx=6)
+        ttk.Button(top, text="進度與月統計", command=self.track).pack(side="right", padx=6)
+        ttk.Label(top, textvariable=self.location, foreground="#506070", wraplength=560).pack(
+            side="left", padx=14)
+
+        self.tabs = ttk.Notebook(root)
+        self.tabs.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
+        self.review = review_window.ReviewWindow(self.tabs, lambda: self.folder, self.tasks)
+        body = ttk.Frame(self.tabs, padding=18)
+        self.tabs.add(self.review.win, text="  匯入舊片與打字員確認  ")
+        self.tabs.add(body, text="  手動輸入與查閱  ")
+        self.tabs.select(self.review.win if assistant else body)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(4, weight=1)
         def line(row):
@@ -46,14 +62,6 @@ class PriorWindow:
             frame.grid(row=row, column=0, sticky="ew", pady=5)
             return frame
 
-        top = line(0)
-        ttk.Label(top, text="乳攝舊片", font=("Microsoft JhengHei UI", 16, "bold")).pack(side="left")
-        ttk.Button(top, text="停用同步", command=self.disable).pack(side="right")
-        ttk.Button(top, text="選擇資料夾…", command=self.choose).pack(side="right", padx=6)
-        ttk.Button(top, text="舊片審核", command=self.review).pack(side="right")
-        ttk.Button(top, text="匯入名單查舊片…", command=self.batch).pack(side="right", padx=(0, 6))
-        ttk.Label(body, textvariable=self.location, foreground="#506070", wraplength=690).grid(
-            row=1, column=0, sticky="w")
         case = line(2)
         self.inputs = []
         for col, (var, label, width) in enumerate(zip(self.fields,
@@ -72,11 +80,12 @@ class PriorWindow:
                                       values=list(sync.STATES.values()), width=16)
         self.state_box.pack(side="left", padx=8)
         self.state_box.bind("<<ComboboxSelected>>", self.change_state)
+        ttk.Label(bar, textvariable=self.details, wraplength=365, foreground="#085b75").pack(side="left")
         self.remove_btn = ttk.Button(bar, text="移除選取列", command=self.remove)
         self.remove_btn.pack(side="right")
         table = line(4)
         table.grid(sticky="nsew")
-        cols = ("舊片攝影日", "來源", "報告狀態", "BI-RADS")
+        cols = ("舊片攝影日", "檢查結果")
         self.tree = ttk.Treeview(table, columns=cols, show="headings", height=6, selectmode="browse")
         for label in cols:
             self.tree.heading(label, text=label)
@@ -90,9 +99,7 @@ class PriorWindow:
         self.editors = []
         for i, (label, var, values) in enumerate([
             ("舊片日期 YYYYMMDD", self.taken, None),
-            ("來源", self.source, list(sync.SOURCES.values())),
-            ("報告狀態", self.report, list(sync.REPORTS.values())),
-            ("BI-RADS（可留空）", self.grade, sync.GRADES),
+            ("檢查結果", self.grade, sync.CHOICES),
         ]):
             edit.columnconfigure(i, weight=1)
             ttk.Label(edit, text=label).grid(row=0, column=i, sticky="w")
@@ -100,7 +107,6 @@ class PriorWindow:
                       ttk.Combobox(edit, textvariable=var, values=values, width=14))
             widget.grid(row=1, column=i, sticky="ew", padx=(0, 8))
             self.editors.append(widget)
-        self.editors[2].bind("<<ComboboxSelected>>", self.grade_state)
         self.add_btn = ttk.Button(edit, text="加入舊片", command=self.add)
         self.add_btn.grid(row=1, column=4)
         ttk.Button(edit, text="清除輸入", command=self.clear_editor).grid(row=1, column=5, padx=(5, 0))
@@ -109,7 +115,7 @@ class PriorWindow:
         self.save_btn = ttk.Button(bottom, text="發布至共用資料夾", command=self.save)
         self.save_btn.pack(side="right")
         ttk.Label(bottom, textvariable=self.status, foreground="#085b75", wraplength=540).pack(side="left")
-        ttk.Label(body, text="僅供人工覆核。未讀到資料不代表無舊片。此處不會寫入 RIS。",
+        ttk.Label(body, text="僅顯示最近三筆，較早資料一併保留。未讀到資料不代表無舊片。此處不會寫入 RIS。",
                   foreground="#506070").grid(row=8, column=0, sticky="w")
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.reset()
@@ -121,61 +127,44 @@ class PriorWindow:
             if folder:
                 self.connect(folder, remember=False)
 
+    @property
+    def busy(self):
+        return self.tasks.active
+
     def run(self, fn, done, message="正在存取共用資料夾…",
             failure="同步失敗。請確認連線與權限，重新載入以核對發布狀態。"):
-        # Never do network filesystem I/O in the event loop. Lock inputs while
-        # in flight so that late responses cannot appear under another case.
-        self.busy = True
+        # Never do network filesystem I/O in the event loop. The shared task
+        # lock freezes both tabs, so a late answer cannot land under another case.
+        if self.busy:
+            return
         self.status.set(message)
-        states = []
-        def freeze(widget):
-            if isinstance(widget, (ttk.Entry, ttk.Button)):
-                states.append((widget, widget.cget("state")))
-                widget.configure(state="disabled")
-            for child in widget.winfo_children():
-                freeze(child)
-        freeze(self.root)
-        q = Queue()
-        def worker():
-            try:
-                q.put((fn(), None))
-            except ValueError as e:
-                q.put((None, str(e)))
-            except Exception:
-                q.put((None, failure))
-        def poll():
-            try:
-                value, err = q.get_nowait()
-            except Empty:
-                self.root.after(80, poll)
-                return
-            self.busy = False
-            for widget, state in states:
-                widget.configure(state=state)
-            if err:
-                self.status.set(err)
-            else:
-                done(value)
-        threading.Thread(target=worker, daemon=True).start()
-        self.root.after(80, poll)
+        self.tasks.run(fn, done, self.status.set, failure)
 
     def discard(self):
         return not self.busy and (not (self.dirty or self.pending()) or
             messagebox.askyesno("放棄修改", "尚有未發布資料。確定放棄？", parent=self.root))
 
+    def discard_all(self):
+        """Both tabs: before the folder changes or the window closes."""
+        return self.review.discard() and self.discard()
+
     def close(self):
-        if self.discard():
+        if self.busy or (self.progress and self.progress.win.winfo_exists() and
+                         self.progress.busy.active):
+            messagebox.showinfo("處理中", "請等 PACS 查詢或 NAS 存取完成再關閉。", parent=self.root)
+            return
+        if self.discard_all():
             self.root.destroy()
 
     def choose(self):
         path = filedialog.askdirectory(parent=self.root, mustexist=True, title="選擇院內專用共用資料夾")
-        if path and self.discard():
+        if path and self.discard_all():
             self.connect(Path(path), remember=True)
 
     def connect(self, folder, remember):
         self.reset()
         self.folder = None
-        self.location.set("尚未連線")
+        self.location.set("正在連線至共用資料夾…")
         def open_folder():
             count = len(sync.index(folder))
             if remember:
@@ -184,11 +173,17 @@ class PriorWindow:
         def ready(count):
             self.folder = folder
             self.location.set(str(folder))
-            self.status.set(f"索引共 {count} 筆本次檢查。請輸入資料後載入。")
-        self.run(open_folder, ready)
+            self.status.set(f"NAS 共 {count} 筆。請輸入資料後載入。")
+            self.review.reload(force=True)
+        def failed(message):
+            self.location.set("無法連線，請重新選擇共用資料夾。")
+            self.status.set(message)
+            self.review.reload(force=True)
+        self.status.set("正在存取共用資料夾…")
+        self.tasks.run(open_folder, ready, failed, "無法讀取共用資料夾，請確認連線與權限。")
 
     def disable(self):
-        if self.discard():
+        if self.discard_all():
             try:
                 sync.configure(None)
             except OSError:
@@ -196,11 +191,13 @@ class PriorWindow:
                 return
             self.folder = None
             self.reset()
+            self.review.reload(force=True)
             self.location.set("未設定同步資料夾")
             self.status.set("本機已停用，共用檔案維持原樣。")
 
     def reset(self):
         self.base = None
+        self.details.set("")
         self.dirty = False
         self.rows = []
         self.state.set("")
@@ -229,6 +226,7 @@ class PriorWindow:
         if self.discard():
             folder = self.folder
             self.base = None
+            self.details.set("")
             self.rows = []
             self.dirty = False
             self.state.set("")
@@ -243,38 +241,35 @@ class PriorWindow:
         self.load_btn.configure(text="重新載入")
         self.dirty = False
         result = snapshot.result
-        self.rows = list(result.priors) if result else []
-        self.state.set(sync.STATES[result.state] if result else "")
+        self.rows = sorted(result.priors, key=lambda p: p.taken, reverse=True) if result else []
+        done = snapshot.completion
+        details = [f"{done.assistant}　{done.at.replace('T', ' ')} 完成"] if done else []
+        if result and result.masses:
+            details.append("腫塊　" + "、".join(sync.SITES[s] for s in result.masses))
+        if result and result.operated_sides:
+            details.append("手術　" + "、".join(sync.SIDES[s] for s in result.operated_sides))
+        self.details.set("\n".join(details))
+        self.state.set(sync.STATES[result.state] if result else sync.STATES["first"])
         self.status.set(f"已載入第 {snapshot.revision} 版，請核對。" if result else "尚無同步紀錄。")
         self.render()
 
     def render(self):
         self.tree.delete(*self.tree.get_children())
-        for i, row in enumerate(self.rows):
-            grade = row.grade or ("待核對" if row.report == "reported" else "—")
-            self.tree.insert("", "end", iid=str(i), values=(
-                row.taken, sync.SOURCES[row.source], sync.REPORTS[row.report], grade))
+        for i, row in enumerate(self.rows[:3]):
+            self.tree.insert("", "end", iid=str(i), values=(row.taken, row.label))
         self.state_box.configure(state="readonly" if self.base else "disabled")
         self.remove_btn.configure(state="normal" if self.rows else "disabled")
         self.save_btn.configure(state="normal" if self.base and self.dirty else "disabled")
         for i, widget in enumerate(self.editors):
             widget.configure(state=("readonly" if i else "normal") if self.base else "disabled")
         self.add_btn.configure(state="normal" if self.base else "disabled")
-        self.grade_state()
-
-    def grade_state(self, event=None):
-        active = self.base and self.report.get() == sync.REPORTS["reported"]
-        if not active:
-            self.grade.set("")
-        self.editors[3].configure(state="readonly" if active else "disabled")
 
     def pending(self):
-        return any(v.get() for v in (self.taken, self.source, self.report, self.grade))
+        return bool(self.taken.get()) or self.grade.get() != sync.EXTERNAL
 
     def clear_editor(self):
-        for var in (self.taken, self.source, self.report, self.grade):
-            var.set("")
-        self.grade_state()
+        self.taken.set("")
+        self.grade.set(sync.EXTERNAL)
 
     def change_state(self, event=None):
         if self.rows and self.state.get() != sync.STATES["found"]:
@@ -290,12 +285,11 @@ class PriorWindow:
         for key, label in options.items():
             if var.get() == label:
                 return key
-        raise ValueError("請選擇查詢結果、來源和報告狀態。")
+        raise ValueError("請選擇查詢結果。")
 
     def add(self):
         try:
-            row = sync.Prior(sync.day(self.taken.get().strip()), self.key(sync.SOURCES, self.source),
-                             self.key(sync.REPORTS, self.report), self.grade.get())
+            row = sync.Prior.from_label(sync.day(self.taken.get().strip()), self.grade.get())
             sync.Result("found", (*self.rows, row)).validate(self.base.case)
         except ValueError as exc:
             self.status.set(str(exc))
@@ -311,7 +305,7 @@ class PriorWindow:
         if selected:
             del self.rows[int(selected[0])]
             if not self.rows:
-                self.state.set("")
+                self.state.set(sync.STATES["first"])
             self.change_state()
 
     def save(self):
@@ -320,7 +314,9 @@ class PriorWindow:
             return
         base, folder = self.base, self.folder
         try:
-            result = sync.Result(self.key(sync.STATES, self.state), tuple(self.rows))
+            previous = base.result or sync.Result("first")
+            result = sync.Result(self.key(sync.STATES, self.state), tuple(self.rows),
+                                 previous.sites, previous.masses, previous.surgery)
             result.validate(base.case)
         except ValueError as exc:
             self.status.set(str(exc))
@@ -334,25 +330,25 @@ class PriorWindow:
             self.status.set(f"已同步第 {snapshot.revision} 版。")
         self.run(lambda: sync.publish(folder, base, result), saved)
 
-    # ------------------------------------------- worklist -> PACS -> local review
+    # -------------------------------------------------------- physician totals
 
-    def batch(self):
-        """Import window: worklist -> PACS -> local review store (nothing shared)."""
-        if self.imports is not None and self.imports.win.winfo_exists():
-            self.imports.win.lift()
+    def track(self):
+        if not self.folder:
+            self.status.set("請先選擇 NAS 共用資料夾。")
             return
-        self.imports = review_window.ImportWindow(self.root, self.review)
-
-    def review(self):
-        """Review window: check each case, then publish it to the shared folder."""
-        if self.reviews is not None and self.reviews.win.winfo_exists():
-            self.reviews.win.lift()
-            self.reviews.reload()
+        if self.progress and self.progress.win.winfo_exists():
+            self.progress.win.lift()
+            if self.progress.busy.active:
+                return
+            self.progress.folder = self.folder
+            self.progress.reload()
             return
-        self.reviews = review_window.ReviewWindow(self.root, lambda: self.folder)
+        self.progress = ProgressWindow(self.root, self.folder)
 
 
-def main():
+def main(*, assistant=False):
+    """`assistant=True` (the typist's MammoSoon-Priors.exe) opens on the
+    import/review tab; the RIS bridge's --prior-sync opens on manual entry."""
     root = tk.Tk()
-    PriorWindow(root)
+    PriorWindow(root, assistant=assistant)
     root.mainloop()

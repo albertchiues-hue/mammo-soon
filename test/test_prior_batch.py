@@ -217,24 +217,43 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
     import time
     from bridge import prior_review_window as ui
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "assistant"))
+    s.remember(s.ASSISTANTS[0])
     shared = tmp_path / "shared"
     shared.mkdir()
     rec = r.Record("0012345", "MG-000000000001", "2026-12-15", "found",
                    priors=[r.Item("2025-12-01", "reported", "2", "2", IMP),
-                           r.Item("2023-01-01", "unknown")],
-                   created="2026-12-15T08:00:00")
+                           r.Item("2023-01-01", "unknown"),
+                           r.Item("2022-01-01", "reported", impression="Unclear report tail")],
+                   created=r._now())
     r.save(rec)
     monkeypatch.setattr(ui.messagebox, "askyesno", lambda *a, **k: True)
     root = ui.tk.Tk()
     root.withdraw()
     try:
-        win = ui.ReviewWindow(root, lambda: shared)
+        win = ui.ReviewWindow(ui.tk.Toplevel(root), lambda: shared)
+        deadline = time.monotonic() + 5
+        while win.busy.active:
+            assert time.monotonic() < deadline
+            root.update()
+            time.sleep(.005)
         assert len(win.cases.get_children()) == 1
         win.cases.selection_set("0")
         win.pick()
         assert win.text.get("1.0", "end").strip() == IMP     # newest prior selected first
-        win.grade.set("3")
-        win.source.set("院內")
+        assert not win.review_notice.get()
+        win.priors.selection_set("2")
+        win.pick_prior()
+        assert "請人工核對" in win.review_notice.get()
+        assert win.text.get("1.0", "end").strip() == "Unclear report tail"
+        win.priors.selection_set("1")
+        win.pick_prior()
+        assert not win.review_notice.get()
+        assert "未讀到" in win.text.get("1.0", "end")
+        assert win.grade.get() == "院外片"
+        win.priors.selection_set("0")
+        win.pick_prior()
+        assert not win.review_notice.get()
+        win.grade.set("BI-RADS 3")
         win.apply()
         assert win.dirty and win.current.priors[0].grade == "3"
         assert list(shared.iterdir()) == []                   # still nothing shared
@@ -246,7 +265,9 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
             time.sleep(.005)
         assert "已發布" in win.status.get(), win.status.get()
         snap = s.read(shared, rec.case)
-        assert snap.result.priors[0] == s.Prior("2025-12-01", "internal", "reported", "3")
+        assert snap.result.priors[0] == s.Prior("2025-12-01", "unknown", "reported", "3")
+        assert snap.result.priors[1].label == "院外片"
+        assert all("Unclear report tail" not in f.read_text() for f in shared.glob("*.json"))
         stored = r.load_all()[0]
         assert stored.status == "published" and stored.priors[0].grade == "2"
         win.win.destroy()
@@ -254,3 +275,11 @@ def test_review_window_edit_and_publish(tmp_path, monkeypatch):
         root.destroy()
         win = None
         gc.collect()   # free Tk variables on this thread (see test_prior_sync)
+
+
+def test_failed_grade_keeps_final_lines_even_for_long_text():
+    lines = [str(i) + "x" * 300 for i in range(20)]
+    encoded = b64("\r\n".join(lines))
+    result = run_batch([f"PRIOR 0 20250101 reported - {encoded}", "CASE 0 done 1"],
+                       [("0012345", "20261215")])
+    assert result[0].priors[0][3] == "\n".join(lines[-15:])

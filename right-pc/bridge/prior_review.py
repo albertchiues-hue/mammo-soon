@@ -6,7 +6,7 @@ checked a record in the review window and publishes it. The local record keeps
 the automatic result as read from PACS: the assistant's edits go only to the
 shared folder, never back into the local record. Records hold the
 patient ID, accession, exam day and, per prior, the date, report status,
-BI-RADS category and the report's Impression section only.
+BI-RADS category and the Impression section or the final 15 report lines.
 
 Published records are deleted KEEP_PUBLISHED_DAYS after publishing; records
 never published are deleted KEEP_PENDING_DAYS after the batch that made them.
@@ -26,6 +26,7 @@ KEEP_PUBLISHED_DAYS = 7
 KEEP_PENDING_DAYS = 14
 _NAME = re.compile(r"review-([0-9a-f]{64})\.json")
 LIMIT = 1024 * 1024
+MANUAL = (sync.EXTERNAL, *(f"BI-RADS {n}" for n in range(7)))
 
 
 class Exists(ValueError):
@@ -50,7 +51,7 @@ class Item:
     report: str             # sync.REPORTS key
     grade: str = ""         # as reviewed (pre-filled from auto)
     auto: str = ""          # as read by PacsBatch.exe, kept for reference
-    impression: str = ""    # Impression/IMP/Conclusion section, may be ""
+    impression: str = ""    # Impression or report tail, may be ""
     source: str = "unknown"
 
     def prior(self) -> sync.Prior:
@@ -69,6 +70,9 @@ class Record:
     created: str = ""
     status: str = "pending"  # "pending" | "published"
     published: str = ""
+    sites: tuple[str, ...] = ()
+    masses: tuple[str, ...] = ()
+    surgery: tuple[str, ...] = ()
 
     @property
     def case(self) -> sync.Case:
@@ -76,14 +80,44 @@ class Record:
 
     def result(self) -> sync.Result:
         priors = tuple(sorted((p.prior() for p in self.priors), key=lambda p: p.taken, reverse=True))
-        state = self.state
-        if state != "failed":
-            state = "found" if priors else "none"
-        elif priors:
-            raise ValueError("查詢失敗時不能有舊片，請改為「有舊片」或移除舊片。")
-        result = sync.Result(state, priors)
+        legacy = tuple(s for s in self.sites if s[0] in self.surgery)
+        result = sync.Result(self.state, priors, legacy, tuple(self.masses), tuple(self.surgery))
         result.validate(self.case)
         return result
+
+    def insert(self, taken: str, label: str = MANUAL[0]) -> None:
+        day = sync.day(taken.strip())
+        if label not in MANUAL:
+            raise ValueError("請選擇舊片結果。")
+        if any(p.taken == day for p in self.priors):
+            raise ValueError("已有相同攝影日，請直接修改該筆。")
+        item = Item(**asdict(sync.Prior.from_label(day, label)))
+        items = sorted([*self.priors, item], key=lambda p: p.taken, reverse=True)
+        replace(self, state="found", priors=items).result()
+        self.priors, self.state = items, "found"
+
+    def for_review(self, snapshot: sync.Snapshot | None) -> Record:
+        """Edit a copy, preserving local PACS evidence and any previous NAS edits."""
+        if snapshot and snapshot.case != self.case:
+            raise ValueError("NAS 本次檢查資料不符。")
+        result = snapshot.result if snapshot else None
+        originals = {p.taken: p for p in self.priors}
+        items = []
+        for row in sorted((result or self.result()).priors, key=lambda p: p.taken, reverse=True):
+            original = originals.get(row.taken, Item(row.taken, row.report))
+            items.append(replace(original, source=row.source, report=row.report, grade=row.grade))
+        state = result.state if result else self.state
+        if not snapshot or not snapshot.completion:
+            if state == "none":
+                state = "first"
+            # PACS reads at most three reports. Leave older uninspected rows intact.
+            for item in items[:3]:
+                if item.report in ("unknown", "image_only") and not item.impression:
+                    item.source, item.report = "external", "image_only"
+        if result:
+            return replace(self, state=state, priors=items, sites=result.sites,
+                           masses=result.masses, surgery=result.operated_sides)
+        return replace(self, state=state, priors=items)
 
 
 def _path(folder: Path, record: Record) -> Path:
@@ -95,7 +129,10 @@ def save(record: Record, folder: Path | None = None) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     target = _path(folder, record)
     tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(record), ensure_ascii=False, indent=1), encoding="utf-8")
+    data = json.dumps(asdict(record), ensure_ascii=False, indent=1).encode("utf-8")
+    if len(data) > LIMIT:
+        raise ValueError("本機審核資料過大，無法儲存。")
+    tmp.write_bytes(data)
     os.replace(tmp, target)
 
 
@@ -163,8 +200,8 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
                folder: Path | None = None) -> dict[str, int]:
     """Store one pending record per worklist row that the batch reached.
 
-    A new batch replaces an earlier record of the same case, including its
-    review edits, because the PACS result may have changed.
+    A new batch refreshes the local PACS evidence. Completion and reviewed
+    edits are loaded separately from the shared folder.
     """
     index = {pid: i for i, (pid, _) in enumerate(people)}
     counts = {"found": 0, "none": 0, "failed": 0, "errors": 0}
@@ -194,7 +231,8 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
 
 
 def publish(record: Record, shared: Path, overwrite: bool = False,
-            folder: Path | None = None) -> sync.Snapshot:
+            folder: Path | None = None, *, assistant: str = "",
+            expected: sync.Snapshot | None = None) -> sync.Snapshot:
     """Publish a reviewed record to the shared folder and mark it published.
 
     Only the status changes locally: the stored record keeps the automatic
@@ -204,11 +242,16 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
     is False, so the reviewer can compare before replacing it.
     """
     result = record.result()
-    base = sync.read(shared, record.case)
+    base = expected or sync.read(shared, record.case)
+    if base.case != record.case:
+        raise ValueError("本次檢查與載入的資料不符，請重新整理。")
     if base.result is not None and not overwrite:
         raise Exists(base)
-    snapshot = sync.publish(shared, base, result)
+    snapshot = sync.publish(shared, base, result, assistant=assistant)
     stored = _load(_path(folder or store_dir(), record)) or record
     done = replace(stored, status="published", published=_now())
-    save(done, folder)
+    try:
+        save(done, folder)
+    except OSError:
+        raise ValueError("NAS 已發布，本機狀態儲存失敗，請重新整理核對。") from None
     return snapshot

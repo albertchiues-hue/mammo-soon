@@ -6,11 +6,10 @@
 //
 // stdin : "CASE <i> <病歷號> <YYYYMMDD>" lines, "END", then "RUN" after READY.
 // stdout: READY / CASE <i> start|done <n>|failed <code> /
-//         PRIOR <i> <YYYYMMDD> reported <BI-RADS category or -> <base64 UTF-8 Impression or -> |
+//         PRIOR <i> <YYYYMMDD> reported <BI-RADS category or -> <base64 UTF-8 review excerpt or -> |
 //         PRIOR <i> <YYYYMMDD> unread / STOP ... / DONE
-// Reports are graded here (BiRads.cs). Only the category and the Impression
-// section go to the parent process, over the pipe; the rest of the report is
-// never written out. IDs and accessions are never written out.
+// Only verified text is used. Send the grade and Impression or, when the
+// grade is uncertain, the final 15 lines to the local review window.
 // `PacsBatch.exe --selftest` checks the BI-RADS rules on synthetic text only.
 using System;
 using System.Collections.Generic;
@@ -165,7 +164,7 @@ sealed class PacsBatch : PacsSession
                     ++read;
                     if (ShowReport(p.Value) && !String.IsNullOrEmpty(stableText)) {
                         var grade = BiRads.Of(stableText);
-                        var impression = BiRads.Impression(stableText);
+                        var impression = BiRads.ReviewText(stableText, grade);
                         stableText = null;
                         Console.WriteLine("PRIOR {0} {1} reported {2} {3}", index, day, grade.Length > 0 ? grade : "-",
                             impression.Length > 0 ? Convert.ToBase64String(Encoding.UTF8.GetBytes(impression)) : "-");
@@ -216,6 +215,46 @@ sealed class PacsBatch : PacsSession
             Console.OutputEncoding = new UTF8Encoding(false);
             if (args.Length == 1 && args[0] == "--selftest") return BiRads.SelfTest();
             long h;
+            // Probe only the accessible preview structure, never image pixels or report text.
+            if (args.Length == 2 && args[1] == "--preview-structure" && long.TryParse(args[0], out h)) {
+                var child = PacsLocate.ActiveChild(new IntPtr(h));
+                int previews = 0, selected = 0, images = 0, trees = 0;
+                foreach (AutomationElement tab in child.FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem))) {
+                    if (!Regex.IsMatch(tab.Current.Name ?? "", "預覽|预览|preview", RegexOptions.IgnoreCase)) continue;
+                    ++previews;
+                    object pattern;
+                    if (tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)
+                        && ((SelectionItemPattern)pattern).Current.IsSelected) ++selected;
+                }
+                foreach (AutomationElement e in child.FindAll(TreeScope.Descendants,
+                        new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image),
+                                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tree)))) {
+                    if (e.Current.IsOffscreen) continue;
+                    if (e.Current.ControlType == ControlType.Image) ++images;
+                    else ++trees;
+                }
+                Console.WriteLine("preview_tabs={0} preview_selected={1} visible_images={2} visible_trees={3}",
+                                  previews, selected, images, trees);
+                return 0;
+            }
+            // Read only header names. No worklist cells, report or search actions.
+            if (args.Length == 2 && args[1] == "--laterality-headers" && long.TryParse(args[0], out h)) {
+                var child = PacsLocate.ActiveChild(new IntPtr(h));
+                var list = PacsLocate.List(child, PacsLocate.PatientKey, "流水單號", "檢查日期");
+                var table = (TablePattern)list.GetCurrentPattern(TablePattern.Pattern);
+                var headers = table.Current.GetColumnHeaders();
+                int sides = 0, descriptions = 0, views = 0;
+                foreach (var header in headers) {
+                    string name = header.Current.Name ?? "";
+                    if (Regex.IsMatch(name, "側|左右|方位|laterality|side|0020,?006[02]", RegexOptions.IgnoreCase)) ++sides;
+                    if (name == "檢查描述" || name == "檢查名稱") ++descriptions;
+                    if (Regex.IsMatch(name, "投照|體位|角度|view position|view code", RegexOptions.IgnoreCase)) ++views;
+                }
+                Console.WriteLine("headers={0} side_candidates={1} descriptions={2} views={3}",
+                                  headers.Length, sides, descriptions, views);
+                return 0;
+            }
             if (args.Length == 2 && args[1] == "--fields" && long.TryParse(args[0], out h)) {
                 // Read-only: describe the query fields and exit.
                 var child = PacsLocate.ActiveChild(new IntPtr(h));

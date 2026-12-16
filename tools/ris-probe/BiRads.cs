@@ -1,10 +1,9 @@
-// BI-RADS category and Impression section of a mammography report, read inside
-// PacsBatch.exe. Only the category and the Impression/IMP/Conclusion section go
-// out (for the assistant to review); the rest of the report never leaves.
+// PACS review excerpt: Impression for a known grade, otherwise the last 15 lines.
 //
 // Rules (agreed with the reading radiologist):
 // - "BI-RADS", "BIRADS", "bi rads" ... are the same token, any case.
-// - A category counts only when the nearest non-blank line above it, or the same
+// - Explicit ACR BI-RADS Category labels may stand alone outside history/comparison.
+// - Otherwise a category counts only when the nearest non-blank line above it, or the same
 //   line before the token, says Impression, IMP or Conclusion.
 // - A date right before the token means the grade belongs to an earlier exam: skip.
 // - Several different categories, or one outside Grades, give "" (manual review).
@@ -19,7 +18,9 @@ using System.Text.RegularExpressions;
 static class BiRads
 {
     const RegexOptions Opt = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-    static readonly Regex Token = new Regex(@"(?<![a-z])bi[\s\-‐‑–—]*rads?(?![a-z])", Opt);
+    static readonly Regex Token = new Regex(@"(?<![a-z])(?:(?<acr>acr)[\s:：\-]+)?bi[\s\-‐‑–—]*rads?(?![a-z])", Opt);
+    static readonly Regex CategoryLabel = new Regex(@"\A[\s:：=\-]*category\b", Opt);
+    static readonly Regex Historical = new Regex(@"\A\s*(?:history|clinical history|comparison|prior|previous)\b", Opt);
     static readonly Regex Grade = new Regex(@"\A[\s:：=\-]*(?:category|cat\.?)?[\s:：=\-]*([0-6])([abc])?(?![0-9a-z])", Opt);
     static readonly Regex DateBefore = new Regex(
         @"(?:[0-9]{4}[/\-.][0-9]{1,2}[/\-.][0-9]{1,2}|[0-9]{1,2}[/\-.][0-9]{1,2}[/\-.][0-9]{4}" +
@@ -32,14 +33,22 @@ static class BiRads
 
     public static string Of(string text)
     {
+        string unused;
+        return Parse(text, out unused);
+    }
+
+    static string Parse(string text, out string acrLine)
+    {
+        acrLine = "";
         var lines = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         var accepted = new HashSet<string>();   // tokens right under a heading (the rule)
         var nearby = new HashSet<string>();     // other tokens in the same section (must agree)
-        bool section = false;
+        bool section = false, history = false;
         for (int i = 0; i < lines.Length; ++i) {
             var line = lines[i];
-            if (Heading.IsMatch(line)) section = true;
-            else if (NextSection.IsMatch(line)) section = false;
+            if (Heading.IsMatch(line)) { section = true; history = false; }
+            else if (Historical.IsMatch(line)) { section = false; history = true; }
+            else if (NextSection.IsMatch(line)) { section = false; history = false; }
             foreach (Match m in Token.Matches(line)) {
                 var before = line.Substring(0, m.Index);
                 if (DateBefore.IsMatch(before)) continue;
@@ -47,13 +56,18 @@ static class BiRads
                 for (int j = i - 1; j >= 0; --j)
                     if (lines[j].Trim().Length > 0) { above = lines[j]; break; }
                 bool direct = Heading.IsMatch(above) || Heading.IsMatch(before);
-                if (!direct && !section) continue;
                 var rest = line.Substring(m.Index + m.Length);
+                bool acr = m.Groups["acr"].Success && CategoryLabel.IsMatch(rest);
+                if (acr && history) continue;
+                if (acr && (section || Regex.IsMatch(before, @"^\s*(?:(?:assessment|final assessment|result)\s*[:：])?\s*$", Opt)))
+                    direct = true;
+                if (!direct && !section) continue;
                 var g = Grade.Match(rest);
                 if (!g.Success) return "";
                 var value = g.Groups[1].Value + g.Groups[2].Value.ToUpperInvariant();
                 if (Array.IndexOf(Grades, value) < 0) return "";
                 if (SecondGrade.IsMatch(rest.Substring(g.Length))) return "";
+                if (direct && acr) acrLine = line.Trim();
                 (direct ? accepted : nearby).Add(value);
             }
         }
@@ -82,6 +96,21 @@ static class BiRads
         return result.Length > ImpressionLimit ? result.Substring(0, ImpressionLimit) : result;
     }
 
+    public static string ReviewText(string text, string grade)
+    {
+        if (!String.IsNullOrEmpty(grade)) {
+            string excerpt = Impression(text);
+            // Only include the actual accepted label, not a matching historical line.
+            string acrLine;
+            if (Parse(text, out acrLine) == grade && acrLine.Length > 0 && !excerpt.Contains(acrLine))
+                excerpt = (acrLine + "\n" + excerpt).Trim();
+            return excerpt.Length > ImpressionLimit ? excerpt.Substring(0, ImpressionLimit) : excerpt;
+        }
+        var lines = (text ?? "").TrimEnd().Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        int count = Math.Min(15, lines.Length);
+        return String.Join("\n", lines, lines.Length - count, count);
+    }
+
     static readonly string[,] Sections = {
         { "FINDINGS:\nScattered densities.\nIMPRESSION:\nBI-RADS 2\nRecommendation: annual", "IMPRESSION:\nBI-RADS 2" },
         { "IMP：\nBI-Rads 1\n", "IMP：\nBI-Rads 1" },
@@ -90,6 +119,18 @@ static class BiRads
 
     // Synthetic cases only. Run with: PacsBatch.exe --selftest
     static readonly string[,] Cases = {
+        { "ACR BI-RADS category 2", "2" },
+        { "Assessment: ACR BI-RADS category 4A", "4A" },
+        { "Impression: BI-RADS 2\nACR BI-RADS category 4B", "" },
+        { "acr bi-rads CATEGORY: 4c", "4C" },
+        { "Findings: dense\nACR BI-RADS category：0", "0" },
+        { "Impression:\nBenign.\nACR BI-RADS category 2", "2" },
+        { "Comparison:\nACR BI-RADS category 3", "" },
+        { "History: ACR BI-RADS category 4\nImpression: BI-RADS 1", "1" },
+        { "Impression:\n2024-05-04 ACR BI-RADS category 3", "" },
+        { "ACR BI-RADS category 2\nACR BI-RADS category 4", "" },
+        { "ACR BI-RADS category 1/4", "" },
+        { "ACR BI-RADS category 7", "" },
         { "IMPRESSION:\nBI-RADS 2", "2" },
         { "Impression\nBIRADS category 4a, suspicious", "4A" },
         { "CONCLUSION:\n\nBI-RADS: 0, need additional evaluation", "0" },
@@ -144,7 +185,14 @@ static class BiRads
                 Console.WriteLine("FAIL section {0}", i);
             }
         }
-        Console.WriteLine("SELFTEST {0} cases, {1} failed", Cases.GetLength(0) + Sections.GetLength(0), failed);
+        var tail = "2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16";
+        var report = "IMPRESSION: unclear\r\n1\r" + tail + "\n\n";
+        if (ReviewText(report, Of(report)) != tail) ++failed;
+        if (ReviewText("Short\r\nreport", "") != "Short\nreport") ++failed;
+        if (ReviewText("", "") != "") ++failed;
+        if (ReviewText(Sections[0, 0], "2") != Sections[0, 1]) ++failed;
+        if (ReviewText("Findings: text\nACR BI-RADS category 2", "2") != "ACR BI-RADS category 2") ++failed;
+        Console.WriteLine("SELFTEST {0} cases, {1} failed", Cases.GetLength(0) + Sections.GetLength(0) + 5, failed);
         return failed == 0 ? 0 : 1;
     }
 }
