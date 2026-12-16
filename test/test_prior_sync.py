@@ -150,18 +150,14 @@ def test_hidden_windows_round_trip(tmp_path, monkeypatch):
             wait(window)
             if pc == "assistant":
                 window.taken.set("20240229")
-                window.source.set("院內")
-                window.report.set("有報告")
-                window.grade_state()
-                window.grade.set("2")
+                window.grade.set("BI-RADS 2")
                 window.add()
                 window.taken.set("20221030")
-                window.source.set("院外")
-                window.report.set("僅影像")
+                assert window.grade.get() == "院外片"
                 window.add()
                 window.save()
                 wait(window)
-            assert window.rows == [GRADED, EXTERNAL], window.status.get()
+            assert window.rows == [s.Prior(GRADED.taken, "unknown", "reported", "2"), EXTERNAL], window.status.get()
             assert window.base.revision == 1
             window.clear()
             assert not window.rows and not window.tree.get_children() and not window.base

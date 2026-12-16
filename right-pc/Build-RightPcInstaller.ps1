@@ -45,6 +45,9 @@ $SelectorsPath = Join-Path $RightPcDir 'ris_bridge\ris_selectors.json'
 $BridgeEntryPy = Join-Path $RightPcDir 'bridge\mammo_bridge_server.py'
 
 if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $BridgeExe)) {
+    & $VenvPython -c 'import xlrd'
+    if ($LASTEXITCODE -ne 0) { throw 'Please install xlrd in the build environment.' }
+    & (Join-Path $RootDir 'tools\ris-probe\Build-Batch.ps1')
     Write-Host "[2/4] Bundling MammoRisBridge.exe with PyInstaller..."
     & $VenvPython -m PyInstaller `
         --noconfirm `
@@ -58,6 +61,9 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $BridgeExe)) {
         --workpath "$PyWorkDir" `
         --specpath "$PySpecDir" `
         --paths "$RightPcDir" `
+        --paths (Join-Path $RootDir 'tools\ris-probe') `
+        --add-binary "$(Join-Path $RootDir 'build\ris-probe\PacsBatch.exe');." `
+        --add-data "$(Join-Path $RootDir 'build\ris-probe\StudySummary.ps1');." `
         --hidden-import bridge.mammo_ris_inject `
         --hidden-import bridge.ris_bridge_setup `
         --add-data "$JarPath;ris_bridge" `
