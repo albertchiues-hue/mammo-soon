@@ -87,6 +87,20 @@ def wait(root, window):
         root.update()
 
 
+def press(root, widget, sequence):
+    """Send a key to `widget`. Tk drops key events while another application
+    holds the Windows keyboard focus, so take it back first."""
+    deadline = time.monotonic() + 2
+    while True:
+        widget.focus_force()
+        root.update()
+        if root.focus_get() is not None:
+            break
+        assert time.monotonic() < deadline, "test window could not get the keyboard focus"
+        time.sleep(.02)
+    widget.event_generate(sequence)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
 def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
     local, nas = tmp_path / "local", tmp_path / "nas"
@@ -124,16 +138,15 @@ def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
         win.masses["LC"].set(True)
         win.manual.set("BI-RADS 0")
         win.taken.set("20250101")
-        win.date_entry.focus_force()
-        root.update()
-        win.date_entry.event_generate("<Return>")
-        win.date_entry.event_generate("<Return>")
+        press(root, win.date_entry, "<Return>")
+        press(root, win.date_entry, "<Return>")
         assert not win.busy.active and not sync.index(nas)
-        win.date_entry.event_generate("<KeyRelease-Return>")
+        press(root, win.date_entry, "<KeyRelease-Return>")
         win.publish()  # Ignore a second key while saving.
         wait(root, win)
         assert win.current.pid == record(2).pid
-        assert win.win.focus_get() == win.cases
+        # The window's own focus target; Windows may give the system focus elsewhere.
+        assert win.win.focus_lastfor() == win.cases
         assert not any(v.get() for v in win.masses.values())
         snap = sync.read(nas, record(3).case)
         assert not any(v.get() for v in win.surgery.values())
@@ -146,12 +159,12 @@ def test_review_enter_sort_reimport_and_progress(tmp_path, monkeypatch):
         assert "查詢失敗" in win.status.get()
         win.state.set("無舊片")
         win.change_state()
-        win.cases.event_generate("<Return>")
-        win.cases.event_generate("<KeyRelease-Return>")
+        press(root, win.cases, "<Return>")
+        press(root, win.cases, "<KeyRelease-Return>")
         wait(root, win)
         assert win.current.pid == record(1).pid
-        win.cases.event_generate("<Return>")
-        win.cases.event_generate("<KeyRelease-Return>")
+        press(root, win.cases, "<Return>")
+        press(root, win.cases, "<KeyRelease-Return>")
         wait(root, win)
         assert win.current is None
         assert sync.read(nas, record(1).case).result.state == "first"
@@ -256,10 +269,8 @@ def test_unsigned_nas_first_review_and_diagram(tmp_path, monkeypatch):
                 assert not any(v.get() for v in win.masses.values())
         win.map.event_generate("<Button-1>", x=80, y=54)
         win.map.event_generate("<Button-1>", x=308, y=74)
-        win.cases.focus_force()
-        root.update()
-        win.cases.event_generate("<Return>")
-        win.cases.event_generate("<KeyRelease-Return>")
+        press(root, win.cases, "<Return>")
+        press(root, win.cases, "<KeyRelease-Return>")
         wait(root, win)
         assert not prompts and win.index == "1"
         assert not any(v.get() for v in win.mastectomy.values())
