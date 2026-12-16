@@ -2,6 +2,8 @@
 
 Nothing is imported, queried or written to the review store until 確認匯入.
 Cancelling leaves PACS, the review store and earlier progress untouched.
+After 確認匯入 the window only hides until the PACS query really starts, so a
+failed start or a cancelled final confirmation keeps the assistant's checks.
 """
 from __future__ import annotations
 
@@ -118,8 +120,10 @@ class PreviewWindow:
             self.tree.focus(focus)
             self.tree.selection_set(focus)
         n, people, rest = self.selection.counts()
-        self.summary.set(f"已選 {n} 張檢單、{people} 位病人；未選 {rest} 張。")
-        self.confirm_btn.configure(state="normal" if n else "disabled")
+        limit = (f"超過 {preview.MAX_PATIENTS} 位病人上限，請減少勾選或分批匯出。"
+                 if people > preview.MAX_PATIENTS else "")
+        self.summary.set(f"已選 {n} 張檢單、{people} 位病人；未選 {rest} 張。{limit}")
+        self.confirm_btn.configure(state="normal" if n and not limit else "disabled")
         lines = [self.notice, *self.selection.preview.notices, self.rule_status]
         self.notices.set("\n".join(line for line in lines if line))
 
@@ -136,11 +140,19 @@ class PreviewWindow:
         self.redraw()
 
     def ok(self) -> None:
+        """Hide (not destroy) the preview: if PACS cannot start, show() brings the checks back."""
         rows = self.selection.chosen()
-        if not rows:
+        if not rows or str(self.confirm_btn.cget("state")) == "disabled":
             return
-        self.win.destroy()
+        self.win.withdraw()
         self.confirm(rows)
+
+    def show(self) -> None:
+        self.win.deiconify()
+        self.win.lift()
+
+    def done(self) -> None:
+        self.win.destroy()
 
     def close(self) -> None:
         self.win.destroy()

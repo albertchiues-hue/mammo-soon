@@ -95,7 +95,7 @@ class ImportWindow:
         if self.busy.active:
             return
         if self.preview_window is not None and self.preview_window.win.winfo_exists():
-            self.preview_window.win.lift()
+            self.preview_window.show()
             return
         path = filedialog.askopenfilename(parent=self.win, title="選取 RIS 匯出的名單",
                                           filetypes=[("Excel 97–2003", "*.xls")])
@@ -123,12 +123,18 @@ class ImportWindow:
 
         def prepare():
             people = batch.patients(rows)
-            if len(people) > 300:
-                raise ValueError("一次最多查詢 300 位病人，請分批匯出。")
+            if len(people) > preview.MAX_PATIENTS:
+                raise ValueError(f"一次最多查詢 {preview.MAX_PATIENTS} 位病人，請分批匯出。")
             return rows, people, batch.start(people, rows)
 
-        self.busy.run(prepare, self.ready, self.fail,
+        self.busy.run(prepare, self.ready, self.back_to_preview,
                       failure="無法啟動 PACS 查詢。請確認名單與 G3PACS 查詢畫面。")
+
+    def back_to_preview(self, message):
+        """PACS never started: show the hidden preview again with the assistant's checks."""
+        self.fail(message)
+        if self.preview_window is not None and self.preview_window.win.winfo_exists():
+            self.preview_window.show()
 
     def ready(self, value):
         rows, people, (proc, ready) = value
@@ -141,8 +147,11 @@ class ImportWindow:
                 "結果只存在本機，待審核後才發布。\n\n開始？"),
                 default="cancel", parent=self.win):
             batch.cancel(proc)
-            self.fail("已取消，PACS 未動作。")
+            self.back_to_preview("已取消，PACS 未動作。可在預覽調整勾選後再確認匯入。")
             return
+        if self.preview_window is not None:
+            self.preview_window.done()
+            self.preview_window = None
         progress: Queue = Queue()
         self.status.set("正在查詢 PACS 舊片…")
 

@@ -25,6 +25,7 @@ FALLBACK_NAMES = ("檢查名稱", "檢查項目", "Study Description")
 MODALITY = ("檢查別", "Modality")
 ORDER_CODE = ("醫令代碼",)
 DATE_CONFLICT = "同一檢單有不同檢查日，請先更正"
+MAX_PATIENTS = 300   # PacsBatch limit per run
 
 
 @dataclass(frozen=True)

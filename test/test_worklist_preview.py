@@ -1,6 +1,7 @@
 """Synthetic RIS worklist preview: rules, parsing, selection. No RIS, PACS or real data."""
 from pathlib import Path
 from types import SimpleNamespace
+import gc
 import sys
 import time
 
@@ -275,6 +276,8 @@ def test_import_window_queries_only_checked_orders(tmp_path, monkeypatch):
         assert w.status.get() == "PACS stub"
     finally:
         root.destroy()
+        w = None
+        gc.collect()   # free Tk variables on this thread (see test_prior_sync)
 
 
 def test_missing_id_column_is_rejected_and_times_are_dropped():
@@ -283,3 +286,93 @@ def test_missing_id_column_is_rejected_and_times_are_dropped():
     pv = p.preview_sheet(Sheet(["檢查日", "病歷號", "檢單號"],
                                ["2026-12-15 08:01:02.0", "0012345", "MG-000000000001"]), p.Rules())
     assert pv.entries[0].row == b.Row("0012345", "MG-000000000001", "20261215")
+
+
+def import_window(tmp_path, monkeypatch, start):
+    from bridge import prior_review_window as rw
+    monkeypatch.setattr(p, "rules_path", lambda: tmp_path / "rules.json")
+    monkeypatch.setattr(rw.filedialog, "askopenfilename", lambda **kw: str(tmp_path / "list.xls"))
+    monkeypatch.setattr(rw.preview, "read_preview", lambda path, rules: p.preview_sheet(sheet(), rules))
+    monkeypatch.setattr(rw.batch, "start", start)
+    root = rw.tk.Tk()
+    root.withdraw()
+    return rw, root
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
+def test_failed_pacs_start_brings_back_the_preview_with_manual_checks(tmp_path, monkeypatch):
+    started = []
+
+    def start(people, rows):
+        started.append(rows)
+        raise ValueError("請開啟 G3PACS 查詢畫面")
+
+    rw, root = import_window(tmp_path, monkeypatch, start)
+    try:
+        w = rw.ImportWindow(root, lambda: None)
+        w.start()
+        wait(root, w)
+        pw = w.preview_window
+        pw.toggle("2")                      # assistant unchecks a preselected order
+        pw.ok()
+        wait(root, w)
+        assert [r.acc for r in started[0]] == ["MG-000006"]
+        assert w.status.get() == "請開啟 G3PACS 查詢畫面"
+        assert w.preview_window is pw and pw.win.winfo_exists() and pw.win.state() != "withdrawn"
+        assert [r.acc for r in pw.selection.chosen()] == ["MG-000006"]
+        w.start()                           # 開始 again only brings the same preview forward
+        assert w.preview_window is pw
+    finally:
+        root.destroy()
+        w = pw = None
+        gc.collect()   # free Tk variables on this thread (see test_prior_sync)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
+def test_pacs_confirm_cancel_keeps_preview_and_go_closes_it(tmp_path, monkeypatch):
+    rw, root = import_window(tmp_path, monkeypatch, lambda people, rows: ("proc", "ready"))
+    answers, cancelled = [False, True], []
+    monkeypatch.setattr(rw.batch, "side_check", lambda ready, rows: "")
+    monkeypatch.setattr(rw.batch, "cancel", cancelled.append)
+    monkeypatch.setattr(rw.messagebox, "askokcancel", lambda *a, **kw: answers.pop(0))
+
+    def execute(proc, people, progress):
+        raise ValueError("PACS stub stop")
+
+    monkeypatch.setattr(rw.batch, "execute", execute)
+    try:
+        w = rw.ImportWindow(root, lambda: None)
+        w.start()
+        wait(root, w)
+        pw = w.preview_window
+        pw.ok()
+        wait(root, w)
+        assert cancelled == ["proc"] and "PACS 未動作" in w.status.get()
+        assert pw.win.winfo_exists() and pw.win.state() != "withdrawn"
+        pw.ok()
+        wait(root, w)
+        assert w.preview_window is None and not pw.win.winfo_exists()
+        assert w.status.get() == "PACS stub stop"
+    finally:
+        root.destroy()
+        w = pw = None
+        gc.collect()   # free Tk variables on this thread (see test_prior_sync)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
+def test_more_than_300_patients_cannot_be_confirmed(tmp_path, monkeypatch):
+    from bridge import preview_window as ui
+    rows = [["", "20261216", f"{i:07d}", f"MG-{i:06d}", "乳房攝影", "MG", ""] for i in range(1, 302)]
+    pv = p.preview_sheet(Sheet(HEAD, *rows), p.Rules())
+    root = ui.tk.Tk()
+    root.withdraw()
+    got = []
+    try:
+        w = ui.PreviewWindow(root, pv, p.Rules(), "", got.append, lambda: None)
+        assert str(w.confirm_btn.cget("state")) == "disabled" and "上限" in w.summary.get()
+        w.ok()
+        assert not got
+        w.toggle("2")
+        assert str(w.confirm_btn.cget("state")) == "normal" and "上限" not in w.summary.get()
+    finally:
+        root.destroy()
