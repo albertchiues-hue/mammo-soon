@@ -146,10 +146,10 @@ Comparison 依 RIS 病歷號、檢查單號和攝影日讀取舊片同步資料�
 開頭的檢查方式依 RIS 醫囑名稱判斷。畫面顯示「醫囑名稱　未取得」時，先在 RIS 開啟一筆乳攝檢單，再執行：
 
 ```powershell
-& "$env:LOCALAPPDATA\MammoSoonRisBridge\MammoSoonRight.exe" --ris-row-attributes "$env:USERPROFILE\Desktop\ris-row-attributes.txt"
+Start-Process -Wait "$env:LOCALAPPDATA\MammoSoonRisBridge\MammoSoonRight.exe" -ArgumentList '--ris-row-attributes', "`"$([Environment]::GetFolderPath('Desktop'))\ris-row-attributes.txt`""
 ```
 
-檔案只列出 RIS 檢單的欄位名稱，不含病人資料。把「醫囑名稱欄位」和欄位清單交給開發者，以確認醫囑名稱的欄位。
+桌面會出現 `ris-row-attributes.txt`，只列出 RIS 檢單的欄位名稱，不含病人資料。「可能的欄位」只是名稱含 order 和 name 的提示，程式不會自動採用；把整份檔案交給開發者確認醫囑名稱的欄位。
 
 ### Workstation 可疑發現
 

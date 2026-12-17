@@ -837,7 +837,7 @@ if __name__ == "__main__":
 
 def read_row_attribute_names() -> Dict[str, Any]:
     """List the current RIS worklist row's attribute names (never their values) for diagnosis."""
-    empty: Dict[str, Any] = {"ok": False, "names": [], "orderNameAttr": "", "error": ""}
+    empty: Dict[str, Any] = {"ok": False, "names": [], "orderNameAttr": "", "candidates": [], "error": ""}
     try:
         ping = _request("ping", timeout=1.5)
     except Exception:
@@ -853,5 +853,6 @@ def read_row_attribute_names() -> Dict[str, Any]:
     if not resp.get("ok") or not resp.get("rowFound"):
         return dict(empty, error=str(resp.get("error") or "ROW_NOT_FOUND"))
     names = [str(n) for n in resp.get("names") or [] if str(n).strip()]
-    return {"ok": True, "names": names,
-            "orderNameAttr": str(resp.get("orderNameAttr") or ""), "error": ""}
+    candidates = [str(n) for n in resp.get("orderNameCandidates") or [] if str(n).strip()]
+    return {"ok": True, "names": names, "orderNameAttr": str(resp.get("orderNameAttr") or ""),
+            "candidates": candidates, "error": ""}

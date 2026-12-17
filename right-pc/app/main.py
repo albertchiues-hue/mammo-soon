@@ -666,10 +666,14 @@ def write_ris_row_attributes(out: Path) -> int:
     """Write the RIS row's attribute names and which one gave the order name. Never values."""
     res = mammo_ris_inject.read_row_attribute_names()
     if res["ok"]:
-        lines = [f"醫囑名稱欄位：{res['orderNameAttr'] or '未找到'}", "", "欄位名稱："] + res["names"]
+        lines = [f"醫囑名稱欄位：{res['orderNameAttr'] or '未找到'}",
+                 f"可能的欄位：{'、'.join(res['candidates']) or '無'}", "", "欄位名稱："] + res["names"]
     else:
         lines = [f"讀取失敗：{res['error']}", "請先在 RIS 開啟一筆乳攝檢單，再執行一次。"]
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        return 1
     return 0 if res["ok"] else 1
 
 

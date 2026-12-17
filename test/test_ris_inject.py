@@ -536,6 +536,11 @@ def test_agent_version_matches_java_source() -> None:
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
     assert "AGENT_VERSION = 10;" in java
     assert '"row_attributes".equals(cmd)' in java
+    # The report path trusts only exact, known order-name attributes; a fuzzy
+    # order+name match (an ordering doctor, say) is only ever a probe hint.
+    read_row = java.split("private void handleReadWorklistRow", 1)[1].split("private ", 1)[0]
+    assert "findKnownOrderNameAttr(row)" in read_row
+    assert "findOrderNameCandidates" not in read_row
     assert 'result.put("orderName", orderName)' in java
     assert '"read_worklist_row".equals(cmd)' in java
 
@@ -579,13 +584,14 @@ def test_row_attribute_names_report_names_only(monkeypatch: pytest.MonkeyPatch) 
         if cmd == "ping":
             return {"ok": True, "agentVersion": 10}
         return {"ok": True, "rowFound": True, "names": ["Patno", "Ordercode", "Ordername"],
-                "orderNameAttr": "Ordername", "patientId": "0012345"}
+                "orderNameAttr": "Ordername", "orderNameCandidates": ["Ordername"],
+                "patientId": "0012345"}
 
     monkeypatch.setattr(mammo_ris_inject, "_request", fake_request)
     got = mammo_ris_inject.read_row_attribute_names()
     assert calls == ["ping", "row_attributes"]
     assert got == {"ok": True, "names": ["Patno", "Ordercode", "Ordername"],
-                   "orderNameAttr": "Ordername", "error": ""}
+                   "orderNameAttr": "Ordername", "candidates": ["Ordername"], "error": ""}
 
 
 def test_row_attribute_names_need_agent_10(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -598,8 +604,17 @@ def test_row_attribute_names_report_written_without_values(tmp_path, monkeypatch
     from app import main as right_pc_main
 
     monkeypatch.setattr(mammo_ris_inject, "read_row_attribute_names", lambda: {
-        "ok": True, "names": ["Patno", "Ordername"], "orderNameAttr": "Ordername", "error": ""})
+        "ok": True, "names": ["Patno", "OrderdrName"], "orderNameAttr": "",
+        "candidates": ["OrderdrName"], "error": ""})
     out = tmp_path / "attrs.txt"
     assert right_pc_main.main(["--ris-row-attributes", str(out)]) == 0
     text = out.read_text(encoding="utf-8")
-    assert "Ordername" in text and "Patno" in text and "醫囑名稱欄位：Ordername" in text
+    assert "醫囑名稱欄位：未找到" in text and "可能的欄位：OrderdrName" in text and "Patno" in text
+
+
+def test_row_attribute_report_to_missing_folder_fails_quietly(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main as right_pc_main
+
+    monkeypatch.setattr(mammo_ris_inject, "read_row_attribute_names", lambda: {
+        "ok": True, "names": ["Patno"], "orderNameAttr": "", "candidates": [], "error": ""})
+    assert right_pc_main.main(["--ris-row-attributes", str(tmp_path / "no-such-dir" / "a.txt")]) == 1

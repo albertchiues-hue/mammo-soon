@@ -536,7 +536,7 @@ public class RisBridgeAgent {
             String orderGroup = readRowAttr(row, "Ordergroup");
             String examDate = readRowAttr(row, "Examdatedt");
             String examCode = readRowAttr(row, "Ordercode");
-            String orderNameAttr = findOrderNameAttr(row);
+            String orderNameAttr = findKnownOrderNameAttr(row);
             String orderName = orderNameAttr.length() > 0 ? readRowAttr(row, orderNameAttr) : "";
             String patName = readRowAttr(row, "Patname");
             String natId = readRowAttr(row, "Patid");
@@ -712,23 +712,31 @@ public class RisBridgeAgent {
         return out;
     }
 
-    /** The attribute holding the order name: a known name first, else one named like order+name. */
-    private static String findOrderNameAttr(Object row) {
+    /** The order name comes only from an exact, confirmed attribute name. */
+    private static String findKnownOrderNameAttr(Object row) {
         for (int i = 0; i < ORDER_NAME_ATTRS.length; i++) {
             if (readRowAttr(row, ORDER_NAME_ATTRS[i]).length() > 0) {
                 return ORDER_NAME_ATTRS[i];
             }
         }
+        return "";
+    }
+
+    /**
+     * Probe hint only: attribute names that look like order+name. Never used for a
+     * report, because an ordering doctor's or department's name can match too.
+     */
+    private static List findOrderNameCandidates(Object row) {
+        List out = new ArrayList();
         List names = rowAttributeNames(row);
         for (int i = 0; i < names.size(); i++) {
             String name = (String) names.get(i);
             String lower = name.toLowerCase();
-            if (lower.indexOf("order") >= 0 && lower.indexOf("name") >= 0
-                    && readRowAttr(row, name).length() > 0) {
-                return name;
+            if (lower.indexOf("order") >= 0 && lower.indexOf("name") >= 0) {
+                out.add(name);
             }
         }
-        return "";
+        return out;
     }
 
     /** Diagnostic: the current worklist row's attribute names only, never their values. */
@@ -748,7 +756,8 @@ public class RisBridgeAgent {
             }
             result.put("rowFound", Boolean.TRUE);
             result.put("names", rowAttributeNames(row));
-            result.put("orderNameAttr", findOrderNameAttr(row));
+            result.put("orderNameAttr", findKnownOrderNameAttr(row));
+            result.put("orderNameCandidates", findOrderNameCandidates(row));
         } catch (Throwable t) {
             result.put("reflectError", t.getClass().getName());
         }
