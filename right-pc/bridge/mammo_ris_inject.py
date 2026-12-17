@@ -28,12 +28,15 @@ import socket
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # v6: pinned editor, write-time text/accession compare-and-swap, cancellable EDT timeouts
 MIN_AGENT_VERSION = 6
 TARGET_CAPTION = "Exam"
 STATE_FILE = os.path.join(tempfile.gettempdir(), "infinitt_ris_bridge.json")
+
+# Set by the app in private-JRE mode: (agent port) -> reason the write must stop, or "".
+AGENT_PROCESS_GUARD: Optional[Callable[[int], str]] = None
 
 _ANCHOR_LINE_1 = (
     "no evident mass lesion, suspicious calcification, architectural distortion are identified."
@@ -67,6 +70,7 @@ ERROR_MESSAGES: Dict[str, str] = {
     "MISSING_EXPECTED_TEXT": "RIS 外掛未收到核對內容，已取消注入",
     "UNAUTHORIZED": "RIS 外掛連線驗證失敗，請重開 RIS",
     "EMPTY_TEXT": "沒有可注入的報告內容",
+    "RIS_PROCESS_UNCERTAIN": "無法確認 RIS 外掛屬於正確的 RIS，已取消注入",
 }
 
 
@@ -701,6 +705,14 @@ def inject_mammo_report(
         return _fail(str(ping.get("error") or "BRIDGE_NOT_RUNNING"), ping)
     if int(ping.get("agentVersion") or 0) < MIN_AGENT_VERSION:
         return _fail("AGENT_TOO_OLD", ping)
+    if AGENT_PROCESS_GUARD is not None:
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                problem = AGENT_PROCESS_GUARD(int(json.load(f)["port"]))
+        except Exception as exc:
+            problem = f"{type(exc).__name__}"
+        if problem:
+            return _fail("RIS_PROCESS_UNCERTAIN", extra=problem)
 
     sel = load_selectors()
     try:

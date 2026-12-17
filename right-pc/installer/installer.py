@@ -2,8 +2,9 @@
 """
 Mammo Soon Right-PC Installer
 -----------------------------
-Single-file HKCU installer (with optional UAC elevation only when writing
-RisBridgeAgent.jar into Program Files (x86)\\Java\\j2re1.4.2_19):
+Single-file HKCU installer. By default the RIS bridge goes into a per-user private copy of
+the Java 1.4.2_19 JRE (no administrator rights, see docs/RIS-Private-JRE.md); the legacy
+system-JRE mode asks for UAC only when writing into Program Files (x86)\\Java\\j2re1.4.2_19:
   1. Installs MammoSoonRight.exe, RisBridgeAgent.jar, and ris_selectors.json
      into %LOCALAPPDATA%\\MammoSoonRisBridge (cleans up legacy v1.3.x Edge extension
      and Native Messaging bridge files during upgrade/uninstall).
@@ -35,11 +36,11 @@ _INST_DIR = os.path.dirname(os.path.abspath(__file__))
 _RIGHT_PC_DIR = os.path.dirname(_INST_DIR)
 if _RIGHT_PC_DIR not in sys.path:
     sys.path.insert(0, _RIGHT_PC_DIR)
-from bridge import ris_bridge_setup
+from bridge import ris_bridge_setup, ris_private_jre
 
 
 APP_NAME = "Mammo Soon Right-PC"
-APP_VERSION = "1.4.12"
+APP_VERSION = "1.4.13"
 EXE_NAME = "MammoSoonRight.exe"
 RUN_VALUE_NAME = "MammoSoonRight"
 LEGACY_RUN_VALUE_NAME = "MammoSoonRisBridge"
@@ -69,6 +70,14 @@ RIS_BRIDGE_STATUS_TEXT = {
     "no_jre": "本機未偵測到 RIS 用的 Java 1.4.2（已略過 Java 橋接安裝）",
     "pending_ris_running": "RIS 目前開啟中：背景服務將於關閉 RIS 後自動更新 Java 橋接",
     "need_admin": "Java 1.4.2 資料夾需要系統管理員權限，請按右鍵以系統管理員身分再安裝一次",
+    "no_bundle": "安裝封包缺少 RisBridgeAgent.jar",
+}
+
+PRIVATE_STATUS_TEXT = {
+    "ok": "已在私人 JRE 安裝 RIS 橋接（免系統管理員，系統 Java 未變更）",
+    "already": "私人 JRE 的 RIS 橋接已是最新版",
+    "no_jre": "本機未偵測到 Java 1.4.2_19，無法建立私人 JRE（已略過 Java 橋接）",
+    "pending_ris_running": "私人 RIS 目前開啟中：將於下次用「（Mammo Soon）」捷徑開啟 RIS 時完成更新",
     "no_bundle": "安裝封包缺少 RisBridgeAgent.jar",
 }
 
@@ -338,8 +347,13 @@ def _create_desktop_shortcut(target_exe: str, work_dir: str, lnk_path: str) -> N
     )
 
 
-def install_ris_bridge(jar_src: Optional[str] = None, allow_elevate: bool = False) -> str:
-    """Install bundled RisBridgeAgent.jar into detected Java 1.4.2 RIS JRE."""
+def install_ris_bridge(jar_src: Optional[str] = None, allow_elevate: bool = False, private_jre: bool = False) -> str:
+    """Install bundled RisBridgeAgent.jar into the private JRE, or into the detected system JRE."""
+    if private_jre:
+        try:
+            return ris_private_jre.install_private_agent(jar_src)
+        except Exception as exc:
+            return f"error:{exc}"
     try:
         res = ris_bridge_setup.summarize(ris_bridge_setup.install_all(jar_src=jar_src))
     except Exception as exc:
@@ -358,7 +372,8 @@ def perform_install(
     launch_after: bool = True,
     elevate_ris_bridge: bool = False,
     register_system: bool = True,
-) -> Dict[str, str]:
+    private_jre: bool = False,
+) -> Dict[str, object]:
     install_dir = os.path.abspath(install_dir)
     exe_src, jar_src, sel_src = _payload_paths()
     if not os.path.isfile(exe_src):
@@ -388,7 +403,9 @@ def perform_install(
         except Exception:
             pass
 
-    ris_bridge_setup.write_bridge_settings(install_dir, ris_agent_auto_install=install_jre_bridge)
+    ris_bridge_setup.write_bridge_settings(
+        install_dir, ris_agent_auto_install=install_jre_bridge, private_jre=private_jre and install_jre_bridge
+    )
 
     installed = [
         EXE_NAME,
@@ -432,8 +449,18 @@ def perform_install(
         _refresh_shell_icon_cache([exe_dst, shortcut_path])
 
     ris_bridge_status = "skipped"
+    launchers: List[str] = []
+    use_private = install_jre_bridge and private_jre
     if install_jre_bridge:
-        ris_bridge_status = install_ris_bridge(jar_src=jar_dst, allow_elevate=elevate_ris_bridge)
+        ris_bridge_status = install_ris_bridge(
+            jar_src=jar_dst, allow_elevate=elevate_ris_bridge and not use_private, private_jre=use_private
+        )
+    if register_system:
+        ris_private_jre.remove_launchers(install_dir)
+        if use_private:
+            launchers = ris_private_jre.create_launchers(exe_dst, install_dir)
+            ris_private_jre.write_launchers(install_dir, launchers)
+            _write_install_manifest(install_dir, [ris_private_jre.LAUNCHERS_FILE])
 
     if launch_after:
         flags = (
@@ -447,6 +474,8 @@ def perform_install(
         "exe_path": exe_dst,
         "jar_path": jar_dst,
         "ris_bridge": ris_bridge_status,
+        "private_jre": use_private,
+        "ris_launchers": launchers,
     }
 
 
@@ -471,7 +500,13 @@ def perform_uninstall(
     _delete_hkcu_value(r"Software\Microsoft\Windows\CurrentVersion\Run", RUN_VALUE_NAME)
     _delete_hkcu_tree(UNINSTALL_KEY)
 
+    private_mode = bool(install_dir) and ris_bridge_setup.ris_private_jre_enabled(install_dir)
+    if install_dir:
+        ris_private_jre.remove_launchers(install_dir)
     if remove_jre_bridge:
+        # The private JRE is Mammo's own copy: drop it whole once RIS is closed.
+        ris_private_jre.remove_private_root()
+    if remove_jre_bridge and not private_mode:
         try:
             res = ris_bridge_setup.summarize(ris_bridge_setup.uninstall_all())
             if res == "need_admin" and elevate_ris_bridge and getattr(sys, "frozen", False):
@@ -637,6 +672,7 @@ class InstallerApp:
 
         self.dir_var = tk.StringVar(value=default_install_dir())
         self.jre_bridge_var = tk.BooleanVar(value=True)
+        self.private_var = tk.BooleanVar(value=True)
         self.startup_var = tk.BooleanVar(value=True)
         self.shortcut_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="")
@@ -667,6 +703,14 @@ class InstallerApp:
             child.destroy()
 
     def _jre_summary_line(self) -> Tuple[str, str]:
+        if self.private_var.get():
+            descs = ris_private_jre.find_descriptors()
+            names = "、".join(os.path.basename(d.shortcut) for d in descs)
+            if not os.path.isdir(ris_private_jre.SOURCE_JRE):
+                return f"未偵測到 Java 1.4.2_19 ({ris_private_jre.SOURCE_JRE})，無法建立私人 JRE", THEME["warn"]
+            if not descs:
+                return "找不到可用的 RIS 捷徑（javaws @快取），將只準備私人 JRE、不建立 RIS 捷徑", THEME["warn"]
+            return f"私人 JRE（免系統管理員）· 將為 {names} 建立「（Mammo Soon）」桌面捷徑", THEME["accent"]
         jre_dirs = ris_bridge_setup.detect_jre_dirs()
         target = jre_dirs[0]
         jar_src = _payload_paths()[1]
@@ -717,7 +761,7 @@ class InstallerApp:
         ).pack(fill="x", ipady=self._px(5), pady=(self._px(4), self._px(10)))
 
         jre_txt, jre_col = self._jre_summary_line()
-        tk.Label(
+        jre_label = tk.Label(
             card,
             text=jre_txt,
             font=font_small,
@@ -726,10 +770,20 @@ class InstallerApp:
             anchor="w",
             wraplength=self._px(450),
             justify="left",
-        ).pack(fill="x", pady=(0, self._px(8)))
+        )
+        jre_label.pack(fill="x", pady=(0, self._px(8)))
+
+        def refresh_jre_line(*_args: object) -> None:
+            txt, col = self._jre_summary_line()
+            jre_label.configure(text=txt, fg=col)
+
+        for trace in self.private_var.trace_info():
+            self.private_var.trace_remove(*trace)
+        self.private_var.trace_add("write", refresh_jre_line)
 
         for txt, var in (
             ("安裝內附 Java 1.4.2 RIS 橋接 (RisBridgeAgent.jar，不影響 jre6)", self.jre_bridge_var),
+            ("免系統管理員：使用私人 JRE，並在桌面建立「RIS（Mammo Soon）」捷徑（不修改系統 Java）", self.private_var),
             ("開機時自動在系統匣背景常駐（即時接收左側剪貼簿病灶）", self.startup_var),
             ("建立桌面捷徑", self.shortcut_var),
         ):
@@ -800,13 +854,14 @@ class InstallerApp:
                 create_shortcut=bool(self.shortcut_var.get()),
                 install_jre_bridge=bool(self.jre_bridge_var.get()),
                 launch_after=True,
-                elevate_ris_bridge=True,
+                elevate_ris_bridge=not self.private_var.get(),
+                private_jre=bool(self.private_var.get()),
             )
             self._show_done_view(res)
         except Exception as exc:
             self.status_var.set(f"安裝失敗：{exc}")
 
-    def _show_done_view(self, res: Dict[str, str]) -> None:
+    def _show_done_view(self, res: Dict[str, object]) -> None:
         self._clear_outer()
         font_title = self._font("Segoe UI", 15, "bold")
         font_bold = self._font("Microsoft JhengHei UI", 10, "bold")
@@ -825,9 +880,17 @@ class InstallerApp:
 
         ris_status = str(res.get("ris_bridge") or "")
         ris_ok = ris_status in ("ok", "already", "no_jre", "skipped")
-        ris_msg = "已略過 Java RIS 橋接安裝" if ris_status == "skipped" else RIS_BRIDGE_STATUS_TEXT.get(
+        status_text = PRIVATE_STATUS_TEXT if res.get("private_jre") else RIS_BRIDGE_STATUS_TEXT
+        ris_msg = "已略過 Java RIS 橋接安裝" if ris_status == "skipped" else status_text.get(
             ris_status, f"RIS Java 外掛安裝結果：{ris_status}"
         )
+        if res.get("private_jre"):
+            launchers = [os.path.splitext(os.path.basename(str(p)))[0] for p in res.get("ris_launchers") or []]
+            if launchers:
+                ris_msg += "\n請改用桌面捷徑開啟 RIS：" + "、".join(launchers) + "（原捷徑仍可使用，但不會載入 Mammo 外掛；兩者不可同時開啟）"
+            else:
+                ris_ok = False
+                ris_msg += "\n找不到可用的 RIS 捷徑，未建立「（Mammo Soon）」捷徑；請先用原捷徑開啟一次 RIS 後重新安裝。"
         tk.Label(
             self.outer,
             text=ris_msg,
@@ -851,7 +914,7 @@ class InstallerApp:
         tk.Label(card, text="主程式安裝路徑：", font=font_small, fg=THEME["text_muted"], bg=THEME["surface"]).pack(anchor="w")
         tk.Label(
             card,
-            text=res["exe_path"],
+            text=str(res["exe_path"]),
             font=self._font("Segoe UI", 9, "bold"),
             fg=THEME["accent"],
             bg=THEME["surface"],
@@ -869,7 +932,7 @@ class InstallerApp:
 
         def open_app_window() -> None:
             try:
-                subprocess.Popen([res["exe_path"]], cwd=res["install_dir"], close_fds=True)
+                subprocess.Popen([str(res["exe_path"])], cwd=str(res["install_dir"]), close_fds=True)
             except Exception:
                 pass
             self.root.destroy()
@@ -913,7 +976,7 @@ class InstallerApp:
         tk.Label(self.outer, text=f"解除安裝 {APP_NAME}", font=self._font("Segoe UI", 14, "bold"), fg=THEME["text"], bg=THEME["bg"]).pack(anchor="w")
         tk.Label(
             self.outer,
-            text="將移除安裝資料夾、開機啟動、桌面捷徑、舊版瀏覽器登錄檔，並清理未共用之 Java RIS 外掛（統計資料庫與個人設定保留於 %LOCALAPPDATA%\\MammoSoon）。",
+            text="將移除安裝資料夾、開機啟動、桌面捷徑（含「（Mammo Soon）」RIS 捷徑）、舊版瀏覽器登錄檔與私人 RIS JRE，並清理未共用之 Java RIS 外掛（統計資料庫與個人設定保留於 %LOCALAPPDATA%\\MammoSoon）。",
             font=self._font("Microsoft JhengHei UI", 10),
             fg=THEME["text_muted"],
             bg=THEME["bg"],
@@ -970,6 +1033,7 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--no-startup", action="store_true", help="不安裝開機自動啟動")
     parser.add_argument("--no-shortcut", action="store_true", help="不建立桌面捷徑")
     parser.add_argument("--no-jre", action="store_true", help="不安裝 Java 1.4.2 RIS 橋接")
+    parser.add_argument("--system-jre", action="store_true", help="將 RIS 橋接裝進系統 Java（需系統管理員；預設為私人 JRE）")
     parser.add_argument("--no-launch", action="store_true", help="安裝完成後不啟動背景服務")
     parser.add_argument("--install-ris-bridge", action="store_true", help="只安裝／更新 RIS Java 外掛後結束")
     parser.add_argument("--uninstall-ris-bridge", action="store_true", help="只移除 RIS Java 外掛後結束")
@@ -992,6 +1056,7 @@ def main(argv: Optional[list] = None) -> int:
                 create_shortcut=(not args.no_shortcut),
                 install_jre_bridge=(not args.no_jre),
                 launch_after=(not args.no_launch),
+                private_jre=(not args.system_jre),
             )
         return 0
 

@@ -25,7 +25,7 @@ from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, is_radiologist_allowed, l
 from app.odt_exporter import generate_odt_bytes
 from app.report_generator import build_form_data, generate_birads_report
 from app.stats_store import StatsStore
-from bridge import mammo_ris_inject, ris_bridge_setup
+from bridge import mammo_ris_inject, ris_bridge_setup, ris_private_jre
 from workstation.clipboard_win import get_clipboard_text
 from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
 from workstation.serial_link import SerialReceiverManager
@@ -72,6 +72,34 @@ def _settings_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def install_ris_agent() -> str:
+    """Install/update the agent where this install keeps it; private mode never elevates."""
+    if ris_bridge_setup.ris_private_jre_enabled(_settings_dir()):
+        return ris_private_jre.install_private_agent(ris_bridge_setup.bundled_jar_path())
+    return ris_bridge_setup.summarize(ris_bridge_setup.install_all())
+
+
+def _message_box(text: str, error: bool = False) -> None:
+    if sys.platform != "win32":
+        sys.stderr.write(text + "\n")
+        return
+    flags = 0x10 if error else 0x40  # MB_ICONERROR / MB_ICONINFORMATION
+    ctypes.windll.user32.MessageBoxW(None, text, APP_TITLE, flags | 0x10000)  # MB_SETFOREGROUND
+
+
+def launch_private_ris(shortcut: str, expect_href: Optional[str] = None) -> int:
+    """Open RIS on the private JRE (desktop launcher "<RIS>（Mammo Soon）")."""
+    try:
+        ris_private_jre.launch(shortcut, ris_bridge_setup.bundled_jar_path(), expect_href=expect_href)
+    except ris_private_jre.PrivateRisError as exc:
+        _message_box(f"無法以私人 JRE 開啟 RIS：\n{exc}", error=True)
+        return 1
+    except Exception as exc:
+        _message_box(f"無法以私人 JRE 開啟 RIS：\n{type(exc).__name__}: {exc}", error=True)
+        return 1
+    return 0
 
 
 def _acquire_single_instance() -> tuple[Optional[int], bool]:
@@ -234,6 +262,8 @@ class RightPcController:
 
         self.config = load_config()
         self.stats = StatsStore()
+        if ris_bridge_setup.ris_private_jre_enabled(_settings_dir()):
+            mammo_ris_inject.AGENT_PROCESS_GUARD = ris_private_jre.agent_process_problem
 
         from app.ui_main_window import RightPcMainWindow
 
@@ -293,6 +323,11 @@ class RightPcController:
         repair_act = QAction("安裝／修復 Java RIS 外掛", menu)
         repair_act.triggered.connect(self._repair_java_popup)
         menu.addAction(repair_act)
+
+        if ris_bridge_setup.ris_private_jre_enabled(_settings_dir()):
+            launcher_act = QAction("建立 RIS 私人捷徑（免系統管理員）", menu)
+            launcher_act.triggered.connect(self._create_ris_launchers)
+            menu.addAction(launcher_act)
 
         menu.addSeparator()
         quit_act = QAction("結束", menu)
@@ -612,7 +647,7 @@ class RightPcController:
 
         while not self._closing:
             try:
-                res = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
+                res = install_ris_agent()
             except Exception as exc:
                 res = f"error:{exc}"
             self._ris_bridge_status = res
@@ -639,6 +674,18 @@ class RightPcController:
             self._QMessageBox.warning(self.window, APP_TITLE, str(demo.get("message") or demo.get("error")))
 
     def _repair_java_popup(self) -> None:
+        if ris_bridge_setup.ris_private_jre_enabled(_settings_dir()):
+            summary = install_ris_agent()
+            self._ris_bridge_status = summary
+            msg_map = {
+                "ok": "私人 JRE 的 RIS 橋接已安裝／更新（免系統管理員）。請用桌面「…（Mammo Soon）」捷徑開啟 RIS。",
+                "already": "私人 JRE 的 RIS 橋接已是最新版本。",
+                "no_jre": "本機未偵測到 Java 1.4.2_19，無法建立私人 JRE。",
+                "pending_ris_running": "私人 RIS 目前開啟中，請先關閉再試一次。",
+                "no_bundle": "找不到內建的 RisBridgeAgent.jar。",
+            }
+            self._QMessageBox.information(self.window, APP_TITLE, msg_map.get(summary, f"安裝結果：{summary}"))
+            return
         summary = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
         if summary == "need_admin" and getattr(sys, "frozen", False):
             if ris_bridge_setup.run_elevated(sys.executable, "--install-ris-bridge"):
@@ -653,6 +700,20 @@ class RightPcController:
             "no_bundle": "找不到內建的 RisBridgeAgent.jar。",
         }
         self._QMessageBox.information(self.window, APP_TITLE, msg_map.get(summary, f"安裝結果：{summary}"))
+
+    def _create_ris_launchers(self) -> None:
+        if not getattr(sys, "frozen", False):
+            self._QMessageBox.information(self.window, APP_TITLE, "請由安裝後的 MammoSoonRight.exe 建立捷徑。")
+            return
+        made = ris_private_jre.create_launchers(sys.executable, _settings_dir())
+        old = [p for p in ris_private_jre.read_launchers(_settings_dir()) if p not in made]
+        ris_private_jre.write_launchers(_settings_dir(), old + made)
+        if made:
+            names = "、".join(os.path.splitext(os.path.basename(p))[0] for p in made)
+            msg = f"已在桌面建立：{names}\n請用這個捷徑開啟 RIS，不要同時開原捷徑。"
+        else:
+            msg = "找不到可用的 RIS 捷徑（Java Web Start @快取）。請先用原捷徑開啟一次 RIS 再試。"
+        self._QMessageBox.information(self.window, APP_TITLE, msg)
 
     def quit(self) -> None:
         self._closing = True
@@ -689,6 +750,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--minimized", action="store_true", help="啟動時常駐系統匣不顯示主視窗")
     parser.add_argument("--install-ris-bridge", action="store_true", help="安裝／更新 Java RIS 外掛後結束")
+    parser.add_argument("--launch-ris", default=None, metavar="LNK",
+                        help="以私人 JRE 開啟原 RIS 捷徑指向的 RIS（免系統管理員）")
+    parser.add_argument("--ris-jnlp", default=None, help="--launch-ris 限定的 JNLP 名稱，不符時停止")
     parser.add_argument("--self-test", action="store_true", help="執行離線自我測試後結束")
     parser.add_argument("--self-test-out", default=None, help="將自我測試輸出寫入指定檔案")
     parser.add_argument("--prior-sync", action="store_true", help="僅開啟舊片同步")
@@ -704,9 +768,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         prior_window.main()
         return 0
 
+    if args.launch_ris:
+        return launch_private_ris(args.launch_ris, args.ris_jnlp)
+
     if args.install_ris_bridge:
-        res = ris_bridge_setup.summarize(ris_bridge_setup.install_all())
-        return 0 if res in ("ok", "already", "no_jre") else 1
+        return 0 if install_ris_agent() in ("ok", "already", "no_jre") else 1
 
     if args.self_test:
         return run_self_test(args.self_test_out)

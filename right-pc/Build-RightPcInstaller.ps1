@@ -77,6 +77,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
         --add-data "$(Join-Path $RootDir 'build\ris-probe\StudySummary.ps1');." `
         --hidden-import bridge.mammo_ris_inject `
         --hidden-import bridge.ris_bridge_setup `
+        --hidden-import bridge.ris_private_jre `
         --hidden-import workstation.schema `
         --hidden-import workstation.clipboard_win `
         --hidden-import workstation.serial_link `
@@ -150,6 +151,7 @@ $SetupExe = Join-Path $DistDir 'MammoSoon-RightPC-Setup.exe'
     --specpath "$PySpecDir" `
     --paths "$RightPcDir" `
     --hidden-import bridge.ris_bridge_setup `
+    --hidden-import bridge.ris_private_jre `
     --add-data "$IcoPath;assets" `
     --add-data "$RightAppExe;payload" `
     --add-data "$JarPath;payload" `

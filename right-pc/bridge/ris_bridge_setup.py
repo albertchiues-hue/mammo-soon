@@ -39,15 +39,26 @@ OWNER_GUARD = "PacsRisGuard"
 BRIDGE_SETTINGS_NAME = "bridge_settings.json"
 
 
-def write_bridge_settings(settings_dir: str, ris_agent_auto_install: bool) -> None:
-    """Persist installer choices for the bridge (next to MammoRisBridge.exe)."""
+def write_bridge_settings(settings_dir: str, ris_agent_auto_install: bool, private_jre: bool = False) -> None:
+    """Persist installer choices for the bridge (next to MammoSoonRight.exe)."""
     import json
 
     path = os.path.join(settings_dir, BRIDGE_SETTINGS_NAME)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"risAgentAutoInstall": bool(ris_agent_auto_install)}, f)
+        json.dump({"risAgentAutoInstall": bool(ris_agent_auto_install), "risPrivateJre": bool(private_jre)}, f)
     os.replace(tmp, path)
+
+
+def _read_bridge_settings(settings_dir: str) -> dict:
+    import json
+
+    try:
+        with open(os.path.join(settings_dir, BRIDGE_SETTINGS_NAME), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def ris_agent_auto_install_enabled(settings_dir: str) -> bool:
@@ -56,14 +67,15 @@ def ris_agent_auto_install_enabled(settings_dir: str) -> bool:
     Only an explicit installer opt-in enables it; a missing or unreadable settings
     file (source runs, pre-settings installs) means "do not touch the RIS JRE".
     """
-    import json
+    return _read_bridge_settings(settings_dir).get("risAgentAutoInstall") is True
 
-    try:
-        with open(os.path.join(settings_dir, BRIDGE_SETTINGS_NAME), "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get("risAgentAutoInstall") is True
+
+def ris_private_jre_enabled(settings_dir: str) -> bool:
+    """Whether the agent goes into the per-user private RIS JRE instead of the system JRE.
+
+    In private mode nothing may touch the system JRE or ask for elevation.
+    """
+    return _read_bridge_settings(settings_dir).get("risPrivateJre") is True
 
 
 def _has_valid_jre_ext(jre_dir: Optional[str]) -> bool:
