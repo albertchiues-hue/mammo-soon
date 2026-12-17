@@ -82,6 +82,35 @@ def sheet():
     )
 
 
+@pytest.mark.parametrize("name", ["Spot", "COMPRESSION", "Ｍａｇｎｉｆｉｃａｔｉｏｎ"])
+@pytest.mark.parametrize("header", ["醫囑名稱", "Study Description"])
+def test_special_views_excluded_only_for_current_order(name, header):
+    data = Sheet(
+        [*HEAD[:4], header, *HEAD[5:]],
+        ["", "20261216", "0012345", "MG-000001", "乳房攝影 " + name, "MG", "A1"],
+        ["", "20261215", "0012345", "MG-000002", "乳房攝影", "MG", "A1"],
+    )
+    sel = p.Selection(p.preview_sheet(data, p.Rules(codes=("A1",))))
+    special, normal = sel.preview.entries
+    assert special.excluded and not special.hit and special.row is not None
+    sel.toggle(special)
+    assert not sel.manual
+    sel.rematch(p.Rules(keywords=(), codes=("A1",)))
+    assert sel.counts() == (1, 1, 0)
+    assert sel.chosen() == [normal.row]
+
+
+@pytest.mark.parametrize("names", [("乳攝", "Spot compression"), ("Spot compression", "乳攝")])
+def test_exclude_duplicate_regardless_of_order(names):
+    data = Sheet(HEAD, *(["", "20261216", "0012345", "MG-000001", name, "MG", "A1"]
+                         for name in names))
+    sel = p.Selection(p.preview_sheet(data, p.Rules()))
+    entry, = sel.preview.entries
+    assert "spot" in entry.excluded and not entry.conflict
+    sel.toggle(entry)
+    assert sel.chosen() == []
+
+
 def test_entries_merge_and_hits():
     pv = p.preview_sheet(sheet(), p.Rules())
     assert [e.line for e in pv.entries] == [2, 3, 4, 6, 8, 10]

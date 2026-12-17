@@ -49,7 +49,7 @@ class PreviewWindow:
         box = ttk.Combobox(bar, textvariable=self.view, values=preview.VIEWS, width=8, state="readonly")
         box.pack(side="left", padx=8)
         box.bind("<<ComboboxSelected>>", lambda event: self.redraw())
-        ttk.Label(bar, text="點一下或按空白鍵切換勾選。灰色列資料無效，不能勾選。",
+        ttk.Label(bar, text="點一下或按空白鍵切換勾選。灰色列已排除或資料無效，不能勾選。",
                   style="Hint.TLabel").pack(side="left", padx=8)
 
         table = ttk.Frame(body)
@@ -115,11 +115,12 @@ class PreviewWindow:
         focus = self.tree.focus()
         self.tree.delete(*self.tree.get_children())
         for e in self.selection.visible(self.view.get()):
-            mark = "—" if e.row is None else ("☑" if self.selection.checked(e) else "☐")
+            mark = "—" if not e.selectable else ("☑" if self.selection.checked(e) else "☐")
             pid, acc, exam = (e.row.pid, e.row.acc, e.row.exam) if e.row else ("", "", "")
-            tags = ("invalid",) if e.row is None else (("conflict",) if e.conflict else ())
+            tags = ("invalid",) if not e.selectable else (("conflict",) if e.conflict else ())
             self.tree.insert("", "end", iid=str(e.line), tags=tags, values=(
-                mark, e.line, pid, acc, exam, e.name, e.modality, e.code, e.error or e.conflict or e.hit))
+                mark, e.line, pid, acc, exam, e.name, e.modality, e.code,
+                e.error or e.excluded or e.conflict or e.hit))
         if focus and self.tree.exists(focus):
             self.tree.focus(focus)
             self.tree.selection_set(focus)

@@ -19,6 +19,7 @@ from . import prior_sync as sync
 from .prior_batch import Row
 
 DEFAULT_KEYWORDS = ("乳", "篩", "巡迴", "mammography")
+EXCLUDED_NAMES = ("spot", "compression", "magnification")
 BAD_RULES = "本機篩選規則無法讀取，已改用預設關鍵字。"
 ORDER_NAME = "醫囑名稱"
 FALLBACK_NAMES = ("檢查名稱", "檢查項目", "Study Description")
@@ -97,6 +98,11 @@ class Entry:
     error: str = ""
     conflict: str = ""
     hit: str = ""
+    excluded: str = ""
+
+    @property
+    def selectable(self) -> bool:
+        return self.row is not None and not self.excluded
 
     @property
     def key(self) -> tuple[str, str]:
@@ -186,10 +192,14 @@ def _parse(sheet) -> Preview:
             entries.append(Entry(line, None, name, modality, code, error=error))
             continue
         row = replace(row, study_key=batch.study_key_of(cells, keys))
+        # Check every source row before merging orders, including later duplicates.
+        folded = _fold(name)
+        keyword = next((word for word in EXCLUDED_NAMES if word in folded), "")
+        excluded = f"排除：第 {line} 列名稱含「{keyword}」" if keyword else ""
         index = first.get((row.pid, row.acc))
         if index is None:
             first[row.pid, row.acc] = len(entries)
-            entries.append(Entry(line, row, name, modality, code))
+            entries.append(Entry(line, row, name, modality, code, excluded=excluded))
             continue
         kept = entries[index]
         if kept.row is None:          # already a date conflict
@@ -198,6 +208,8 @@ def _parse(sheet) -> Preview:
         if kept.row.exam != row.exam:
             entries[index] = replace(kept, row=None, error=DATE_CONFLICT)
             continue
+        if excluded and not kept.excluded:
+            entries[index] = replace(kept, excluded=excluded)
         labels = differs.setdefault(index, [])
         for label, mine, theirs in ((name_label, kept.name, name),
                                     ("檢查別", kept.modality, modality),
@@ -206,7 +218,7 @@ def _parse(sheet) -> Preview:
                 labels.append(label)
     for index, labels in differs.items():
         kept = entries[index]
-        if labels and kept.row is not None:
+        if labels and kept.selectable:
             lines = "、".join(str(n) for n in (kept.line, *repeats[index]))
             entries[index] = replace(kept, conflict=f"第 {lines} 列重複，{'、'.join(labels)}不同")
     return Preview(tuple(entries), header_name, name_col is not None, code_col is not None)
@@ -215,7 +227,7 @@ def _parse(sheet) -> Preview:
 def apply_rules(preview: Preview, rules: Rules) -> Preview:
     """Recompute rule hits and notices; the file is not read again."""
     use_name = preview.use_name and bool(rules.keywords)
-    entries = tuple(replace(e, hit="" if e.error or e.conflict else
+    entries = tuple(replace(e, hit="" if not e.selectable or e.conflict else
                             hit(e.name, e.code, rules, use_name, preview.use_code))
                     for e in preview.entries)
     notices = []
@@ -269,12 +281,12 @@ class Selection:
         self.manual: dict[tuple[str, str], bool] = {}
 
     def checked(self, entry: Entry) -> bool:
-        if entry.row is None:
+        if not entry.selectable:
             return False
         return self.manual.get(entry.key, bool(entry.hit))
 
     def toggle(self, entry: Entry) -> None:
-        if entry.row is not None:
+        if entry.selectable:
             self.manual[entry.key] = not self.checked(entry)
 
     def rematch(self, rules: Rules) -> None:
@@ -287,7 +299,7 @@ class Selection:
 
     def counts(self) -> tuple[int, int, int]:
         rows = self.chosen()
-        valid = sum(e.row is not None for e in self.preview.entries)
+        valid = sum(e.selectable for e in self.preview.entries)
         return len(rows), len({r.pid for r in rows}), valid - len(rows)
 
     def chosen(self) -> list[Row]:
