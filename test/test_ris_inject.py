@@ -568,3 +568,37 @@ def test_ris_full_header_replaces_template_once():
     expected = "Clinical history: example\n" + new
     assert mammo_ris_inject.replace_mammo_boilerplate(existing, new)[0] == expected
     assert mammo_ris_inject.replace_from_line1(existing, new) == expected
+
+
+def test_row_attribute_names_report_names_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fake_request(cmd, **kw):
+        calls.append(cmd)
+        if cmd == "ping":
+            return {"ok": True, "agentVersion": 10}
+        return {"ok": True, "rowFound": True, "names": ["Patno", "Ordercode", "Ordername"],
+                "orderNameAttr": "Ordername", "patientId": "0012345"}
+
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake_request)
+    got = mammo_ris_inject.read_row_attribute_names()
+    assert calls == ["ping", "row_attributes"]
+    assert got == {"ok": True, "names": ["Patno", "Ordercode", "Ordername"],
+                   "orderNameAttr": "Ordername", "error": ""}
+
+
+def test_row_attribute_names_need_agent_10(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mammo_ris_inject, "_request", lambda cmd, **kw: {"ok": True, "agentVersion": 9})
+    got = mammo_ris_inject.read_row_attribute_names()
+    assert got["ok"] is False and got["error"] == "AGENT_TOO_OLD" and got["names"] == []
+
+
+def test_row_attribute_names_report_written_without_values(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import main as right_pc_main
+
+    monkeypatch.setattr(mammo_ris_inject, "read_row_attribute_names", lambda: {
+        "ok": True, "names": ["Patno", "Ordername"], "orderNameAttr": "Ordername", "error": ""})
+    out = tmp_path / "attrs.txt"
+    assert right_pc_main.main(["--ris-row-attributes", str(out)]) == 0
+    text = out.read_text(encoding="utf-8")
+    assert "Ordername" in text and "Patno" in text and "醫囑名稱欄位：Ordername" in text

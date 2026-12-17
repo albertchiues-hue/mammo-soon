@@ -833,3 +833,25 @@ if __name__ == "__main__":
         print(json.dumps(read_ris_state(), ensure_ascii=False, indent=2))
     else:
         print(json.dumps(inject_mammo_report(args.text, args.pid, args.mode).to_dict(), ensure_ascii=False, indent=2))
+
+
+def read_row_attribute_names() -> Dict[str, Any]:
+    """List the current RIS worklist row's attribute names (never their values) for diagnosis."""
+    empty: Dict[str, Any] = {"ok": False, "names": [], "orderNameAttr": "", "error": ""}
+    try:
+        ping = _request("ping", timeout=1.5)
+    except Exception:
+        return dict(empty, error="BRIDGE_NOT_RUNNING")
+    if not ping.get("ok"):
+        return dict(empty, error=str(ping.get("error") or "BRIDGE_NOT_RUNNING"))
+    if int(ping.get("agentVersion") or 0) < 10:
+        return dict(empty, error="AGENT_TOO_OLD")
+    try:
+        resp = _request("row_attributes", timeout=3.0)
+    except Exception:
+        return dict(empty, error="BRIDGE_NOT_RUNNING")
+    if not resp.get("ok") or not resp.get("rowFound"):
+        return dict(empty, error=str(resp.get("error") or "ROW_NOT_FOUND"))
+    names = [str(n) for n in resp.get("names") or [] if str(n).strip()]
+    return {"ok": True, "names": names,
+            "orderNameAttr": str(resp.get("orderNameAttr") or ""), "error": ""}

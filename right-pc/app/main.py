@@ -662,6 +662,17 @@ class RightPcController:
         return int(self.qt_app.exec())
 
 
+def write_ris_row_attributes(out: Path) -> int:
+    """Write the RIS row's attribute names and which one gave the order name. Never values."""
+    res = mammo_ris_inject.read_row_attribute_names()
+    if res["ok"]:
+        lines = [f"醫囑名稱欄位：{res['orderNameAttr'] or '未找到'}", "", "欄位名稱："] + res["names"]
+    else:
+        lines = [f"讀取失敗：{res['error']}", "請先在 RIS 開啟一筆乳攝檢單，再執行一次。"]
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return 0 if res["ok"] else 1
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--minimized", action="store_true", help="啟動時常駐系統匣不顯示主視窗")
@@ -669,7 +680,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="執行離線自我測試後結束")
     parser.add_argument("--self-test-out", default=None, help="將自我測試輸出寫入指定檔案")
     parser.add_argument("--prior-sync", action="store_true", help="僅開啟舊片同步")
+    parser.add_argument("--ris-row-attributes", default=None, metavar="PATH",
+                        help="將 RIS 目前檢單的欄位名稱（不含內容）寫入指定檔案後結束")
     args = parser.parse_args(argv)
+
+    if args.ris_row_attributes:
+        return write_ris_row_attributes(Path(args.ris_row_attributes))
 
     if args.prior_sync:
         from bridge import prior_window

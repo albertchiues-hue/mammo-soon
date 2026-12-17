@@ -62,7 +62,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 9;
+    private static final int AGENT_VERSION = 10;
     private static boolean started = false;
     private static boolean queuePushed = false;
     private static final Object START_LOCK = new Object();
@@ -295,6 +295,8 @@ public class RisBridgeAgent {
                         handleReadReport(req, result);
                     } else if ("read_worklist_row".equals(cmd)) {
                         handleReadWorklistRow(req, result);
+                    } else if ("row_attributes".equals(cmd)) {
+                        handleRowAttributes(req, result);
                     } else if ("insert_text".equals(cmd)) {
                         handleInsertText(req, result);
                     } else {
@@ -534,10 +536,8 @@ public class RisBridgeAgent {
             String orderGroup = readRowAttr(row, "Ordergroup");
             String examDate = readRowAttr(row, "Examdatedt");
             String examCode = readRowAttr(row, "Ordercode");
-            String orderName = readRowAttr(row, "Ordername");
-            if (orderName.length() == 0) {
-                orderName = readRowAttr(row, "OrderName");
-            }
+            String orderNameAttr = findOrderNameAttr(row);
+            String orderName = orderNameAttr.length() > 0 ? readRowAttr(row, orderNameAttr) : "";
             String patName = readRowAttr(row, "Patname");
             String natId = readRowAttr(row, "Patid");
             String birthDate = readRowAttr(row, "Patbrithdate");
@@ -568,6 +568,7 @@ public class RisBridgeAgent {
             result.put("examDate", examDate);
             result.put("examCode", examCode);
             result.put("orderName", orderName);
+            result.put("orderNameAttr", orderNameAttr);
             result.put("doctorName", doctorName);
             result.put("techName", techName);
             result.put("orderGroup", orderGroup);
@@ -686,6 +687,71 @@ public class RisBridgeAgent {
             m.setAccessible(true);
         }
         return m.invoke(target, new Object[0]);
+    }
+
+    private static final String[] ORDER_NAME_ATTRS = new String[] {
+        "Ordername", "OrderName", "Ordernm", "OrderNm"
+    };
+
+    /** Attribute names of a BC4J row (oracle.jbo.Row.getAttributeNames); empty if unavailable. */
+    private static List rowAttributeNames(Object row) {
+        List out = new ArrayList();
+        try {
+            Object names = invokeNoArgMethod(row, "getAttributeNames");
+            if (names instanceof String[]) {
+                String[] arr = (String[]) names;
+                for (int i = 0; i < arr.length; i++) {
+                    if (arr[i] != null && arr[i].trim().length() > 0) {
+                        out.add(arr[i].trim());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Older rows may not expose names; the probe then reports none.
+        }
+        return out;
+    }
+
+    /** The attribute holding the order name: a known name first, else one named like order+name. */
+    private static String findOrderNameAttr(Object row) {
+        for (int i = 0; i < ORDER_NAME_ATTRS.length; i++) {
+            if (readRowAttr(row, ORDER_NAME_ATTRS[i]).length() > 0) {
+                return ORDER_NAME_ATTRS[i];
+            }
+        }
+        List names = rowAttributeNames(row);
+        for (int i = 0; i < names.size(); i++) {
+            String name = (String) names.get(i);
+            String lower = name.toLowerCase();
+            if (lower.indexOf("order") >= 0 && lower.indexOf("name") >= 0
+                    && readRowAttr(row, name).length() > 0) {
+                return name;
+            }
+        }
+        return "";
+    }
+
+    /** Diagnostic: the current worklist row's attribute names only, never their values. */
+    private void handleRowAttributes(Map req, Map result) {
+        result.put("ok", Boolean.TRUE);
+        result.put("agentVersion", new Integer(AGENT_VERSION));
+        result.put("rowFound", Boolean.FALSE);
+        Component panel = findShowingReportMainPanel();
+        if (panel == null) {
+            return;
+        }
+        try {
+            Object viewObj = invokeNoArgMethod(panel, "getWorkListViewObject");
+            Object row = viewObj != null ? invokeNoArgMethod(viewObj, "getCurrentRow") : null;
+            if (row == null) {
+                return;
+            }
+            result.put("rowFound", Boolean.TRUE);
+            result.put("names", rowAttributeNames(row));
+            result.put("orderNameAttr", findOrderNameAttr(row));
+        } catch (Throwable t) {
+            result.put("reflectError", t.getClass().getName());
+        }
     }
 
     private static String readRowAttr(Object row, String attrName) {

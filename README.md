@@ -141,7 +141,15 @@
 
 若無左機病灶，選本次攝影側別。無良性發現會預覽 BI-RADS 1，勾選或手動輸入良性發現會預覽 BI-RADS 2。確認助理備稿的 Comparison、病人、攝影側別與本次分級後，按 **Enter** 寫入 RIS Exam，仍需在 RIS 自行存檔。按 **Esc** 取消。此流程不產生 ODT。若左機尚未傳送完成，請先等待並確認病灶已送達。
 
-Comparison 依 RIS 病歷號、檢查單號和攝影日讀取舊片同步資料夾的最新發布資料。查詢失敗或沒有備稿時請人工核對，手術及腫塊提示只供畫面參考。Comparison 不進入 ODT。
+Comparison 依 RIS 病歷號、檢查單號和攝影日讀取舊片同步資料夾的最新發布資料，只列最近三筆舊片。打字員核對為首篩、無舊片或查詢失敗時，分別寫「No 第一次篩檢」「No 無法取得舊片」「No 無法獲知是否有舊片」；查詢失敗仍請人工核對。沒有備稿時不帶入。手術及腫塊提示只供畫面參考。Comparison 不進入 ODT。
+
+開頭的檢查方式依 RIS 醫囑名稱判斷。畫面顯示「醫囑名稱　未取得」時，先在 RIS 開啟一筆乳攝檢單，再執行：
+
+```powershell
+& "$env:LOCALAPPDATA\MammoSoonRisBridge\MammoSoonRight.exe" --ris-row-attributes "$env:USERPROFILE\Desktop\ris-row-attributes.txt"
+```
+
+檔案只列出 RIS 檢單的欄位名稱，不含病人資料。把「醫囑名稱欄位」和欄位清單交給開發者，以確認醫囑名稱的欄位。
 
 ### Workstation 可疑發現
 
