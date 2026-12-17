@@ -534,13 +534,16 @@ def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.Monkey
 def test_agent_version_matches_java_source() -> None:
     assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
-    assert "AGENT_VERSION = 10;" in java
+    assert "AGENT_VERSION = 11;" in java
     assert '"row_attributes".equals(cmd)' in java
     # The report path trusts only exact, known order-name attributes; a fuzzy
     # order+name match (an ordering doctor, say) is only ever a probe hint.
     read_row = java.split("private void handleReadWorklistRow", 1)[1].split("private ", 1)[0]
     assert "findKnownOrderNameAttr(row)" in read_row
     assert "findOrderNameCandidates" not in read_row
+    # Pohai keeps the order name in the report panel's 醫令清單 table, not the worklist row.
+    assert "readOrderListTable(panel)" in read_row
+    assert 'ORDER_LIST_TITLE = "\\u91ab\\u4ee4\\u6e05\\u55ae"' in java
     assert 'result.put("orderName", orderName)' in java
     assert '"read_worklist_row".equals(cmd)' in java
 
@@ -561,6 +564,38 @@ def test_order_name_bound_to_ris_worklist_row(monkeypatch):
     del row["orderName"]
     assert not mammo_ris_inject.read_ris_patient_demographics()["orderName"]
 
+
+
+def test_same_accession_accepts_only_the_pacs_suffix():
+    same = mammo_ris_inject.same_accession
+    assert same("MG-123456789", "MG-123456789")
+    assert same("MG-123456789001", "MG-123456789") and same("MG-123456789", "MG-123456789001")
+    assert not same("MG-123456789002", "MG-123456789")
+    assert not same("MG-123456790", "MG-123456789")
+    assert not same("MG-12345678", "MG-123456789")
+    assert not same("", "") and not same(None, "MG-1")
+
+
+def test_order_name_kept_when_row_gives_pacs_accession(monkeypatch):
+    row = dict(ok=True, rowFound=True, rowMatchesVisible=True, visiblePatientId="00012",
+               patientId="00012", accessionNo="MG-123456789001", visibleAccessionNo="MG-123456789",
+               orderName="高風險族群篩檢(40-74歲)(乳癌防治活動3D+s2D)", orderNameAttr="table:醫令清單")
+    monkeypatch.setattr(mammo_ris_inject, "_request",
+                        lambda cmd, **kw: dict(ok=True, agentVersion=11) if cmd == "ping" else dict(row))
+    got = mammo_ris_inject.read_ris_patient_demographics()
+    assert got["orderName"] == "高風險族群篩檢(40-74歲)(乳癌防治活動3D+s2D)"
+    assert got["accessionNo"] == "MG-123456789001"  # PACS still gets the image accession
+    row["accessionNo"] = "MG-123456789002"
+    assert not mammo_ris_inject.read_ris_patient_demographics()["orderName"]
+
+
+def test_benign_case_check_matches_pacs_accession():
+    from app.main import RightPcController as C
+    screen = C._exam_key(dict(ok=True, patientId="00012", accessionNo="MG-123456789"))
+    row = C._exam_key(dict(ok=True, patientId="12", accessionNo="MG-123456789001"))
+    assert C._same_exam(row, screen)
+    assert not C._same_exam(C._exam_key(dict(ok=True, patientId="13", accessionNo="MG-123456789001")), screen)
+    assert not C._same_exam(None, screen)
 
 def test_ris_full_header_replaces_template_once():
     from app.report_generator import screening_report
@@ -585,13 +620,15 @@ def test_row_attribute_names_report_names_only(monkeypatch: pytest.MonkeyPatch) 
             return {"ok": True, "agentVersion": 10}
         return {"ok": True, "rowFound": True, "names": ["Patno", "Ordercode", "Ordername"],
                 "orderNameAttr": "Ordername", "orderNameCandidates": ["Ordername"],
+                "tables": [{"caption": "", "columns": ["醫令清單"], "rows": 1}, "junk"],
                 "patientId": "0012345"}
 
     monkeypatch.setattr(mammo_ris_inject, "_request", fake_request)
     got = mammo_ris_inject.read_row_attribute_names()
     assert calls == ["ping", "row_attributes"]
     assert got == {"ok": True, "names": ["Patno", "Ordercode", "Ordername"],
-                   "orderNameAttr": "Ordername", "candidates": ["Ordername"], "error": ""}
+                   "orderNameAttr": "Ordername", "candidates": ["Ordername"],
+                   "tables": [{"caption": "", "columns": ["醫令清單"], "rows": 1}], "error": ""}
 
 
 def test_row_attribute_names_need_agent_10(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -605,11 +642,13 @@ def test_row_attribute_names_report_written_without_values(tmp_path, monkeypatch
 
     monkeypatch.setattr(mammo_ris_inject, "read_row_attribute_names", lambda: {
         "ok": True, "names": ["Patno", "OrderdrName"], "orderNameAttr": "",
-        "candidates": ["OrderdrName"], "error": ""})
+        "candidates": ["OrderdrName"], "error": "",
+        "tables": [{"caption": "", "columns": ["醫令清單"], "rows": 2}]})
     out = tmp_path / "attrs.txt"
     assert right_pc_main.main(["--ris-row-attributes", str(out)]) == 0
     text = out.read_text(encoding="utf-8")
     assert "醫囑名稱欄位：未找到" in text and "可能的欄位：OrderdrName" in text and "Patno" in text
+    assert "「無標題」 醫令清單 （2 列）" in text
 
 
 def test_row_attribute_report_to_missing_folder_fails_quietly(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

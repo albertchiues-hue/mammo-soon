@@ -106,6 +106,19 @@ def normalize_pid(pid: Optional[str]) -> str:
     return cleaned
 
 
+# The worklist row reports the PACS image accession, which is the RIS screen's
+# accession with this exact suffix appended.
+PACS_ACCESSION_SUFFIX = "001"
+
+
+def same_accession(a: Optional[str], b: Optional[str]) -> bool:
+    """True when two accessions name the same order: equal, or one is the other's PACS form."""
+    a, b = str(a or "").strip(), str(b or "").strip()
+    if not a or not b:
+        return False
+    return a == b or a == b + PACS_ACCESSION_SUFFIX or b == a + PACS_ACCESSION_SUFFIX
+
+
 def _norm_boilerplate_line(line: str) -> str:
     s = line.strip()
     if s.startswith(">"):
@@ -569,7 +582,7 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
         if row_found and row_matches and effective_pid:
             row_acc = str(row_resp.get("accessionNo") or "").strip()
             # A single patient can have several orders. Never borrow another row's name.
-            same_order = bool(row_pid and row_acc and (not vis_acc or row_acc == vis_acc))
+            same_order = bool(row_pid and row_acc and (not vis_acc or same_accession(row_acc, vis_acc)))
             return {
                 "ok": True,
                 "bridgeRunning": True,
@@ -854,5 +867,9 @@ def read_row_attribute_names() -> Dict[str, Any]:
         return dict(empty, error=str(resp.get("error") or "ROW_NOT_FOUND"))
     names = [str(n) for n in resp.get("names") or [] if str(n).strip()]
     candidates = [str(n) for n in resp.get("orderNameCandidates") or [] if str(n).strip()]
+    tables = [{"caption": str(t.get("caption") or "").strip(),
+               "columns": [str(c).strip() for c in t.get("columns") or []],
+               "rows": int(t.get("rows") or 0)}
+              for t in resp.get("tables") or [] if isinstance(t, dict)]
     return {"ok": True, "names": names, "orderNameAttr": str(resp.get("orderNameAttr") or ""),
-            "candidates": candidates, "error": ""}
+            "candidates": candidates, "tables": tables, "error": ""}

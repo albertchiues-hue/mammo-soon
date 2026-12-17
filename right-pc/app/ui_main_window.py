@@ -1229,7 +1229,7 @@ class RightPcMainWindow(QWidget):
         acc = self._acc_field.text().strip()
         matches = (demo.get("ok") and pid and acc
                    and pid == mammo_ris_inject.normalize_pid(demo.get("patientId"))
-                   and acc == str(demo.get("accessionNo") or "").strip())
+                   and mammo_ris_inject.same_accession(acc, demo.get("accessionNo")))
         name = str(demo.get("orderName") or "").strip() if matches else ""
         if name != self._order_name:
             self._order_name = name
@@ -1310,7 +1310,8 @@ class RightPcMainWindow(QWidget):
         )
         # Different exams can share a patient ID.
         cur_acc = self._acc_field.text().strip()
-        patient_changed = patient_changed or bool(cur_acc and ris_acc and cur_acc != ris_acc)
+        patient_changed = patient_changed or bool(
+            cur_acc and ris_acc and not mammo_ris_inject.same_accession(cur_acc, ris_acc))
         if patient_changed:
             self._clear_patient_and_report_for_new_case()
 

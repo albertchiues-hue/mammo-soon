@@ -378,7 +378,7 @@ class RightPcController:
             return
         if self._benign_dialog is None or not self._benign_dialog.isVisible():
             demo = mammo_ris_inject.read_ris_patient_demographics()
-            if self._exam_key(demo) != case:
+            if not self._same_exam(self._exam_key(demo), case):
                 self._QMessageBox.warning(self.window, APP_TITLE, "RIS 資料未能核對，請重新開啟。")
                 return
             self._screening_case = case
@@ -399,6 +399,11 @@ class RightPcController:
         acc = str(state.get("accessionNo") or "").strip()
         return (pid, acc) if state.get("ok") and pid and acc else None
 
+    @staticmethod
+    def _same_exam(a, b):
+        """Same patient and order; the RIS row may give the PACS form of the screen's accession."""
+        return bool(a and b and a[0] == b[0] and mammo_ris_inject.same_accession(a[1], b[1]))
+
     def _close_screening(self):
         if self._benign_dialog is not None:
             self._benign_dialog.reject()
@@ -408,7 +413,7 @@ class RightPcController:
             return False
         form = self.window.collect_patient_info()
         old_case = self._exam_key(dict(ok=True, patientId=form["patientId"], accessionNo=form["accessionNumber"]))
-        if old_case and case != old_case and not self.window._pending_payload:
+        if old_case and not self._same_exam(case, old_case) and not self.window._pending_payload:
             return False
         self._close_screening()
         self.window.position_and_show()
@@ -421,7 +426,7 @@ class RightPcController:
         if not dialog.isVisible() or self._route_structured(case):
             return False
         current = mammo_ris_inject.read_ris_patient_demographics()
-        if (self._exam_key(current) != case or current.get("examDate") != demo.get("examDate")
+        if (not self._same_exam(self._exam_key(current), case) or current.get("examDate") != demo.get("examDate")
                 or current.get("orderName") != demo.get("orderName")):
             self._close_screening()
             self._QMessageBox.warning(self.window, APP_TITLE, "RIS 檢查已變動，請重新開啟。")
@@ -667,7 +672,10 @@ def write_ris_row_attributes(out: Path) -> int:
     res = mammo_ris_inject.read_row_attribute_names()
     if res["ok"]:
         lines = [f"醫囑名稱欄位：{res['orderNameAttr'] or '未找到'}",
-                 f"可能的欄位：{'、'.join(res['candidates']) or '無'}", "", "欄位名稱："] + res["names"]
+                 f"可能的欄位：{'、'.join(res['candidates']) or '無'}", "", "畫面表格（標題／欄位／列數）："]
+        lines += [f"「{t['caption'] or '無標題'}」 {'、'.join(t['columns']) or '無欄位'} （{t['rows']} 列）"
+                  for t in res.get("tables") or []] or ["無"]
+        lines += ["", "欄位名稱："] + (res["names"] or ["無"])
     else:
         lines = [f"讀取失敗：{res['error']}", "請先在 RIS 開啟一筆乳攝檢單，再執行一次。"]
     try:

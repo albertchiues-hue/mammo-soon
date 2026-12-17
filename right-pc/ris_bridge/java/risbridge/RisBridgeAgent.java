@@ -62,7 +62,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 10;
+    private static final int AGENT_VERSION = 11;
     private static boolean started = false;
     private static boolean queuePushed = false;
     private static final Object START_LOCK = new Object();
@@ -538,6 +538,12 @@ public class RisBridgeAgent {
             String examCode = readRowAttr(row, "Ordercode");
             String orderNameAttr = findKnownOrderNameAttr(row);
             String orderName = orderNameAttr.length() > 0 ? readRowAttr(row, orderNameAttr) : "";
+            // The Pohai worklist row carries no order name; the report panel's order list does.
+            String listedOrders = readOrderListTable(panel);
+            if (listedOrders.length() > 0) {
+                orderName = listedOrders;
+                orderNameAttr = ORDER_LIST_SOURCE;
+            }
             String patName = readRowAttr(row, "Patname");
             String natId = readRowAttr(row, "Patid");
             String birthDate = readRowAttr(row, "Patbrithdate");
@@ -693,7 +699,131 @@ public class RisBridgeAgent {
         "Ordername", "OrderName", "Ordernm", "OrderNm"
     };
 
-    /** Attribute names of a BC4J row (oracle.jbo.Row.getAttributeNames); empty if unavailable. */
+    /** Exact caption of the report panel's order list ("醫令清單"). */
+    private static final String ORDER_LIST_TITLE = "\u91ab\u4ee4\u6e05\u55ae"; // 醫令清單
+    private static final String ORDER_LIST_SOURCE = "table:" + ORDER_LIST_TITLE;
+
+    /**
+     * The order names shown in the report panel's order list, joined with "、"; empty when
+     * that table cannot be identified exactly. A table counts only when a column header or
+     * its titled border reads exactly 醫令清單, and only one table may match.
+     */
+    private static String readOrderListTable(Component panel) {
+        try {
+            JTable table = findOrderListTable(panel);
+            if (table == null) {
+                return "";
+            }
+            int col = orderListColumn(table);
+            if (col < 0) {
+                if (table.getColumnCount() != 1) {
+                    return "";
+                }
+                col = 0;
+            }
+            List names = new ArrayList();
+            for (int r = 0; r < table.getRowCount(); r++) {
+                Object val = table.getValueAt(r, col);
+                String s = val != null ? val.toString().trim() : "";
+                if (s.length() > 0 && !names.contains(s)) {
+                    names.add(s);
+                }
+            }
+            StringBuffer sb = new StringBuffer();
+            for (int i = 0; i < names.size(); i++) {
+                if (i > 0) {
+                    sb.append('\u3001'); // 、
+                }
+                sb.append((String) names.get(i));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static JTable findOrderListTable(Component panel) {
+        if (!(panel instanceof Container)) {
+            return null;
+        }
+        List tables = new ArrayList();
+        collectShowingTables((Container) panel, tables);
+        JTable byHeader = null;
+        JTable byCaption = null;
+        int headerHits = 0;
+        int captionHits = 0;
+        for (int i = 0; i < tables.size(); i++) {
+            JTable t = (JTable) tables.get(i);
+            if (orderListColumn(t) >= 0) {
+                byHeader = t;
+                headerHits++;
+            } else if (ORDER_LIST_TITLE.equals(findCaption(t))) {
+                byCaption = t;
+                captionHits++;
+            }
+        }
+        if (headerHits == 1) {
+            return byHeader;
+        }
+        if (headerHits == 0 && captionHits == 1) {
+            return byCaption;
+        }
+        return null;
+    }
+
+    private static void collectShowingTables(Container parent, List out) {
+        int count = parent.getComponentCount();
+        for (int i = 0; i < count; i++) {
+            Component c = parent.getComponent(i);
+            if (c == null || !c.isShowing()) {
+                continue;
+            }
+            if (c instanceof JTable) {
+                out.add(c);
+            } else if (c instanceof Container) {
+                collectShowingTables((Container) c, out);
+            }
+        }
+    }
+
+    private static int orderListColumn(JTable t) {
+        for (int c = 0; c < t.getColumnCount(); c++) {
+            String name = t.getColumnName(c);
+            if (name != null && ORDER_LIST_TITLE.equals(name.trim())) {
+                return c;
+            }
+        }
+        return -1;
+    }
+
+    /** Diagnostic: each showing table's caption, column headers and size; never cell values. */
+    private static List describeTables(Component panel) {
+        List out = new ArrayList();
+        if (!(panel instanceof Container)) {
+            return out;
+        }
+        List tables = new ArrayList();
+        collectShowingTables((Container) panel, tables);
+        for (int i = 0; i < tables.size(); i++) {
+            JTable t = (JTable) tables.get(i);
+            Map m = new HashMap();
+            List cols = new ArrayList();
+            for (int c = 0; c < t.getColumnCount(); c++) {
+                String name = t.getColumnName(c);
+                cols.add(name != null ? name.trim() : "");
+            }
+            m.put("caption", findCaption(t));
+            m.put("columns", cols);
+            m.put("rows", new Integer(t.getRowCount()));
+            out.add(m);
+        }
+        return out;
+    }
+
+    /**
+     * Attribute names of a BC4J row; empty if unavailable. Older BC4J rows lack
+     * getAttributeNames, so fall back to the row's StructureDef attribute definitions.
+     */
     private static List rowAttributeNames(Object row) {
         List out = new ArrayList();
         try {
@@ -707,7 +837,24 @@ public class RisBridgeAgent {
                 }
             }
         } catch (Throwable ignored) {
-            // Older rows may not expose names; the probe then reports none.
+            // Older rows may not expose names; try the structure definition below.
+        }
+        if (out.isEmpty()) {
+            try {
+                Object def = invokeNoArgMethod(row, "getStructureDef");
+                Object defs = def != null ? invokeNoArgMethod(def, "getAttributeDefs") : null;
+                if (defs instanceof Object[]) {
+                    Object[] arr = (Object[]) defs;
+                    for (int i = 0; i < arr.length; i++) {
+                        Object n = arr[i] != null ? invokeNoArgMethod(arr[i], "getName") : null;
+                        if (n != null && n.toString().trim().length() > 0) {
+                            out.add(n.toString().trim());
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // The probe then reports no names.
+            }
         }
         return out;
     }
@@ -749,6 +896,8 @@ public class RisBridgeAgent {
             return;
         }
         try {
+            result.put("tables", describeTables(panel));
+            result.put("orderListFound", Boolean.valueOf(findOrderListTable(panel) != null));
             Object viewObj = invokeNoArgMethod(panel, "getWorkListViewObject");
             Object row = viewObj != null ? invokeNoArgMethod(viewObj, "getCurrentRow") : null;
             if (row == null) {
@@ -756,7 +905,8 @@ public class RisBridgeAgent {
             }
             result.put("rowFound", Boolean.TRUE);
             result.put("names", rowAttributeNames(row));
-            result.put("orderNameAttr", findKnownOrderNameAttr(row));
+            String attr = findKnownOrderNameAttr(row);
+            result.put("orderNameAttr", readOrderListTable(panel).length() > 0 ? ORDER_LIST_SOURCE : attr);
             result.put("orderNameCandidates", findOrderNameCandidates(row));
         } catch (Throwable t) {
             result.put("reflectError", t.getClass().getName());
