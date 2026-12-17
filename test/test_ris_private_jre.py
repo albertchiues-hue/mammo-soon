@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import zipfile
 from pathlib import Path
@@ -225,6 +226,35 @@ def test_properties_escape_non_ascii_paths() -> None:
     text = priv.deployment_properties("C:\\Users\\王小明\\jre\\bin\\javaw.exe")
     assert "path=C:/Users/\\u738b\\u5c0f\\u660e/jre/bin/javaw.exe" in text
     text.encode("ascii")
+
+
+def test_remove_private_root_deletes_read_only_files(tmp_path: Path) -> None:
+    # The copied JRE has read-only files (CHANGES, LICENSE...). A plain rmtree deleted bin\ and
+    # then stopped on them, leaving a private JRE with no javaw.exe.
+    root = tmp_path / "RIS-Private"
+    jre = root / "jre"
+    (jre / "bin").mkdir(parents=True)
+    (jre / "bin" / "javaw.exe").write_bytes(b"MZ")
+    (jre / "CHANGES").write_text("x", encoding="utf-8")
+    os.chmod(jre / "CHANGES", stat.S_IREAD)
+    (root / priv.ROOT_MARKER).write_text("x", encoding="utf-8")
+    assert priv.remove_private_root(str(root)) == "removed"
+    assert not root.exists()
+
+
+def test_seed_replaces_a_half_deleted_private_jre(tmp_path: Path) -> None:
+    source = _make_system_jre(tmp_path / "sys")
+    root = tmp_path / "RIS-Private"
+    jre = root / "jre"
+    (jre / "lib" / "ext").mkdir(parents=True)
+    (jre / "CHANGES").write_text("x", encoding="utf-8")
+    os.chmod(jre / "CHANGES", stat.S_IREAD)
+    (root / priv.ROOT_MARKER).write_text("x", encoding="utf-8")
+    assert priv.seed_jre(str(root), str(source)) is True
+    assert (jre / "bin" / "javaw.exe").read_bytes() == b"MZ"
+    assert not (jre / "CHANGES").exists()
+    assert [p.name for p in root.iterdir() if p.name.startswith("jre-")] == []
+    assert priv.seed_jre(str(root), str(source)) is False
 
 
 def test_remove_private_root_only_deletes_marked_folder(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -354,6 +355,20 @@ def _check_layout(root: str, source: str = SOURCE_JRE) -> None:
             raise PrivateRisError("私人 JRE 指回系統 JRE，已停止。")
 
 
+def _clear_read_only(func, path, _exc_info) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _rmtree(path: str) -> None:
+    """rmtree that also deletes read-only files; the JRE ships several (CHANGES, LICENSE...)."""
+    shutil.rmtree(path, onerror=_clear_read_only)
+
+
+def _jre_complete(jre: str) -> bool:
+    return os.path.isfile(os.path.join(jre, "bin", "javaw.exe")) and os.path.isdir(os.path.join(jre, "lib", "ext"))
+
+
 def require_closed(root: Optional[str] = None, source: str = SOURCE_JRE) -> None:
     """Both RIS copies share the agent's connection file in TEMP: never run them together."""
     if ris_bridge_setup.jre_in_use(source) or ris_bridge_setup.jre_in_use(private_jre(root)):
@@ -361,14 +376,21 @@ def require_closed(root: Optional[str] = None, source: str = SOURCE_JRE) -> None
 
 
 def seed_jre(root: Optional[str] = None, source: str = SOURCE_JRE) -> bool:
-    """Copy the system JRE once; later runs reuse it so the private agent is never overwritten."""
+    """Copy the system JRE once; later runs reuse it so the private agent is never overwritten.
+
+    A copy missing javaw.exe (an interrupted delete or copy) is replaced, not reused.
+    """
     root = root or private_root()
     jre = private_jre(root)
     _check_layout(root, source)
-    if os.path.isdir(jre):
+    if _jre_complete(jre):
         return False
-    if not os.path.isfile(os.path.join(source, "bin", "javaw.exe")) or not os.path.isdir(os.path.join(source, "lib", "ext")):
+    if not _jre_complete(source):
         raise FileNotFoundError(source)
+    if os.path.isdir(jre):
+        if ris_bridge_setup.jre_in_use(jre):
+            raise PrivateRisError("私人 RIS 仍在執行，請先關閉後再開啟。")
+        _rmtree(jre)
     os.makedirs(root, exist_ok=True)
     marker = os.path.join(root, ROOT_MARKER)
     if not os.path.isfile(marker):
@@ -380,7 +402,10 @@ def seed_jre(root: Optional[str] = None, source: str = SOURCE_JRE) -> bool:
         shutil.copytree(source, copy)
         os.rename(copy, jre)
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            _rmtree(staging)
+        except OSError:
+            pass
     _check_layout(root, source)
     return True
 
@@ -687,7 +712,7 @@ def remove_private_root(root: Optional[str] = None) -> str:
             if _is_reparse(os.path.join(dirpath, name)):
                 return "not_ours"
     try:
-        shutil.rmtree(root)
+        _rmtree(root)
     except OSError as exc:
         return f"error:{exc}"
     return "removed"
