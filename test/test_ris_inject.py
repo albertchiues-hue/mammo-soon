@@ -534,7 +534,8 @@ def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.Monkey
 def test_agent_version_matches_java_source() -> None:
     assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
-    assert "AGENT_VERSION = 9;" in java
+    assert "AGENT_VERSION = 10;" in java
+    assert '"row_attributes".equals(cmd)' in java
     assert 'result.put("orderName", orderName)' in java
     assert '"read_worklist_row".equals(cmd)' in java
 
