@@ -28,9 +28,10 @@ RIS_TEST_JNLP = b"""<?xml version="1.0" encoding="utf-8"?>
   <application-desc main-class="com.pohai.client.application.Application"/>
 </jnlp>"""
 
-POHAI_JNLP = b"""<?xml version="1.0" encoding="utf-8"?>
+# CRIS: same main class and server as RIS, but it is not RIS.
+CRIS_JNLP = b"""<?xml version="1.0" encoding="utf-8"?>
 <jnlp spec="1.0+" codebase="http://10.0.0.35:8888/PohaiTest/" href="PohaiTest.jnlp">
-  <information><title>Pohai</title></information>
+  <information><title>Pohai</title><description>Pohai His Application</description></information>
   <resources>
     <j2se version="1.4.8" initial-heap-size="512m" max-heap-size="1024m" />
     <j2se version="1.4.5" initial-heap-size="512m" max-heap-size="1024m" />
@@ -38,6 +39,10 @@ POHAI_JNLP = b"""<?xml version="1.0" encoding="utf-8"?>
   </resources>
   <application-desc main-class="com.pohai.client.application.Application"/>
 </jnlp>"""
+CRIS_JNLP = CRIS_JNLP.replace(b"</resources>", b'<jar href="lib/crisReport.jar"/><jar href="lib/ReportCris.jar"/></resources>')
+# A production-style RIS JNLP asking only for Java platform versions.
+RIS_PLATFORM_JNLP = (CRIS_JNLP.replace(b"Pohai His Application", b"Pohai RIS Application")
+                     .replace(b"PohaiTest", b"PohaiRis"))
 
 
 def _make_jar(path: Path, version: int) -> None:
@@ -94,8 +99,37 @@ def test_version_matching_follows_jnlp_rules() -> None:
 def test_parse_jnlp_picks_first_entry_the_private_jre_satisfies() -> None:
     info = priv.parse_jnlp(RIS_TEST_JNLP)
     assert (info["href"], info["initial_heap"], info["max_heap"]) == ("PohaiRisTest.jnlp", "256m", "512m")
-    info = priv.parse_jnlp(POHAI_JNLP)
-    assert (info["title"], info["initial_heap"], info["max_heap"]) == ("Pohai", "512m", "1024m")
+    info = priv.parse_jnlp(RIS_PLATFORM_JNLP)
+    assert (info["href"], info["initial_heap"], info["max_heap"]) == ("PohaiRis.jnlp", "512m", "1024m")
+
+
+def test_cris_is_not_ris() -> None:
+    with pytest.raises(priv.PrivateRisError, match="CRIS"):
+        priv.parse_jnlp(CRIS_JNLP)
+    for title, desc, href in (("PohaiRisTest", "", "x.jnlp"), ("Pohai", "Pohai RIS Application", "x.jnlp"),
+                              ("Pohai", "", "PohaiRis.jnlp"), ("ris", "", "x.jnlp")):
+        doc = priv.ET.fromstring(f'<jnlp href="{href}"><information><title>{title}</title>'
+                                 f'<description>{desc}</description></information></jnlp>')
+        assert priv.is_ris_jnlp(doc), (title, desc, href)
+    for title, desc, href in (("Pohai", "Pohai His Application", "PohaiTest.jnlp"), ("CRIS", "CRIS report", "Cris.jnlp"),
+                              ("PohaiCris", "", "ReportCris.jnlp")):
+        doc = priv.ET.fromstring(f'<jnlp href="{href}"><information><title>{title}</title>'
+                                 f'<description>{desc}</description></information></jnlp>')
+        assert not priv.is_ris_jnlp(doc), (title, desc, href)
+
+
+def test_launchers_use_the_installed_icon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    made = []
+    monkeypatch.setattr(priv, "_create_shortcut", lambda lnk, target, args, wd, icon, desc: made.append((lnk, args, icon)))
+    app = tmp_path / "MammoSoonRight.exe"
+    desc = priv.Descriptor("C:/x/PohaiRisTest.lnk", "c", RIS_TEST_JNLP, "PohaiRisTest", "PohaiRisTest.jnlp", "256m", "512m")
+    priv.create_launchers(str(app), str(tmp_path), [desc], desktop=str(tmp_path))
+    assert made[0][2].endswith("javaws.exe,0")  # no icon installed yet: fall back to Web Start's
+    (tmp_path / priv.LAUNCHER_ICON).write_bytes(b"ico")
+    priv.create_launchers(str(app), str(tmp_path), [desc], desktop=str(tmp_path))
+    assert made[1] == (str(tmp_path / f"PohaiRisTest{priv.LAUNCHER_SUFFIX}.lnk"),
+                       '--launch-ris "C:/x/PohaiRisTest.lnk" --ris-jnlp "PohaiRisTest.jnlp"',
+                       str(tmp_path / priv.LAUNCHER_ICON) + ",0")
 
 
 @pytest.mark.parametrize(
@@ -239,6 +273,8 @@ def test_installer_private_mode_never_touches_system_jre(tmp_path: Path, monkeyp
         launch_after=False, elevate_ris_bridge=True, register_system=False, private_jre=True,
     )
     assert res["ris_bridge"] == "ok" and res["private_jre"] is True
+    assert (install_dir / priv.LAUNCHER_ICON).is_file()
+    assert priv.LAUNCHER_ICON in right_pc_installer._read_install_manifest(str(install_dir))
     assert calls == [("private", str(install_dir / "RisBridgeAgent.jar"))]
     assert ris_bridge_setup.ris_private_jre_enabled(str(install_dir))
 
@@ -248,7 +284,7 @@ def test_installer_private_mode_never_touches_system_jre(tmp_path: Path, monkeyp
 
 
 def test_launcher_refuses_when_original_shortcut_changed_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    desc = priv.Descriptor("C:/x/Pohai.lnk", "c", POHAI_JNLP, "Pohai", "PohaiTest.jnlp", "512m", "1024m")
+    desc = priv.Descriptor("C:/x/Pohai.lnk", "c", RIS_PLATFORM_JNLP, "Pohai", "PohaiTest.jnlp", "512m", "1024m")
     monkeypatch.setattr(priv, "descriptor_from_shortcut", lambda _lnk: desc)
     monkeypatch.setattr(priv, "prepare", lambda *a, **k: pytest.fail("must not prepare"))
     with pytest.raises(priv.PrivateRisError, match="不會自動切換"):

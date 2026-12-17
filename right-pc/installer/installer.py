@@ -40,7 +40,7 @@ from bridge import ris_bridge_setup, ris_private_jre
 
 
 APP_NAME = "Mammo Soon Right-PC"
-APP_VERSION = "1.4.13"
+APP_VERSION = "1.4.14"
 EXE_NAME = "MammoSoonRight.exe"
 RUN_VALUE_NAME = "MammoSoonRight"
 LEGACY_RUN_VALUE_NAME = "MammoSoonRisBridge"
@@ -179,6 +179,14 @@ def _payload_paths() -> Tuple[str, str, str]:
         os.path.join(right_pc_dir, "ris_bridge", "dist", "RisBridgeAgent.jar"),
         os.path.join(right_pc_dir, "ris_bridge", "ris_selectors.json"),
     )
+
+
+def _ris_icon_src() -> str:
+    """Desktop icon for the private-RIS launchers (shipped next to the payload)."""
+    name = ris_private_jre.LAUNCHER_ICON
+    if getattr(sys, "frozen", False):
+        return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "payload", name)
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", name)
 
 
 def _stop_running_bridge() -> None:
@@ -396,6 +404,10 @@ def perform_install(
     if os.path.isfile(sel_src):
         shutil.copy2(sel_src, os.path.join(install_dir, "ris_selectors.json"))
 
+    icon_src = _ris_icon_src()
+    if os.path.isfile(icon_src):
+        shutil.copy2(icon_src, os.path.join(install_dir, ris_private_jre.LAUNCHER_ICON))
+
     setup_dst = os.path.join(install_dir, "MammoSoon-RightPC-Setup.exe")
     if register_system and getattr(sys, "frozen", False) and os.path.abspath(sys.executable).lower() != setup_dst.lower():
         try:
@@ -414,6 +426,8 @@ def perform_install(
     ]
     if os.path.isfile(sel_src):
         installed.append("ris_selectors.json")
+    if os.path.isfile(os.path.join(install_dir, ris_private_jre.LAUNCHER_ICON)):
+        installed.append(ris_private_jre.LAUNCHER_ICON)
     if os.path.isfile(setup_dst):
         installed.append("MammoSoon-RightPC-Setup.exe")
     _write_install_manifest(install_dir, installed)

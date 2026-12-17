@@ -169,6 +169,7 @@ Clear-ReadOnlyFolders $PyWorkDir
     --add-data "$RightAppExe;payload" `
     --add-data "$JarPath;payload" `
     --add-data "$SelectorsPath;payload" `
+    --add-data "$(Join-Path $RightPcDir 'assets\ris_launcher.ico');payload" `
     --exclude-module PySide6 `
     --exclude-module rapidocr_onnxruntime `
     --exclude-module onnxruntime `

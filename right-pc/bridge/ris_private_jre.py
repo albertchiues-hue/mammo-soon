@@ -44,6 +44,11 @@ MAIN_CLASS = "com.pohai.client.application.Application"
 ROOT_MARKER = "mammo_private_ris.txt"
 LAUNCHERS_FILE = "ris_launchers.json"
 LAUNCHER_SUFFIX = "（Mammo Soon）"
+LAUNCHER_ICON = "ris_launcher.ico"
+# RIS names itself "...RIS Application" or "PohaiRisTest"; CRIS ("Pohai His Application",
+# crisReport.jar) must not match, so CRIS never gets a launcher.
+_RIS_WORD = re.compile(r"\bRIS\b", re.IGNORECASE)
+_RIS_CAMEL = re.compile(r"(?<=[a-z])Ris(?=[A-Z0-9._]|$)")
 _REPARSE_POINT = 0x400
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -136,6 +141,7 @@ def _shortcut_search_paths() -> List[str]:
     env = os.environ
     home = os.path.expanduser("~")
     paths = [
+        _desktop_dir(),  # the user's real desktop (often OneDrive\Desktop) first
         os.path.join(home, "Desktop"),
         os.path.join(home, "OneDrive", "Desktop"),
         os.path.join(env.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
@@ -212,6 +218,15 @@ def _internal_host(host: str) -> bool:
     return ip.is_private or ip.is_loopback
 
 
+def is_ris_jnlp(doc: ET.Element) -> bool:
+    """Whether the JNLP is the Pohai RIS (not CRIS/HIS), judged by its title, description and href."""
+    words = [doc.findtext("information/title") or ""]
+    words += [el.text or "" for el in doc.findall("information/description")]
+    if any(_RIS_WORD.search(w) for w in words):
+        return True
+    return any(_RIS_CAMEL.search(w) for w in (words[0], doc.get("href") or ""))
+
+
 def parse_jnlp(data: bytes) -> Dict[str, str]:
     """Validate a cached Pohai RIS JNLP and pick the j2se entry the private JRE satisfies."""
     if b"<!DOCTYPE" in data.upper():
@@ -232,6 +247,8 @@ def parse_jnlp(data: bytes) -> Dict[str, str]:
     app = doc.find("application-desc")
     if app is None or app.get("main-class") != MAIN_CLASS:
         raise PrivateRisError("RIS 捷徑的應用程式已變更，請先確認版本。")
+    if not is_ris_jnlp(doc):
+        raise PrivateRisError("這個捷徑開的不是 RIS（例如 CRIS），不以私人 JRE 開啟。")
     chosen = None
     resources = doc.find("resources")
     for el in list(resources) if resources is not None else []:
@@ -590,7 +607,8 @@ def create_launchers(app_exe: str, work_dir: str, descriptors: Optional[Sequence
     """One desktop shortcut per valid RIS shortcut, running "<app> --launch-ris <original.lnk>"."""
     descs = list(descriptors) if descriptors is not None else find_descriptors()
     made: List[str] = []
-    icon = os.path.join(WEBSTART_DIR, "javaws.exe") + ",0"
+    own_icon = os.path.join(os.path.dirname(os.path.abspath(app_exe)), LAUNCHER_ICON)
+    icon = (own_icon if os.path.isfile(own_icon) else os.path.join(WEBSTART_DIR, "javaws.exe")) + ",0"
     for desc in descs:
         lnk = launcher_path(desc, desktop)
         try:

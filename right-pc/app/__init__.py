@@ -1,3 +1,3 @@
 """Mammo Soon Right-PC Native Desktop App."""
 
-__version__ = "1.4.13"
+__version__ = "1.4.14"
