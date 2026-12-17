@@ -20,6 +20,18 @@ if (-not (Test-Path $VenvPython)) {
 
 Set-Location $RootDir
 
+# OneDrive marks some folders here ReadOnly. On Windows, Python's rmtree cannot remove a
+# read-only folder, so PyInstaller --clean fails with "Access is denied" on
+# folders such as localpycs. Clear the attribute before each PyInstaller run.
+function Clear-ReadOnlyFolders([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $ro = [IO.FileAttributes]::ReadOnly
+    @(Get-Item -LiteralPath $Path -Force) + @(Get-ChildItem -LiteralPath $Path -Recurse -Directory -Force -ErrorAction SilentlyContinue) |
+        Where-Object { $_.Attributes -band $ro } |
+        ForEach-Object { $_.Attributes = $_.Attributes -band (-bnot $ro) }
+}
+
+Clear-ReadOnlyFolders $BuildDir
 & $VenvPython -m PyInstaller `
     --noconfirm `
     --clean `

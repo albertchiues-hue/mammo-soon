@@ -23,6 +23,17 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
     throw "Virtualenv python not found at $VenvPython"
 }
 
+# OneDrive marks some folders here ReadOnly. On Windows, Python's rmtree cannot remove a
+# read-only folder, so PyInstaller --clean fails with "Access is denied" on
+# folders such as localpycs. Clear the attribute before each PyInstaller run.
+function Clear-ReadOnlyFolders([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $ro = [IO.FileAttributes]::ReadOnly
+    @(Get-Item -LiteralPath $Path -Force) + @(Get-ChildItem -LiteralPath $Path -Recurse -Directory -Force -ErrorAction SilentlyContinue) |
+        Where-Object { $_.Attributes -band $ro } |
+        ForEach-Object { $_.Attributes = $_.Attributes -band (-bnot $ro) }
+}
+
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 
@@ -60,6 +71,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path -LiteralPath $RightAppExe)) {
     $batchExe = Join-Path $RootDir 'build\ris-probe\PacsBatch.exe'
     & $VenvPython -c "import xlrd"
     if ($LASTEXITCODE -ne 0) { throw 'Install xlrd in .venv before building prior lookup.' }
+    Clear-ReadOnlyFolders $PyWorkDir
     & $VenvPython -m PyInstaller `
         --noconfirm `
         --clean `
@@ -138,6 +150,7 @@ Write-Host "[3/4] Bundling MammoSoon-RightPC-Setup.exe with PyInstaller..."
 $InstallerPy = Join-Path $RightPcDir 'installer\installer.py'
 $SetupExe = Join-Path $DistDir 'MammoSoon-RightPC-Setup.exe'
 
+Clear-ReadOnlyFolders $PyWorkDir
 & $VenvPython -m PyInstaller `
     --noconfirm `
     --clean `
