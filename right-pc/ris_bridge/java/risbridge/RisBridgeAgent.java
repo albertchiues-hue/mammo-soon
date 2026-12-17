@@ -62,7 +62,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 8;
+    private static final int AGENT_VERSION = 9;
     private static boolean started = false;
     private static boolean queuePushed = false;
     private static final Object START_LOCK = new Object();
@@ -534,6 +534,10 @@ public class RisBridgeAgent {
             String orderGroup = readRowAttr(row, "Ordergroup");
             String examDate = readRowAttr(row, "Examdatedt");
             String examCode = readRowAttr(row, "Ordercode");
+            String orderName = readRowAttr(row, "Ordername");
+            if (orderName.length() == 0) {
+                orderName = readRowAttr(row, "OrderName");
+            }
             String patName = readRowAttr(row, "Patname");
             String natId = readRowAttr(row, "Patid");
             String birthDate = readRowAttr(row, "Patbrithdate");
@@ -563,6 +567,7 @@ public class RisBridgeAgent {
             result.put("birthDate", birthDate);
             result.put("examDate", examDate);
             result.put("examCode", examCode);
+            result.put("orderName", orderName);
             result.put("doctorName", doctorName);
             result.put("techName", techName);
             result.put("orderGroup", orderGroup);

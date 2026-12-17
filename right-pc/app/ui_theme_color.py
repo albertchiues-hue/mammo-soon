@@ -458,6 +458,14 @@ class ColorBadge(QLabel):
         repolish(self)
 
 
+def density_selector(parent):
+    control = ColorSegmentedControl([(k, k) for k in "abcd"], compact=True, parent=parent)
+    control.set_current("c")
+    for button in control.findChildren(QPushButton):
+        button.setAutoDefault(False)
+    return control
+
+
 class ColorSegmentedControl(QFrame):
     changed = Signal(str)
 

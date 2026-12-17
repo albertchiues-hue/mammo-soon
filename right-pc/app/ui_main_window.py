@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import __version__
+from app.comparison_loader import ComparisonLoader
 from app.config import (
     DEFAULT_HOSPITAL,
     DEFAULT_RADIOLOGIST,
@@ -35,6 +36,7 @@ from app.config import (
     RADIOLOGIST_OPTIONS,
     RIS_ALLOWED_RADIOLOGISTS,
     is_radiologist_allowed,
+    odt_eligible,
     match_radiologist_option,
     resolve_hospital_for_exam_code,
     save_config,
@@ -50,6 +52,8 @@ from app.report_generator import (
     ASSOCIATED_ITEM_LABELS,
     build_form_data,
     generate_birads_report,
+    report_header,
+    COMPOSITIONS,
     validate_all_findings,
 )
 from app.stats_store import StatsStore
@@ -58,6 +62,7 @@ from app.ui_theme_color import (
     ColorBanner,
     ColorBadge,
     ColorChoiceGroup,
+    density_selector,
     ColorStatusDot,
     ColorTextField,
     FlowLayout,
@@ -441,7 +446,16 @@ class RightPcMainWindow(QWidget):
 
         self.setWindowTitle(f"Mammo Soon Right-PC v{__version__}")
         self._build_ui()
+        self._comparison = ""
+        self._imaged_side = ""
+        self._mastectomy = ()
+        self._prior_loading = False
+        self._order_name = ""
+        self._prior_loader = ComparisonLoader(self, self._apply_prior)
+        for field in (self._pid_field, self._acc_field, self._exam_date_field):
+            field.textChanged.connect(self._invalidate_prior)
         self._apply_defaults_from_config()
+        self._refresh_odt_route()
         self._apply_theme_and_scale(self._theme, 1.0)
         self._refresh_stats_pill()
         self._update_ris_gate_ui()
@@ -624,7 +638,7 @@ class RightPcMainWindow(QWidget):
         self._save_odt_btn.clicked.connect(self.save_odt_as)
         foot_lay.addWidget(self._save_odt_btn)
 
-        self._finish_btn = QPushButton("儲存上傳並注入 RIS", self._footer)
+        self._finish_btn = QPushButton("完成報告", self._footer)
         self._finish_btn.setProperty("variant", "primary")
         self._finish_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._finish_btn.clicked.connect(self.finish_and_submit)
@@ -689,6 +703,10 @@ class RightPcMainWindow(QWidget):
         grid.addWidget(rad_wrap, 3, 1)
         grid.addWidget(self._acc_field, 4, 0)
         grid.addWidget(self._exam_code_field, 4, 1)
+        self._order_label = QLabel(card)
+        self._order_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._order_label.setWordWrap(True)
+        grid.addWidget(self._order_label, 5, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
@@ -827,6 +845,23 @@ class RightPcMainWindow(QWidget):
         hdr.addWidget(self._copy_text_btn)
         lay.addLayout(hdr)
 
+        self._prior_note = QLabel(card)
+        self._prior_note.setWordWrap(True)
+        self._prior_note.hide()
+        lay.addWidget(self._prior_note)
+        protocol = QHBoxLayout()
+        self._exam_side = QComboBox(card)
+        for label, side in (("確認攝影側別", ""), ("雙側攝影", "B"), ("右側攝影", "R"), ("左側攝影", "L")):
+            self._exam_side.addItem(label, side)
+        self._exam_side.activated.connect(self._select_exam_side)
+        protocol.addWidget(self._exam_side)
+        protocol.addWidget(QLabel("乳房密度", card))
+        self._density = density_selector(card)
+        self._density.setFixedWidth(200)
+        self._density.changed.connect(self._change_density)
+        protocol.addWidget(self._density)
+        protocol.addStretch()
+        lay.addLayout(protocol)
         self._report_edit = QPlainTextEdit(card)
         self._report_edit.setObjectName("ReportBox")
         self._report_edit.setPlaceholderText("於上方新增病灶或關聯徵象後，將自動產生 BI-RADS 英文報告...")
@@ -1015,10 +1050,59 @@ class RightPcMainWindow(QWidget):
             "examCode": self._exam_code_field.text(),
         }
 
+    def _invalidate_prior(self):
+        self._prior_loader.cancel()
+        self._prior_loading = False
+        self._prior_note.hide()
+        self._order_name = ""
+        self._mastectomy = ()
+        self._density.set_current("c")
+        self._exam_side.setCurrentIndex(0)
+        self._refresh_odt_route()
+        self._comparison = ""
+        self._imaged_side = ""
+        self._regenerate_report()
+
+    def _select_exam_side(self):
+        self._imaged_side = self._exam_side.currentData()
+        self._regenerate_report()
+
+    def _change_density(self, key):
+        if not self._report_manual_override:
+            self._regenerate_report()
+            return
+        text = self._report_edit.toPlainText()
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("> Breast composition categories:"):
+                lines[i] = f"> Breast composition categories: {key} - {COMPOSITIONS[key]}"
+                self._report_edit.setPlainText("\n".join(lines))
+                return
+        self._set_status("手動報告沒有密度欄，請核對報告。", "warning")
+
+    def _apply_prior(self, result):
+        self._prior_loading = False
+        message = result.message
+        if self._report_manual_override:
+            message = "保留現有報告，請確認比較段"
+        self._prior_note.setText("　".join(filter(None, [message, result.reference])))
+        self._prior_note.show()
+        self._comparison = result.block
+        self._mastectomy = result.mastectomy
+        self._imaged_side = result.imaged_side or self._exam_side.currentData()
+        self._exam_side.setCurrentIndex(self._exam_side.findData(self._imaged_side))
+        self._regenerate_report()
+
     def _regenerate_report(self) -> None:
+        self._refresh_odt_route()
         if self._report_manual_override:
             return
-        text = generate_birads_report(self.collect_all_findings(), self.collect_assoc_data())
+        text = generate_birads_report(self.collect_all_findings(), self.collect_assoc_data(),
+                                      imaged_side=self._imaged_side)
+        if text:
+            header = report_header(self._order_name, self._imaged_side, self._comparison,
+                                   self._density.current(), self._mastectomy)
+            text = header + "\n" + text
         self._suppress_report_dirty = True
         try:
             self._report_edit.setPlainText(text)
@@ -1038,6 +1122,7 @@ class RightPcMainWindow(QWidget):
 
     def _clear_patient_and_report_for_new_case(self) -> None:
         cfg = self._get_config()
+        self._invalidate_prior()
         self.clear_findings()
         for item_num, chk in self._assoc_checks.items():
             chk.setChecked(False)
@@ -1131,6 +1216,26 @@ class RightPcMainWindow(QWidget):
         self._refresh_ris_badge_match()
 
     # --- RIS Sync & Gate ---
+    def _refresh_odt_route(self) -> bool:
+        eligible = odt_eligible(self._order_name, bool(self.all_finding_cards()))
+        route = "上傳 ODT" if eligible else "不送 ODT"
+        self._order_label.setText(f"醫囑名稱　{self._order_name or '未取得'}　｜　{route}")
+        self._save_odt_btn.setEnabled(eligible)
+        self._finish_btn.setText("完成並上傳 ODT" if eligible else "完成報告（不送 ODT）")
+        return eligible
+
+    def _check_order(self, demo: dict[str, Any]) -> bool:
+        pid = mammo_ris_inject.normalize_pid(self._pid_field.text())
+        acc = self._acc_field.text().strip()
+        matches = (demo.get("ok") and pid and acc
+                   and pid == mammo_ris_inject.normalize_pid(demo.get("patientId"))
+                   and acc == str(demo.get("accessionNo") or "").strip())
+        name = str(demo.get("orderName") or "").strip() if matches else ""
+        if name != self._order_name:
+            self._order_name = name
+            self._regenerate_report()
+        return self._refresh_odt_route()
+
     def _update_ris_gate_ui(self) -> bool:
         allowed = is_radiologist_allowed(self._rad_combo.currentText())
         self._auto_ris_chk.setEnabled(allowed)
@@ -1163,6 +1268,7 @@ class RightPcMainWindow(QWidget):
         if not self.isVisible() or not self._update_ris_gate_ui():
             return
         demo = self._read_ris_demographics()
+        self._check_order(demo)
         if not demo.get("ok"):
             self._last_ris_pid = ""
             self._last_ris_acc = ""
@@ -1202,9 +1308,11 @@ class RightPcMainWindow(QWidget):
         patient_changed = bool(cur_pid) and (
             mammo_ris_inject.normalize_pid(cur_pid) != mammo_ris_inject.normalize_pid(ris_pid)
         )
-        if patient_changed or force_overwrite_patient:
-            if patient_changed:
-                self._clear_patient_and_report_for_new_case()
+        # Different exams can share a patient ID.
+        cur_acc = self._acc_field.text().strip()
+        patient_changed = patient_changed or bool(cur_acc and ris_acc and cur_acc != ris_acc)
+        if patient_changed:
+            self._clear_patient_and_report_for_new_case()
 
         self._pid_field.setText(ris_pid)
         if ris_acc:
@@ -1230,10 +1338,18 @@ class RightPcMainWindow(QWidget):
             if matched:
                 self._rad_combo.setCurrentText(matched)
         self._set_ris_remark(str(demo.get("remark") or "").strip())
+        self._check_order(demo)
+        self._prior_loading = True
+        self._prior_loader.load(ris_pid, ris_acc, str(demo.get("examDate") or ""))
 
         self._update_ris_gate_ui()
         self._refresh_ris_badge_match()
         return patient_changed
+
+    def has_structured_report(self) -> bool:
+        return bool(self._pending_payload or self.all_finding_cards()
+                    or any(chk.isChecked() for chk in self._assoc_checks.values())
+                    or self._report_edit.toPlainText().strip())
 
     def sync_from_ris(self, *, load_server_if_new: bool = False) -> dict[str, Any]:
         demo = self._read_ris_demographics()
@@ -1387,6 +1503,9 @@ class RightPcMainWindow(QWidget):
 
     # --- Validation, ODT Export, Upload & RIS Inject ---
     def _validate_before_output(self, *, require_pid: bool = True) -> bool:
+        if require_pid and self._prior_loading:
+            self._set_status("正在核對助理備稿，請等預覽更新後再確認。", "warning")
+            return False
         for card in self.all_finding_cards():
             card.set_error(False)
 
@@ -1422,6 +1541,9 @@ class RightPcMainWindow(QWidget):
     def save_odt_as(self) -> Path | None:
         """Save generated ODT locally via file dialog without modifying server/stats."""
         if not self._validate_before_output(require_pid=False):
+            return None
+        if not self._check_order(self._read_ris_demographics()):
+            self._set_status("醫囑名稱或可疑病灶條件不符，未產生 ODT。", "warning")
             return None
         pinfo = self.collect_patient_info()
         default_name = build_local_save_filename(pinfo["patientId"], pinfo["examDate"])
@@ -1486,31 +1608,34 @@ class RightPcMainWindow(QWidget):
         return None
 
     def finish_and_submit(self) -> bool:
-        """Copy text, generate ODT, upload to report_api.php (mammo_docx/), record stats, and inject RIS."""
+        """Submit to RIS independently of the order-specific ODT upload."""
         if not self._validate_before_output(require_pid=True):
             return False
 
         pinfo = self.collect_patient_info()
         findings = self.collect_all_findings()
         assoc = self.collect_assoc_data()
-        form_data = build_form_data(findings, assoc, pinfo["birthDate"], pinfo["examDate"])
+        previous = self._order_name
+        send_odt = self._check_order(self._read_ris_demographics())
+        if previous != self._order_name:
+            self._set_status("醫囑名稱已變更，請重新確認檢查方式及報告。", "warning")
+            return False
         report_txt = self._report_edit.toPlainText().strip()
 
         # 1. Copy text to clipboard
         self._copy_text_safe(report_txt)
 
-        # 2. Generate ODT
-        try:
-            odt_bytes = generate_odt_bytes(findings, form_data, pinfo)
-        except Exception as exc:
-            self._set_status(f"產生 ODT 失敗：{exc}", "danger")
-            return False
-
-        # 3. Upload ODT + JSON state to report_api.php (mammo_docx/ + mammo_json/)
-        cfg = self._get_config()
-        api_url = str(cfg.get("report_api_url") or DEFAULT_REPORT_API_URL)
-        upload_res = self._upload_report(api_url, odt_bytes, pinfo, findings, form_data, report_txt)
-        upload_ok = bool(upload_res and upload_res.get("ok"))
+        # Re-read the active RIS order. Never authorize an upload from cached form data.
+        upload_res = None
+        if send_odt:
+            form_data = build_form_data(findings, assoc, pinfo["birthDate"], pinfo["examDate"])
+            try:
+                odt_bytes = generate_odt_bytes(findings, form_data, pinfo)
+            except Exception as exc:
+                self._set_status(f"產生 ODT 失敗：{exc}", "danger")
+                return False
+            api_url = str(self._get_config().get("report_api_url") or DEFAULT_REPORT_API_URL)
+            upload_res = self._upload_report(api_url, odt_bytes, pinfo, findings, form_data, report_txt)
 
         # 4. Record unique patient in local SQLite stats (positive unless zero findings & zero assoc)
         is_positive = bool(findings) or any(
@@ -1531,7 +1656,8 @@ class RightPcMainWindow(QWidget):
         ris_msg = ""
         ris_tone = "success"
         if self._update_ris_gate_ui() and self._auto_ris_chk.isChecked():
-            inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace")
+            inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace",
+                                   expected_accession=pinfo["accessionNumber"] or None)
             if not inj.ok and inj.error == "ANCHOR_NOT_FOUND":
                 d = inj.to_dict()
                 next_mode = self._prompt_anchor_not_found(d)
@@ -1559,7 +1685,13 @@ class RightPcMainWindow(QWidget):
         else:
             ris_msg = "未勾選自動注入 RIS"
 
-        if upload_ok:
+        if not send_odt:
+            reason = ("無可疑病灶" if not findings else
+                      "醫囑名稱不符" if self._order_name else "未取得本次醫囑名稱")
+            self._set_status(f"已複製報告｜{reason}，未送 ODT｜{ris_msg}", ris_tone)
+            return ris_tone == "success"
+
+        if upload_res and upload_res.get("ok"):
             tone = "warning" if ris_tone == "warning" else "success"
             self._set_status(f"已複製並上傳 ODT 至 mammo_docx/ ｜ {ris_msg}。", tone)
             return True

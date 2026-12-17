@@ -140,6 +140,30 @@ def find_boilerplate_anchor(existing_text: str) -> Tuple[int, bool]:
     return first_line1_idx, False
 
 
+def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
+    """Remove only recognized template lines that the new full report replaces."""
+    opening = r"(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?) on both craniocaudal and mediolateral oblique views was performed smoothly\. it reveals:"
+    if not re.match(opening, report, re.I):
+        return prefix
+    kept = []
+    comparison = False
+    for raw in prefix:
+        line = _norm_boilerplate_line(raw)
+        if comparison and re.fullmatch(r"20\d{0,2}/\d{0,2}/\d{0,2}\s*:?\s*(?:bi-rads category\s*[0-6]?[abc]?|外院片)?", line):
+            continue
+        comparison = ("> Comparison with previous study" in report and bool(re.fullmatch(
+            r"comparison with previous study(?::\s*(?:yes:?|no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片|第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:)))?", line)))
+        if (comparison or re.fullmatch(opening, line)
+                or re.fullmatch(r"technique: (?:conventional 2d \+ digital breast tomosynthesis \(3d\) \+ synthesized 2d \(s2d\)|full-field digital mammography(?: \+ digital breast tomosynthesis \(3d\))?)", line)
+                or re.fullmatch(r"breast composition categories: [a-d] - [^.]+\.", line)
+                or (line.startswith("s/p ") and line in report.lower())):
+            continue
+        kept.append(raw)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return kept
+
+
 def replace_mammo_boilerplate(
     existing_text: str, new_report: str
 ) -> Tuple[Optional[str], str, int, bool]:
@@ -158,7 +182,7 @@ def replace_mammo_boilerplate(
     idx, has_both = find_boilerplate_anchor(norm_existing)
     if has_both:
         lines = norm_existing.split("\n")
-        prefix = lines[:idx]
+        prefix = _preserve_clinical_lines(lines[:idx], clean_new)
         merged = ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
         return merged, "replaced_boilerplate", idx, True
 
@@ -174,7 +198,7 @@ def replace_from_line1(existing_text: str, new_report: str) -> Optional[str]:
     idx, _ = find_boilerplate_anchor(norm_existing)
     if idx < 0:
         return None
-    prefix = norm_existing.split("\n")[:idx]
+    prefix = _preserve_clinical_lines(norm_existing.split("\n")[:idx], clean_new)
     return ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
 
 
@@ -295,7 +319,7 @@ def _read_exam_state(sel: Dict[str, str]) -> Tuple[Dict[str, Any], str]:
     return resp, resolved_path
 
 
-def read_ris_state() -> Dict[str, Any]:
+def read_ris_state(*, include_hash: bool = False) -> Dict[str, Any]:
     """Query current RIS connection status, Patient ID, and boilerplate status."""
     try:
         ping = _request("ping", timeout=1.5)
@@ -388,6 +412,7 @@ def read_ris_state() -> Dict[str, Any]:
         "accessionNo": str(state.get("accessionNo") or "").strip(),
         "reportFound": bool(state.get("reportFound")),
         "reportLen": len(rep_text),
+        **({"existingHash": report_text_hash(rep_text)} if include_hash else {}),
         "hasBoilerplateAnchor": has_both,
         "hasLine1": idx >= 0,
         "error": "",
@@ -479,6 +504,7 @@ def _empty_demographics(
         "birthDate": "",
         "examDate": "",
         "examCode": "",
+        "orderName": "",
         "doctorName": "",
         "techName": "",
         "remark": "",
@@ -541,12 +567,16 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
         effective_pid = row_pid or vis_pid
 
         if row_found and row_matches and effective_pid:
+            row_acc = str(row_resp.get("accessionNo") or "").strip()
+            # A single patient can have several orders. Never borrow another row's name.
+            same_order = bool(row_pid and row_acc and (not vis_acc or row_acc == vis_acc))
             return {
                 "ok": True,
                 "bridgeRunning": True,
                 "agentVersion": agent_ver,
                 "patientId": effective_pid,
-                "accessionNo": str(row_resp.get("accessionNo") or "").strip() or vis_acc,
+                "accessionNo": row_acc or vis_acc,
+                "orderName": str(row_resp.get("orderName") or "").strip() if same_order else "",
                 "patientName": str(row_resp.get("patientName") or "").strip(),
                 "nationalId": str(row_resp.get("nationalId") or "").strip().upper(),
                 "birthDate": normalize_ris_date(row_resp.get("birthDate")),

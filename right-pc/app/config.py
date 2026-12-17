@@ -17,6 +17,12 @@ RADIOLOGIST_OPTIONS = [
     "游勝嵐醫師",
 ]
 RIS_ALLOWED_RADIOLOGISTS = ("邱則誠",)
+ODT_ORDER_KEYWORDS = ("高風險", "乳房攝影", "巡迴車")
+
+
+def odt_eligible(order_name: str, has_suspicious_finding: bool) -> bool:
+    return (has_suspicious_finding and "乳房斷層攝影" not in order_name
+            and any(keyword in order_name for keyword in ODT_ORDER_KEYWORDS))
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "report_api_url": DEFAULT_REPORT_API_URL,
@@ -25,6 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "theme": "light",
     "ui_scale": "auto",
     "auto_clipboard": True,
+    "benign_hotkey": False,
     "serial_enabled": True,
     "serial_port": "auto",
     "auto_ris_inject": True,

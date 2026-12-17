@@ -21,7 +21,7 @@ if __package__ in (None, ""):
             sys.path.insert(0, _p)
 
 from app import __version__
-from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, load_config, save_config
+from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, is_radiologist_allowed, load_config, save_config
 from app.odt_exporter import generate_odt_bytes
 from app.report_generator import build_form_data, generate_birads_report
 from app.stats_store import StatsStore
@@ -265,6 +265,15 @@ class RightPcController:
         open_act.triggered.connect(self.show_window)
         menu.addAction(open_act)
 
+        from app.benign_hotkey import BenignHotkey
+
+        self._benign_dialog = None
+        self._benign_key = BenignHotkey(self.qt_app, self._open_benign)
+        menu.addAction("乳攝報告 · BI-RADS 0 / 1 / 2…").triggered.connect(self._open_benign)
+        self._benign_toggle = menu.addAction("啟用乳攝報告全域熱鍵 Ctrl+S")
+        self._benign_toggle.setCheckable(True)
+        self._benign_toggle.triggered.connect(self._toggle_benign)
+
         self._prior_action = QAction("舊片同步…", menu)
         self._prior_action.triggered.connect(self._open_priors)
         menu.addAction(self._prior_action)
@@ -293,6 +302,8 @@ class RightPcController:
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+        if self.config.get("benign_hotkey"):
+            self._toggle_benign(True)
 
         # Timers: clipboard watch (450 ms) & RIS status poll (2.5 s)
         self._clip_timer = QTimer(self.qt_app)
@@ -341,6 +352,108 @@ class RightPcController:
             bool(self.config.get("serial_enabled", True)),
             str(self.config.get("serial_port") or "auto"),
         )
+
+    def _toggle_benign(self, enabled: bool) -> None:
+        if self._benign_key.set_enabled(enabled):
+            if self.config.get("benign_hotkey") != enabled:
+                self.config["benign_hotkey"] = enabled
+                save_config(self.config)
+        else:
+            self.tray.showMessage(APP_TITLE, "無法切換 Ctrl+S，請確認熱鍵是否被其他程式占用。")
+        self._benign_toggle.setChecked(self._benign_key.registered)
+
+    def _open_benign(self) -> None:
+        from app.ui_benign import ScreeningDialog
+
+        self._poll_clipboard()
+        state = mammo_ris_inject.read_ris_state(include_hash=True)
+        case = self._exam_key(state)
+        if not case or not state.get("reportFound"):
+            self._close_screening()
+            self._QMessageBox.warning(self.window, APP_TITLE, "請先在 RIS 開啟有病歷號與檢查單號的乳攝報告。")
+            return
+        if self._benign_dialog and self._benign_dialog.isVisible() and self._screening_case != case:
+            self._close_screening()
+        if self._route_structured(case):
+            return
+        if self._benign_dialog is None or not self._benign_dialog.isVisible():
+            demo = mammo_ris_inject.read_ris_patient_demographics()
+            if self._exam_key(demo) != case:
+                self._QMessageBox.warning(self.window, APP_TITLE, "RIS 資料未能核對，請重新開啟。")
+                return
+            self._screening_case = case
+            label = f"病歷號 {state['patientId']}   檢查單 {state['accessionNo']}"
+            self._benign_dialog = ScreeningDialog(
+                self.config.get("theme", "light"), label,
+                lambda text: self._submit_screening(state, demo, text),
+                order_name=demo.get("orderName", ""),
+            )
+            self._benign_dialog.loader.load(demo["patientId"], demo["accessionNo"], demo.get("examDate", ""))
+        self._benign_dialog.showNormal()
+        self._benign_dialog.raise_()
+        self._benign_dialog.activateWindow()
+
+    @staticmethod
+    def _exam_key(state):
+        pid = mammo_ris_inject.normalize_pid(state.get("patientId"))
+        acc = str(state.get("accessionNo") or "").strip()
+        return (pid, acc) if state.get("ok") and pid and acc else None
+
+    def _close_screening(self):
+        if self._benign_dialog is not None:
+            self._benign_dialog.reject()
+
+    def _route_structured(self, case):
+        if not self.window.has_structured_report():
+            return False
+        form = self.window.collect_patient_info()
+        old_case = self._exam_key(dict(ok=True, patientId=form["patientId"], accessionNo=form["accessionNumber"]))
+        if old_case and case != old_case and not self.window._pending_payload:
+            return False
+        self._close_screening()
+        self.window.position_and_show()
+        return True
+
+    def _submit_screening(self, original, demo, text):
+        self._poll_clipboard()
+        dialog = self._benign_dialog
+        case = self._exam_key(original)
+        if not dialog.isVisible() or self._route_structured(case):
+            return False
+        current = mammo_ris_inject.read_ris_patient_demographics()
+        if (self._exam_key(current) != case or current.get("examDate") != demo.get("examDate")
+                or current.get("orderName") != demo.get("orderName")):
+            self._close_screening()
+            self._QMessageBox.warning(self.window, APP_TITLE, "RIS 檢查已變動，請重新開啟。")
+            return False
+        doctor = current.get("doctorName") or self.window.collect_patient_info()["radiologist"]
+        if not is_radiologist_allowed(doctor) or not self.config.get("auto_ris_inject", True):
+            self._QMessageBox.warning(dialog, APP_TITLE, "請確認醫師權限及 RIS 注入設定。尚未寫入。")
+            return False
+        def write(mode):
+            self._poll_clipboard()
+            if not dialog.isVisible() or self._route_structured(case):
+                return None
+            return mammo_ris_inject.inject_mammo_report(
+                text, original["patientId"], mode=mode, expected_accession=original["accessionNo"],
+                expected_existing_hash=original["existingHash"],
+            )
+
+        result = write("mammo_replace")
+        if result is None:
+            return False
+        if not result.ok and result.error == "ANCHOR_NOT_FOUND":
+            mode = self.window._prompt_anchor_not_found(result.to_dict())
+            if not mode or not dialog.isVisible() or self._route_structured(case):
+                return False
+            result = write(mode)
+            if result is None:
+                return False
+        if not result.ok:
+            self._QMessageBox.warning(dialog, APP_TITLE, result.message or result.error)
+            return False
+        self.tray.showMessage(APP_TITLE, "已寫入 RIS，請確認後自行存檔。")
+        return True
 
     def show_window(self) -> None:
         self.window.position_and_show()
@@ -426,6 +539,7 @@ class RightPcController:
         if key == self._last_payload_key:
             return
         self._last_payload_key = key
+        self._close_screening()
         self.window.position_and_show()
         self.window.apply_workstation_payload(txt, sync_ris=True, force=False)
 
@@ -455,6 +569,7 @@ class RightPcController:
                     "message": f"已透過序列線 ({port_name}) 套用",
                 }
                 return
+            self._close_screening()
             self.window.position_and_show()
             applied = self.window.apply_workstation_payload(raw_text, sync_ris=True, force=False)
             cur_pid = self.window._last_ris_pid or self.window._pid_field.text()
@@ -510,6 +625,7 @@ class RightPcController:
                 f"RIS Java 橋接連線正常（Agent v{demo.get('agentVersion')}）\n\n"
                 f"病歷號：{demo.get('patientId') or '(空白)'}\n"
                 f"檢查單號：{demo.get('accessionNo') or '(空白)'}\n"
+                f"醫囑名稱：{demo.get('orderName') or '未取得，將略過 ODT'}\n"
                 f"姓名：{demo.get('patientName') or '(空白)'}\n"
                 f"完整欄位支援：{'是' if demo.get('demographicsComplete') else '否（請重開 RIS 升級至 v7）'}"
             )

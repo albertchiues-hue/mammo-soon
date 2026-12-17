@@ -534,5 +534,37 @@ def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.Monkey
 def test_agent_version_matches_java_source() -> None:
     assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
-    assert "AGENT_VERSION = 8;" in java
+    assert "AGENT_VERSION = 9;" in java
+    assert 'result.put("orderName", orderName)' in java
     assert '"read_worklist_row".equals(cmd)' in java
+
+
+def test_order_name_bound_to_ris_worklist_row(monkeypatch):
+    row = dict(ok=True, rowFound=True, rowMatchesVisible=True, visiblePatientId="00012",
+               patientId="00012", accessionNo="A00123", visibleAccessionNo="A00123",
+               orderName=" 乳房攝影 ", examCode="OTHER")
+    def request(cmd, **kwargs):
+        return dict(ok=True, agentVersion=9) if cmd == "ping" else dict(row)
+    monkeypatch.setattr(mammo_ris_inject, "_request", request)
+    assert mammo_ris_inject.read_ris_patient_demographics()["orderName"] == "乳房攝影"
+    row["visibleAccessionNo"] = "OTHER"
+    assert not mammo_ris_inject.read_ris_patient_demographics()["orderName"]
+    row.update(visibleAccessionNo="A00123", rowMatchesVisible=False)
+    assert not mammo_ris_inject.read_ris_patient_demographics()["orderName"]
+    row.update(rowMatchesVisible=True, examCode="高風險")
+    del row["orderName"]
+    assert not mammo_ris_inject.read_ris_patient_demographics()["orderName"]
+
+
+def test_ris_full_header_replaces_template_once():
+    from app.report_generator import screening_report
+    old = screening_report("B", "", "> Comparison with previous study: Yes:\n>    2023/03/01 : BI-RADS category 2",
+                           order_name="高風險").split("> No suspicious")[0]
+    existing = ("Clinical history: example\n" + old +
+                "> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
+                "> Small lymph nodes in the bilateral axilla, benign finding is considered.")
+    new = screening_report("L", "", "> Comparison with previous study: No 第一次篩檢",
+                           order_name="Mammography", mastectomy=("R",))
+    expected = "Clinical history: example\n" + new
+    assert mammo_ris_inject.replace_mammo_boilerplate(existing, new)[0] == expected
+    assert mammo_ris_inject.replace_from_line1(existing, new) == expected

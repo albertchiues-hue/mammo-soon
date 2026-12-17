@@ -6,6 +6,68 @@ from typing import Any
 
 from workstation.schema import FINDING_TYPE_LABELS, validate_finding
 
+IMAGED_BREASTS = {"B": "bilateral breasts", "R": "right breast", "L": "left breast"}
+COMPOSITIONS = {
+    "a": "the breast is almost entirely fatty.",
+    "b": "there are scattered areas of fibroglandular density.",
+    "c": "the breast is heterogeneously dense, which may obscure small masses.",
+    "d": "the breast is extremely dense, which lowers the sensitivity of mammography.",
+}
+FFDM = "Full-Field Digital Mammography"
+DBT = "digital breast tomosynthesis (3D)"
+
+
+def exam_protocol(order_name: str) -> tuple[str, str]:
+    name = (order_name or "").strip()
+    if "自費" in name:
+        return "Mammography", f"{FFDM} + {DBT}"
+    if "高風險" in name:
+        return "Screening mammography", f"conventional 2D + {DBT} + synthesized 2D (s2D)"
+    if any(term in name for term in ("乳房攝影", "巡迴車", "乳篩", "乳癌篩檢")):
+        return "Screening mammography", FFDM
+    if name.casefold() == "mammography":
+        return "Diagnostic mammography", ""
+    return "Mammography", ""
+
+
+def report_header(order_name, side, comparison, density, mastectomy=()):
+    title, technique = exam_protocol(order_name)
+    lines = []
+    if side in IMAGED_BREASTS:
+        lines.extend([f"{title} of {IMAGED_BREASTS[side]} on both craniocaudal and mediolateral "
+                      "oblique views was performed smoothly. It reveals:", ""])
+    if technique:
+        lines.append("> technique: " + technique)
+    if comparison.strip():
+        lines.append(comparison.strip())
+    # Unilateral imaging alone is not evidence of previous surgery.
+    if (side, mastectomy) in (("L", ("R",)), ("R", ("L",))):
+        removed = "right" if side == "L" else "left"
+        lines.append(f"> S/p {removed} mastectomy, which is not included in the current study.")
+    lines.append(f"> Breast composition categories: {density} - {COMPOSITIONS[density]}")
+    return "\n".join(lines)
+
+
+def screening_report(side: str, benign: str, comparison: str = "", *,
+                     order_name="", density="c", mastectomy=()) -> str:
+    """Right-PC draft for a confirmed exam without workstation findings."""
+    if side not in IMAGED_BREASTS:
+        return ""
+    lines = [report_header(order_name, side, comparison, density, mastectomy)]
+    category = "2 - Benign" if benign.strip() else "1 - Negative"
+    if benign.strip():
+        lines.append(benign.strip())
+    lines.extend([
+        "> No suspicious mass lesion, calcification, asymmetry and architectural distortion "
+        f"are found in the {IMAGED_BREASTS[side]}.",
+        "> No enlarged lymph nodes in the axilla.",
+        "",
+        "Conclusion:",
+        f"> ACR BI-RADS Category {category}. Suggest regular follow up.",
+    ])
+    return "\n".join(lines)
+
+
 ASSOCIATED_ITEM5_DETAILS: list[tuple[str, str]] = [
     ("skin retraction", "Skin retraction"),
     ("nipple retraction", "Nipple retraction"),
@@ -152,6 +214,7 @@ def validate_all_findings(findings: list[dict[str, Any]]) -> list[tuple[int, str
 def generate_birads_report(
     findings: list[dict[str, Any]],
     assoc_data: dict[str, Any],
+    *, imaged_side: str = "B",
 ) -> str:
     """Generate the exact BI-RADS English text report matching mammo.html's generateReport()."""
     lines: list[str] = []
@@ -268,13 +331,14 @@ def generate_birads_report(
     if not has_findings and not assoc_findings and not has_item9:
         return ""
 
-    if not has_findings:
+    if not has_findings and imaged_side in IMAGED_BREASTS:
+        location = "bilateral breast" if imaged_side == "B" else IMAGED_BREASTS[imaged_side]
         lines.append(
             "> No abnormal mass lesion, suspicious microcalcification, architectural distortion "
-            "are found in the bilateral breast."
+            f"are found in the {location}."
         )
 
-    if len(sides) == 1:
+    if len(sides) == 1 and imaged_side == "B":
         only_side = next(iter(sides))
         if only_side in ("Rt", "Lt"):
             contra = "Left" if only_side == "Rt" else "Right"
@@ -284,7 +348,8 @@ def generate_birads_report(
             )
 
     if not item6_enabled:
-        lines.append("> No enlarged lymph nodes are found in the bilateral axilla.")
+        lines.append("> No enlarged lymph nodes are found in the bilateral axilla." if imaged_side == "B"
+                     else "> No enlarged lymph nodes in the axilla.")
 
     lines.append("")
     lines.append("> ASSESSMENT: BI-RADS 0 - Incomplete.")

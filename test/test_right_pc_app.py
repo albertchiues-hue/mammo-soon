@@ -375,6 +375,7 @@ def test_right_pc_main_window_workflows_and_zero_clipping(tmp_path: Path, monkey
         "birthDate": "1975-05-06",
         "examDate": "2026-12-15",
         "examCode": "HMAMM041A21001",
+        "orderName": "乳房攝影（篩檢）",
         "doctorName": "邱則誠",
         "techName": "林技師",
         "remark": "病人左側曾開刀，請注意疤痕",
@@ -447,6 +448,7 @@ def test_right_pc_main_window_workflows_and_zero_clipping(tmp_path: Path, monkey
 
         # 4) "儲存上傳並注入 RIS" with ANCHOR_NOT_FOUND prompt -> retries with replace_from_line1
         monkeypatch.setattr(win, "_prompt_anchor_not_found", lambda _d: "replace_from_line1")
+        app.processEvents()
         assert win.finish_and_submit() is True
         assert len(copied) == 1
         assert len(uploaded) == 1 and uploaded[0]["odt_len"] > 10000
@@ -455,6 +457,22 @@ def test_right_pc_main_window_workflows_and_zero_clipping(tmp_path: Path, monkey
         assert inject_calls[1]["acc"] == "HX-260301197"
         assert inject_calls[1]["hash"] == "h123"
         assert "今日已儲存：1 人（本次：1 人）" in win._stats_btn.text()
+
+        # The order can change while the report is open. Ignore cached eligibility.
+        with monkeypatch.context() as local:
+            local.setattr("app.ui_main_window.generate_odt_bytes",
+                          lambda *_: pytest.fail("RIS-only report generated ODT"))
+            for name in ("Mammography", "高風險乳房斷層攝影", ""):
+                ris_state["orderName"] = name
+                before = len(inject_calls)
+                assert not win.finish_and_submit()
+                assert len(inject_calls) == before
+                assert win.finish_and_submit()
+                assert len(inject_calls) > before and "BI-RADS 0" in inject_calls[-1]["text"]
+                assert len(uploaded) == 1 and not win._save_odt_btn.isEnabled()
+            assert not win._check_order(dict(ris_state, orderName="乳房攝影", accessionNo="OTHER"))
+            assert not win._check_order(dict(ris_state, orderName="高風險", patientId="88888"))
+            assert win._check_order(dict(ris_state, orderName="巡迴車"))
 
         # 5) Zero clipping check across Light/Dark + DPI matrix
         for avail, dpr, theme in (
@@ -487,6 +505,278 @@ def test_right_pc_main_window_workflows_and_zero_clipping(tmp_path: Path, monkey
         ris_state["remark"] = ""
         win.clear_form()
         assert win._remark_banner.isHidden()
+        ris_state["orderName"] = "乳房攝影"
+        win.apply_ris_demographics(ris_state)
+        win._assoc_checks[7].setChecked(True)
+        from PySide6.QtTest import QTest
+        for _ in range(100):
+            if not win._prior_loading:
+                break
+            QTest.qWait(10)
+        assert win.finish_and_submit() and len(uploaded) == 1
+        assert "Associated findings" in inject_calls[-1]["text"]
     finally:
         win.close()
         app.processEvents()
+
+def test_benign_dialog_sides_and_copy():
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from app.ui_benign import BenignDialog
+
+    app = _get_qapp()
+    copied = []
+    dlg = BenignDialog(writer=copied.append)
+    dlg.show()
+    app.processEvents()
+    assert not dlg.copy_button.isEnabled()
+    dlg.rows[0][0].click()
+    dlg.rows[0][1].click()
+    assert not dlg.rows[0][0].isChecked()
+    dlg.rows[0][1].click()
+    assert not dlg.copy_button.isEnabled()
+    dlg.rows[1][2].click()
+    dlg.rows[-1][1].click()
+    QTest.keyClick(dlg.rows[-1][1], Qt.Key_Return)
+    assert copied == [
+        "> Diffuse punctate microcalcification in the bilateral breasts, benign finding is considered.\n"
+        "> Coarse calcification in the left breast, benign finding is considered."
+    ]
+    assert not dlg.isVisible()
+    dlg = BenignDialog("dark", writer=copied.append)
+    assert not dlg.preview.toPlainText()
+    dlg.show()
+    dlg.rows[0][0].click()
+    QTest.keyClick(dlg, Qt.Key_Escape)
+    assert not dlg.isVisible() and len(copied) == 1
+
+
+def test_benign_hotkey_dispatch(monkeypatch):
+    import ctypes
+    from app.benign_hotkey import BenignHotkey
+
+    app = _get_qapp()
+    received = []
+    key = BenignHotkey(app, lambda: received.append(True))
+    monkeypatch.setattr(ctypes.windll.user32, "RegisterHotKey", lambda *args: 0)
+    assert not key.set_enabled(True)
+    assert not key.registered
+    monkeypatch.setattr(ctypes.windll.user32, "RegisterHotKey",
+                        lambda *args: args == (None, key.HOTKEY_ID, 0x4002, ord("S")))
+    monkeypatch.setattr(ctypes.windll.user32, "UnregisterHotKey", lambda *args: 1)
+    assert key.set_enabled(True)
+    try:
+        thread = ctypes.windll.kernel32.GetCurrentThreadId()
+        for code in (key.HOTKEY_ID + 1, key.HOTKEY_ID):
+            assert ctypes.windll.user32.PostThreadMessageW(thread, key.WM_HOTKEY, code, 0)
+        for _ in range(3):
+            app.processEvents()
+        assert received == [True]
+    finally:
+        key.close()
+        app.removeNativeEventFilter(key)
+    assert not key.registered
+
+
+def test_screening_report_by_exam(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtTest import QTest
+    from app.main import RightPcController
+    from bridge import prior_sync as sync, prior_comparison as prior
+
+    app = _get_qapp()
+    monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
+    case = sync.Case.identify("0012345", "MG-000001", "2026-12-16")
+    data = sync.Result("found", (
+        sync.Prior("2023-01-01", "external", "image_only"),
+        sync.Prior("2025-03-10", "internal", "reported", "4A"),
+    ), surgery=("L",), masses=("RUO",))
+    sync.publish(tmp_path, sync.Snapshot(case), data, assistant=sync.ASSISTANTS[0])
+    assert not prior.lookup("12345", "MG-000001", case.exam).block
+    assert not prior.lookup("0012345", "MG-000001", "2026-12-15").block
+    assert prior.comparison_block(sync.Result("none")) == "> Comparison with previous study: No 無法取得舊片"
+    assert prior.comparison_block(sync.Result("first")) == "> Comparison with previous study: No 第一次篩檢"
+    assert not prior.comparison_block(sync.Result("failed"))
+    state = dict(ok=True, patientId="0012345", accessionNo="MG-000001", reportFound=True,
+                 existingHash="abc", examDate=case.exam, doctorName=rp_config.DEFAULT_RADIOLOGIST)
+    monkeypatch.setattr(mammo_ris_inject, "read_ris_state", lambda **kw: dict(state))
+    monkeypatch.setattr(mammo_ris_inject, "read_ris_patient_demographics", lambda: dict(state))
+    writes = []
+    def inject(text, pid, **kw):
+        writes.append((text, pid, kw))
+        return mammo_ris_inject.InjectResult(True)
+    monkeypatch.setattr(mammo_ris_inject, "inject_mammo_report", inject)
+    ctrl = RightPcController.__new__(RightPcController)
+    ctrl.config = dict(rp_config.DEFAULT_CONFIG, auto_clipboard=False)
+    ctrl._benign_dialog = None
+    ctrl.tray = SimpleNamespace(showMessage=lambda *args: None)
+    ctrl._QMessageBox = SimpleNamespace(warning=lambda *args: None)
+    ctrl.window = RightPcMainWindow(config_getter=lambda: ctrl.config, stats_store=StatsStore(tmp_path / "stats.db"))
+    ctrl.window.position_and_show = lambda: None
+    ctrl._open_benign()
+    dlg = ctrl._benign_dialog
+    for _ in range(100):
+        QTest.qWait(10)
+        if dlg.comparison is not None:
+            break
+    assert dlg.side.currentData() == "B"
+    assert dlg.copy_button.isEnabled()
+    dlg.side.setCurrentIndex(2)
+    assert "> Comparison with previous study: Yes:\n>    2025/03/10 : BI-RADS category 4A\n>    2023/01/01 : 外院片\n> Breast composition categories: c" in dlg.preview.toPlainText()
+    assert "right breast." in dlg.preview.toPlainText() and "BI-RADS Category 1" in dlg.preview.toPlainText()
+    assert "手術" in dlg.prior_status.text() and "手術" not in dlg.preview.toPlainText()
+    assert not dlg.rows[0][1].isEnabled()
+    dlg.rows[0][0].click()
+    assert "BI-RADS Category 2" in dlg.preview.toPlainText()
+    dlg.side.setCurrentIndex(3)
+    assert not dlg.copy_button.isEnabled()
+    dlg.rows[0][0].click()
+    assert "left breast." in dlg.preview.toPlainText()
+    dlg.extra.setText("Example finding.")
+    dlg.copy_button.click()
+    assert len(writes) == 1 and writes[0][0].endswith("Conclusion:\n> ACR BI-RADS Category 2 - Benign. Suggest regular follow up.")
+    assert writes[0][2] == dict(mode="mammo_replace", expected_accession="MG-000001", expected_existing_hash="abc")
+    ctrl._open_benign()
+    dlg = ctrl._benign_dialog
+    dlg.apply_prior(prior.Lookup("ok", "> Comparison: 首篩"))
+    dlg.side.setCurrentIndex(1)
+    assert "bilateral breasts." in dlg.preview.toPlainText()
+    state["accessionNo"] = "MG-000002"
+    dlg.copy_button.click()
+    assert len(writes) == 1 and not dlg.isVisible()
+    ctrl._open_benign()
+    dlg = ctrl._benign_dialog
+    payload = encode_payload([dict(type="arch", side="Lt")], pid_candidates=["0012345"])
+    ctrl.window._read_ris_demographics = lambda: dict(state)
+    ctrl._last_payload_key = ""
+    ctrl._handle_serial_payload_ui("TEST", payload, {"done": threading.Event()})
+    assert not dlg.isVisible() and "BI-RADS 0" in ctrl.window._report_edit.toPlainText()
+    ctrl._open_benign()
+    assert not ctrl._benign_dialog.isVisible() and len(writes) == 1
+    ctrl.window._apply_prior(prior.Lookup("ok", "> Comparison: 首篩", "reference"))
+    assert "> Comparison: 首篩\n" in ctrl.window._report_edit.toPlainText()
+    assert "reference" not in ctrl.window._report_edit.toPlainText()
+    ctrl.window.apply_ris_demographics(dict(state, accessionNo="MG-000003"))
+    assert not ctrl.window.has_structured_report()
+    ctrl.window.close()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("name,eligible", [
+    ("乳房攝影", True), ("高風險 (Mammography)", True), ("外展巡迴車", True),
+    ("Mammography", False), ("mammography", False), ("乳房斷層攝影", False),
+    ("乳房攝影 + 乳房斷層攝影", False), ("巡迴車 乳房斷層攝影", False),
+    ("高風險乳房斷層攝影", False), ("", False), ("乳癌篩檢", False),
+])
+def test_odt_order_rules(name, eligible):
+    assert rp_config.odt_eligible(name, True) is eligible
+    assert not rp_config.odt_eligible(name, False)
+
+
+@pytest.mark.parametrize("removed,expected,word", [
+    (("R",), "L", "left breast"), (("L",), "R", "right breast"),
+    ((), "B", "bilateral breasts"), (("L","R"), "", ""),
+])
+def test_assistant_mastectomy_all_reports(tmp_path, monkeypatch, removed, expected, word):
+    from bridge import prior_sync as sync, prior_comparison as prior
+    from app.ui_benign import ScreeningDialog
+    app = _get_qapp()
+    monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
+    ids = ("0012345", "MG-000001", "2026-12-16")
+    sync.publish(tmp_path, sync.Snapshot(sync.Case.identify(*ids)),
+                 sync.Result("first", surgery=("R",), mastectomy=removed), assistant=sync.ASSISTANTS[0])
+    result = prior.lookup(*ids)
+    dlg = ScreeningDialog("light", "Test", lambda _: True)
+    dlg.apply_prior(result)
+    assert dlg.side.currentData() == expected
+    if not expected:
+        assert not dlg.copy_button.isEnabled() and not dlg.preview.toPlainText()
+    else:
+        assert f"are found in the {word}." in dlg.preview.toPlainText()
+        assert dlg.preview.toPlainText().endswith("\n\nConclusion:\n> ACR BI-RADS Category 1 - Negative. Suggest regular follow up.")
+        dlg.rows[0][{"R":0, "L":1, "B":2}[expected]].click()
+        assert dlg.preview.toPlainText().endswith("\n\nConclusion:\n> ACR BI-RADS Category 2 - Benign. Suggest regular follow up.")
+        assert "> No enlarged lymph nodes in the axilla." in dlg.preview.toPlainText()
+        assert f"are found in the {word}." in dlg.preview.toPlainText()
+        assert "手術" not in dlg.preview.toPlainText()
+    report = generate_birads_report([dict(type="arch", side="Lt" if expected == "L" else "Rt")],
+                                    {}, imaged_side=result.imaged_side)
+    assert "BI-RADS 0" in report
+    assert ("No abnormal mass," in report) == (expected == "B")
+    dlg.close()
+    app.processEvents()
+
+
+def test_benign_three_phrases_preview_and_submit():
+    from app.ui_benign import ScreeningDialog
+    from bridge.prior_comparison import Lookup
+    app = _get_qapp()
+    sent = []
+    dlg = ScreeningDialog("light", "Test", lambda text: sent.append(text) or True, "自費乳房攝影")
+    dlg.apply_prior(Lookup("ok", "> Comparison:\n>   2024-05-16  BI-RADS 2", imaged_side="B"))
+    negative = dlg.preview.toPlainText()
+    for row, col in enumerate((0, 2, 1)):
+        dlg.rows[row][col].click()
+    expected = (
+        "Mammography of bilateral breasts on both craniocaudal and mediolateral oblique views was performed smoothly. It reveals:\n\n"
+        "> technique: Full-Field Digital Mammography + digital breast tomosynthesis (3D)\n"
+        "> Comparison:\n>   2024-05-16  BI-RADS 2\n"
+        "> Breast composition categories: c - the breast is heterogeneously dense, which may obscure small masses.\n"
+        "> Tissue loss, architectural distortion in the right breast, compatible with postoperative change.\n"
+        "> Diffuse punctate microcalcification in the bilateral breasts, benign finding is considered.\n"
+        "> Coarse calcification in the left breast, benign finding is considered.\n"
+        "> No suspicious mass lesion, calcification, asymmetry and architectural distortion are found in the bilateral breasts.\n"
+        "> No enlarged lymph nodes in the axilla.\n\n"
+        "Conclusion:\n> ACR BI-RADS Category 2 - Benign. Suggest regular follow up."
+    )
+    assert dlg.preview.toPlainText() == expected
+    for row, col in enumerate((0, 2, 1)):
+        dlg.rows[row][col].click()
+    assert dlg.preview.toPlainText() == negative
+    for row, col in enumerate((0, 2, 1)):
+        dlg.rows[row][col].click()
+    dlg.copy_button.click()
+    assert sent == [expected]
+    app.processEvents()
+
+
+@pytest.mark.parametrize("order,opening,technique", [
+    ("高風險乳房攝影", "Screening mammography", "conventional 2D + digital breast tomosynthesis (3D) + synthesized 2D (s2D)"),
+    ("乳房攝影", "Screening mammography", "Full-Field Digital Mammography"),
+    ("巡迴車", "Screening mammography", "Full-Field Digital Mammography"),
+    ("自費乳房斷層攝影", "Mammography", "Full-Field Digital Mammography + digital breast tomosynthesis (3D)"),
+    ("MAMMOGRAPHY", "Diagnostic mammography", ""),
+])
+def test_shared_protocol(order, opening, technique, tmp_path):
+    from app.ui_benign import ScreeningDialog
+    from bridge.prior_comparison import Lookup
+    app = _get_qapp()
+    prior = Lookup("ok", "> Comparison with previous study: No 第一次篩檢", "", "L", ("R",))
+    dlg = ScreeningDialog("light", "Test", lambda text: True, order)
+    dlg.apply_prior(prior)
+    win = RightPcMainWindow(config_getter=lambda: dict(rp_config.DEFAULT_CONFIG),
+                            stats_store=StatsStore(tmp_path / "stats.db"))
+    win._order_name = order
+    win._apply_prior(prior)
+    win.add_finding("arch", {"type":"arch", "side":"Lt"})
+    for density in "cabd":
+        dlg.density.set_current(density, emit=True)
+        win._density.set_current(density, emit=True)
+        text = dlg.preview.toPlainText()
+        assert text.startswith(opening + " of left breast on both craniocaudal and mediolateral oblique views")
+        if technique:
+            assert "\n> technique: " + technique + "\n" in text
+        else:
+            assert "technique:" not in text.lower()
+        assert "> S/p right mastectomy, which is not included in the current study." in text
+        assert f"> Breast composition categories: {density} - " in text
+        header = text.split("\n> No suspicious")[0]
+        assert win._report_edit.toPlainText().startswith(header + "\n> Left breast:")
+        dlg.rows[0][1].click()
+        assert dlg.preview.toPlainText().startswith(header + "\n> Tissue loss")
+        dlg.rows[0][1].click()
+    win.clear_form()
+    assert win._density.current() == "c"
+    win.close()
+    dlg.close()
+    app.processEvents()
