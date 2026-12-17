@@ -49,6 +49,14 @@ from bridge import mammo_ris_inject
 from workstation.schema import encode_payload
 
 
+@pytest.fixture(autouse=True)
+def _no_real_sync_folder(monkeypatch):
+    """Never read this PC's real prior-sync share; tests that need one set their own."""
+    from bridge import prior_sync
+
+    monkeypatch.setattr(prior_sync, "configured_folder", lambda: None)
+
+
 def _get_qapp() -> QApplication:
     app = QApplication.instance()
     if app is None:
@@ -596,7 +604,7 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
     assert not prior.lookup("0012345", "MG-000001", "2026-12-15").block
     assert prior.comparison_block(sync.Result("none")) == "> Comparison with previous study: No 無法取得舊片"
     assert prior.comparison_block(sync.Result("first")) == "> Comparison with previous study: No 第一次篩檢"
-    assert not prior.comparison_block(sync.Result("failed"))
+    assert prior.comparison_block(sync.Result("failed")) == "> Comparison with previous study: No 無法獲知是否有舊片"
     state = dict(ok=True, patientId="0012345", accessionNo="MG-000001", reportFound=True,
                  existingHash="abc", examDate=case.exam, doctorName=rp_config.DEFAULT_RADIOLOGIST)
     monkeypatch.setattr(mammo_ris_inject, "read_ris_state", lambda **kw: dict(state))

@@ -12,14 +12,18 @@ class Lookup:
     mastectomy: tuple[str, ...] = ()
 
 
+NO_PRIOR_REASONS = {"first": "第一次篩檢", "none": "無法取得舊片", "failed": "無法獲知是否有舊片"}
+MAX_PRIORS = 3
+
+
 def comparison_block(result: sync.Result) -> str:
-    if result.state in ("none", "first"):
-        reason = "第一次篩檢" if result.state == "first" else "無法取得舊片"
-        return "> Comparison with previous study: No " + reason
+    if result.state in NO_PRIOR_REASONS:
+        return "> Comparison with previous study: No " + NO_PRIOR_REASONS[result.state]
     if result.state != "found":
         return ""
     lines = ["> Comparison with previous study: Yes:"]
-    for prior in sorted(result.priors, key=lambda item: item.taken, reverse=True):
+    newest = sorted(result.priors, key=lambda item: item.taken, reverse=True)[:MAX_PRIORS]
+    for prior in newest:
         label = "外院片" if prior.label == sync.EXTERNAL else (f"BI-RADS category {prior.grade}" if prior.grade else "")
         lines.append(">    " + prior.taken.replace("-", "/") + (" : " + label if label else ""))
     return "\n".join(lines)
@@ -62,5 +66,6 @@ def lookup(pid, accession, exam):
         ) if values
     )
     block = comparison_block(result)
-    return Lookup("已帶入助理備稿" if block else "舊片查詢失敗，請人工核對",
-                  block, reference, imaged_side(snapshot), result.mastectomy)
+    message = ("已帶入助理備稿（舊片查詢失敗，請人工核對）" if result.state == "failed"
+               else "已帶入助理備稿" if block else "舊片查詢失敗，請人工核對")
+    return Lookup(message, block, reference, imaged_side(snapshot), result.mastectomy)
