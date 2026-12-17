@@ -9,6 +9,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from . import prior_theme as theme
 from . import prior_review_window as review_window
 from .prior_progress import ProgressWindow
 from . import prior_sync as sync
@@ -21,25 +22,23 @@ class PriorWindow:
         root.minsize(1060, 720)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
-        root.option_add("*Font", "{Microsoft JhengHei UI} 10")
-        style = ttk.Style()
-        style.configure("Treeview", rowheight=29, font=("Microsoft JhengHei UI", 10))
+        theme.install(root)
         self.folder = None
         self.tasks = review_window.Busy(root)
         self.progress = None
         self.location = tk.StringVar(value="未設定同步資料夾")
 
-        top = ttk.Frame(root, padding=(14, 10, 14, 6))
+        top = ttk.Frame(root, padding=(12, 7))
         top.grid(row=0, column=0, sticky="ew")
-        ttk.Label(top, text="乳攝舊片", font=("Microsoft JhengHei UI", 16, "bold")).pack(side="left")
+        ttk.Label(top, text="乳攝舊片", style="Title.TLabel").pack(side="left")
         ttk.Button(top, text="停用同步", command=self.disable).pack(side="right")
         ttk.Button(top, text="選擇資料夾…", command=self.choose).pack(side="right", padx=6)
         ttk.Button(top, text="進度與月統計", command=self.track).pack(side="right", padx=6)
-        ttk.Label(top, textvariable=self.location, foreground="#506070", wraplength=560).pack(
+        ttk.Label(top, textvariable=self.location, style="Hint.TLabel", wraplength=440).pack(
             side="left", padx=14)
 
-        holder = ttk.Frame(root)
-        holder.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
+        holder = ttk.Frame(root, style="Page.TFrame")
+        holder.grid(row=1, column=0, sticky="nsew", padx=10, pady=7)
         self.review = review_window.ReviewWindow(holder, lambda: self.folder, self.tasks)
         root.protocol("WM_DELETE_WINDOW", self.close)
         try:
