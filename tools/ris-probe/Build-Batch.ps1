@@ -8,7 +8,7 @@ $out = Join-Path $work 'PacsBatch.exe'
 # Reuse the supplied reader's own metadata query and classification. Its
 # local preview provider stays installed on this workstation, unmodified.
 $adapter = Join-Path $work 'StudySummary.ps1'
-$sourceHash = '06782697B8743CDB9860F83894872311A9FF1BFA91F2AB28A391077DB47CC303'
+$sourceHash = '438AB83205A0AB556227DC817061AA95B45F2AE7ECABA17E763A14C16382DB8A'
 $script = "exit 10"
 if (Test-Path -LiteralPath $ReaderSource) {
     if ((Get-FileHash -LiteralPath $ReaderSource -Algorithm SHA256).Hash -ne $sourceHash) {
