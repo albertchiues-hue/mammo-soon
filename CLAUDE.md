@@ -1,4 +1,5 @@
 - Bump the version in `VERSION` whenever any program code changes.
 - Run `powershell -ExecutionPolicy Bypass -File .\Build-Release.ps1` after committing version changes.
 - Keep version constants in workstation, right-PC app, and installer equal to `VERSION`.
+- When `right-pc/ris_bridge/java/risbridge/RisBridgeAgent.java` changes, bump `AGENT_VERSION` in it, then run `powershell -ExecutionPolicy Bypass -File .\right-pc\ris_bridge\Build-RisBridge.ps1` right away and check that `RisBridgeAgent.jar`'s `risbridge/version.txt` shows the new number. The jar is gitignored, so a commit alone leaves `dist\RisBridgeAgent.jar` on the old version; `Build-Release.ps1` only rebuilds it as part of a full release.
 - Edit the `RIS_ALLOWED_RADIOLOGISTS` list in `right-pc/app/config.py` to change which radiologists get automatic RIS injection.
