@@ -15,6 +15,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from . import prior_theme as theme
 from . import prior_batch as batch
 from . import prior_images
 from . import prior_review as review
@@ -22,7 +23,7 @@ from . import prior_sync as sync
 from . import worklist_preview as preview
 from .preview_window import PreviewWindow
 
-FONT = "Microsoft JhengHei UI"
+FONT = theme.FONT
 NO_FOLDER = "請先按上方「選擇資料夾…」設定 NAS 共用資料夾。"
 
 
@@ -98,7 +99,7 @@ class ReviewWindow:
     PCOLS = ("舊片日期", "檢查結果")
 
     def __init__(self, master: tk.Misc, shared_folder, busy: Busy | None = None):
-        self.win = ttk.Frame(master, padding=(8, 10))
+        self.win = ttk.Frame(master, style="Page.TFrame")
         self.win.pack(fill="both", expand=True)
         self.top = self.win.winfo_toplevel()
         self.shared_folder = shared_folder
@@ -136,17 +137,16 @@ class ReviewWindow:
         body.columnconfigure(0, weight=0)   # the case list keeps its width;
         body.columnconfigure(1, weight=1)   # extra room goes to the editor
         body.rowconfigure(2, weight=1)
-        imports = ttk.Frame(body)
-        imports.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        self.import_btn = ttk.Button(imports, text="匯入名單查舊片…", command=self.start)
+        imports = ttk.Frame(body, padding=(10, 2))
+        imports.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        self.import_btn = ttk.Button(imports, text="匯入名單查舊片…", command=self.start, style="Import.TButton")
         self.import_btn.pack(side="left")
         ttk.Label(imports, textvariable=self.import_status, wraplength=820, justify="left").pack(
             side="left", padx=10)
-        ttk.Separator(body).grid(row=0, column=0, columnspan=2, sticky="sew")
-        top = ttk.Frame(body)
-        top.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 10))
-        ttk.Label(top, text="舊片審核", font=(FONT, 15, "bold")).pack(side="left")
-        ttk.Label(top, textvariable=self.counts, foreground="#085b75").pack(side="left", padx=16)
+        top = ttk.Frame(body, padding=(10, 2))
+        top.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(top, text="舊片審核", style="Title.TLabel").pack(side="left")
+        ttk.Label(top, textvariable=self.counts, style="Count.TLabel").pack(side="left", padx=16)
         ttk.Button(top, text="重新整理", command=self.reload).pack(side="right")
         self.who = ttk.Combobox(top, textvariable=self.assistant, state="readonly",
                                 values=sync.ASSISTANTS, width=9)
@@ -159,61 +159,61 @@ class ReviewWindow:
         self.filter.bind("<<ComboboxSelected>>", self.filter_changed)
         self.last_filter = self.view.get()
 
-        left = ttk.Frame(body)
-        left.grid(row=2, column=0, sticky="nsew", padx=(0, 12))
+        left = ttk.Frame(body, style="Card.TFrame", padding=7)
+        left.grid(row=2, column=0, sticky="nsew", padx=(0, 8))
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
         # 完成時間 stays in the row values (sorting) but shows only on the right.
         self.cases = ttk.Treeview(left, columns=self.COLS, displaycolumns=self.COLS[:5],
-                                  show="headings", selectmode="browse", height=14)
+                                  show="headings", selectmode="browse", height=11)
         for i, w in enumerate((84, 64, 134, 62, 60)):
             self.cases.heading(self.COLS[i], text=self.COLS[i], command=lambda i=i: self.sort(i))
             self.cases.column(self.COLS[i], width=w, anchor="center", minwidth=56, stretch=False)
-        self.cases.tag_configure("done", foreground="#146453", background="#e8f5ee")
-        self.cases.tag_configure("warn", foreground="#984600", background="#fff3de")
+        self.cases.tag_configure("done", **theme.DONE)
+        self.cases.tag_configure("warn", **theme.WARN)
         self.cases.grid(row=0, column=0, sticky="nsew")
         sc = ttk.Scrollbar(left, command=self.cases.yview)
         sc.grid(row=0, column=1, sticky="ns")
         self.cases.configure(yscrollcommand=sc.set)
         self.cases.bind("<<TreeviewSelect>>", self.pick)
-        ttk.Label(left, text="點欄名排序　｜　綠色已完成，橘色請核對", foreground="#506070").grid(
+        ttk.Label(left, text="點欄名排序　｜　綠色已完成，橘色請核對", style="Hint.TLabel").grid(
             row=1, column=0, sticky="w", pady=5)
         history = ttk.Frame(left)
         history.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         for col in (1, 2):
             history.columnconfigure(col, weight=1, uniform="side")
         for row, (key, caption, variables, color) in enumerate((
-                ("surgery", "手術史", self.surgery, "#06685f"),
-                ("mastectomy", "全乳切除", self.mastectomy, "#92430b"))):
+                ("surgery", "手術史", self.surgery, theme.GREEN),
+                ("mastectomy", "全乳切除", self.mastectomy, theme.AMBER))):
             ttk.Label(history, text=caption, font=(FONT, 13, "bold"), foreground=color).grid(
                 row=row, column=0, sticky="w", padx=(2, 14))
             for col, (side, var) in enumerate(variables.items(), start=1):
                 button = tk.Checkbutton(
                     history, variable=var, indicatoron=False, font=(FONT, 13, "bold"),
                     anchor="center", cursor="hand2", padx=10, pady=7, borderwidth=1,
-                    background="#f3f6fa", selectcolor=color, relief="raised",
+                    background=theme.PAGE, selectcolor=color, relief="flat", offrelief="flat",
                     command=lambda k=key: self.history_changed(k))
                 button.grid(row=row, column=col, sticky="ew", padx=4, pady=3)
                 self.history_buttons[key, side] = button
-        ttk.Label(history, text="依本次影像預選，可手動更改。部分切除只勾手術史。", foreground="#506070").grid(
+        ttk.Label(history, text="依本次影像預選，可手動更改。部分切除只勾手術史。", style="Hint.TLabel").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Label(history, textvariable=self.history_note, wraplength=400,
-                  foreground="#86420e", font=(FONT, 10, "bold")).grid(
+                  foreground=theme.AMBER, font=(FONT, 10, "bold")).grid(
             row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        right = ttk.Frame(body)
+        right = ttk.Frame(body, style="Card.TFrame", padding=(9, 5))
         right.grid(row=2, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
         right.rowconfigure(6, weight=1)
-        ttk.Label(right, textvariable=self.header, font=(FONT, 11, "bold"), wraplength=600).grid(
+        ttk.Label(right, textvariable=self.header, font=(FONT, 11, "bold"), wraplength=540).grid(
             row=0, column=0, sticky="w")
         bar = ttk.Frame(right)
-        bar.grid(row=1, column=0, sticky="ew", pady=5)
+        bar.grid(row=1, column=0, sticky="ew", pady=2)
         self.state_box = ttk.Combobox(bar, textvariable=self.state, state="readonly", width=11)
         self.state_box.pack(side="left")
         self.state_box.bind("<<ComboboxSelected>>", self.change_state)
         ttk.Label(bar, textvariable=self.history).pack(side="left", padx=8)
-        ttk.Label(bar, textvariable=self.warning, foreground="#a04500", wraplength=330).pack(side="right")
+        ttk.Label(bar, textvariable=self.warning, foreground=theme.AMBER, wraplength=330).pack(side="right")
 
         self.priors = ttk.Treeview(right, columns=self.PCOLS, show="headings", selectmode="browse", height=3)
         for c in self.PCOLS:
@@ -222,7 +222,7 @@ class ReviewWindow:
         self.priors.grid(row=2, column=0, sticky="ew")
         self.priors.bind("<<TreeviewSelect>>", self.pick_prior)
         edit = ttk.Frame(right)
-        edit.grid(row=3, column=0, sticky="ew", pady=6)
+        edit.grid(row=3, column=0, sticky="ew", pady=2)
         ttk.Label(edit, text="選取列結果").grid(row=0, column=0)
         self.result_box = ttk.Combobox(edit, textvariable=self.grade, values=sync.CHOICES,
                                        state="readonly", width=14)
@@ -231,7 +231,7 @@ class ReviewWindow:
         self.remove_btn = ttk.Button(edit, text="移除選取列", command=self.remove)
         self.remove_btn.grid(row=0, column=2)
         add = ttk.Frame(right)
-        add.grid(row=4, column=0, sticky="ew", pady=5)
+        add.grid(row=4, column=0, sticky="ew", pady=2)
         ttk.Label(add, text="補登日期 YYYYMMDD").pack(side="left")
         self.date_entry = ttk.Entry(add, textvariable=self.taken, width=12)
         self.date_entry.pack(side="left", padx=6)
@@ -239,28 +239,33 @@ class ReviewWindow:
                                        state="readonly", width=11)
         self.manual_box.pack(side="left")
         ttk.Button(add, text="加入舊片", command=self.add).pack(side="left", padx=6)
-        sites = ttk.LabelFrame(right, text="腫塊位置　可複選", padding=6)
-        sites.grid(row=5, column=0, sticky="ew", pady=5)
-        self.map = tk.Canvas(sites, width=428, height=148, background="#f6f9fb",
+        sites = ttk.LabelFrame(right, text="腫塊位置　可複選", padding=1)
+        sites.grid(row=5, column=0, sticky="ew", pady=2)
+        self.map = tk.Canvas(sites, width=428, height=148, background=theme.BASE,
                              highlightthickness=0, cursor="hand2")
         self.map.pack(anchor="center")
         self.map.bind("<Button-1>", self.toggle_site)
-        imp = ttk.LabelFrame(right, text="PACS Impression（唯讀）", padding=5)
+        imp = ttk.LabelFrame(right, padding=2)
         imp.grid(row=6, column=0, sticky="nsew")
         self.review_notice = tk.StringVar()
-        ttk.Label(imp, textvariable=self.review_notice, foreground="#a04500",
-                  font=(FONT, 10, "bold")).pack(anchor="w")
-        self.text = tk.Text(imp, height=5, width=45, wrap="word", font=("Consolas", 10), state="disabled")
+        caption = ttk.Frame(imp)
+        imp.configure(labelwidget=caption)
+        ttk.Label(caption, text="PACS Impression（唯讀）", style="TLabelframe.Label").pack(side="left")
+        ttk.Label(caption, textvariable=self.review_notice, foreground=theme.AMBER,
+                  font=(FONT, 10, "bold")).pack(side="left", padx=8)
+        self.text = tk.Text(imp, height=4, width=45, wrap="word", font=("Consolas", 10),
+                            state="disabled", **theme.TEXT)
         scroll = ttk.Scrollbar(imp, command=self.text.yview)
         self.text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.text.pack(fill="both", expand=True)
-        bottom = ttk.Frame(body)
-        bottom.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Label(bottom, textvariable=self.status, foreground="#085b75", wraplength=670).pack(side="left")
-        self.publish_btn = ttk.Button(bottom, text="完成並傳至 NAS　Enter →", command=self.publish)
+        bottom = ttk.Frame(body, padding=(8, 2))
+        bottom.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(bottom, textvariable=self.status, foreground=theme.DEEP, wraplength=610).pack(side="left")
+        self.publish_btn = ttk.Button(bottom, text="完成並傳至 NAS　Enter →", command=self.publish,
+                                      style="Primary.TButton")
         self.publish_btn.pack(side="right")
-        ttk.Button(bottom, text="刪除本機這筆", command=self.drop).pack(side="right", padx=8)
+        ttk.Button(bottom, text="刪除本機這筆", command=self.drop, style="Delete.TButton").pack(side="right", padx=8)
         self.enter_case = None
         # Enter publishes only while focus is inside this frame, never from the
         # preview or progress window: give every widget here its own bind tag.
@@ -585,23 +590,23 @@ class ReviewWindow:
     def render_history(self):
         for (key, side), button in self.history_buttons.items():
             selected = getattr(self, key)[side].get()
-            fg = "white" if selected else "#293e50"
+            fg = "white" if selected else theme.INK
             button.configure(text=("☑  " if selected else "☐  ") + sync.SIDES[side],
                              state="normal" if self.current else "disabled",
                              foreground=fg, activeforeground=fg,
-                             activebackground=button.cget("selectcolor") if selected else "#dbe9f3")
+                             activebackground=button.cget("selectcolor") if selected else theme.SOFT)
 
     def draw_sites(self):
         canvas = self.map
         canvas.delete("all")
         for side, cx, title, tx in (("R", 120, "右", 24), ("L", 308, "左", 404)):
-            canvas.create_text(tx, 74, text=title, tags="side", fill="#234860", font=(FONT, 15, "bold"))
+            canvas.create_text(tx, 74, text=title, tags="side", fill=theme.INK, font=(FONT, 15, "bold"))
             # Facing the patient, the outer quadrants lie at the two screen edges.
             codes = ("UI", "UO", "LO", "LI") if side == "R" else ("UO", "UI", "LI", "LO")
             for i, code in enumerate((*codes, "C")):
                 key = side + code
                 selected = self.masses[key].get()
-                colors = dict(fill="#09756e" if selected else "#e2eef5", outline="#7596aa", width=2)
+                colors = dict(fill=theme.DEEP if selected else theme.SOFT, outline="#94A3B8", width=2)
                 if code == "C":
                     canvas.create_oval(cx-21, 53, cx+21, 95, tags=key, **colors)
                     x, y = cx, 74
@@ -609,7 +614,7 @@ class ReviewWindow:
                     canvas.create_arc(cx-70, 4, cx+70, 144, start=i*90, extent=90, tags=key, **colors)
                     x, y = cx + (31 if i in (0, 3) else -31), 74 + (-31 if i < 2 else 31)
                 canvas.create_text(x, y, text=sync.SITES[key][2:], tags=key,
-                                   font=(FONT, 10, "bold"), fill="white" if selected else "#234860")
+                                   font=(FONT, 10, "bold"), fill="white" if selected else theme.INK)
 
     def toggle_site(self, event):
         if not self.current or self.busy.active:

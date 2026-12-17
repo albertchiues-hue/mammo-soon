@@ -9,6 +9,7 @@ from datetime import date
 import tkinter as tk
 from tkinter import ttk
 
+from . import prior_theme as theme
 from . import prior_review as review
 from . import prior_sync as sync
 from .prior_review_window import Busy, FONT
@@ -63,16 +64,16 @@ class ProgressWindow:
         body.pack(fill="both", expand=True)
         bar = ttk.Frame(body)
         bar.pack(fill="x")
-        ttk.Label(bar, text="NAS 月統計", font=(FONT, 14, "bold")).pack(side="left")
+        ttk.Label(bar, text="NAS 月統計", style="Title.TLabel").pack(side="left")
         self.months = ttk.Combobox(bar, textvariable=self.month, width=10, state="readonly")
         self.months.pack(side="left", padx=14)
         self.months.bind("<<ComboboxSelected>>", self.count)
-        ttk.Label(bar, textvariable=self.summary, foreground="#075e55",
+        ttk.Label(bar, textvariable=self.summary, foreground=theme.GREEN,
                   font=(FONT, 12, "bold")).pack(side="left")
         ttk.Button(bar, text="重新整理", command=self.reload).pack(side="right")
         ttk.Label(body, text="按首次完成月份計算，每張檢查單只計一次。月統計涵蓋整個 NAS 資料夾，不受下方篩選影響。",
-                  foreground="#506070").pack(anchor="w", pady=6)
-        ttk.Label(body, textvariable=self.warning, foreground="#994900").pack(anchor="w")
+                  style="Hint.TLabel").pack(anchor="w", pady=6)
+        ttk.Label(body, textvariable=self.warning, foreground=theme.AMBER).pack(anchor="w")
         ttk.Separator(body).pack(fill="x", pady=10)
         bar = ttk.Frame(body)
         bar.pack(fill="x", pady=(0, 10))
@@ -87,13 +88,13 @@ class ProgressWindow:
         for i, (c, w) in enumerate(zip(self.COLS, (110, 110, 175, 90, 100, 175))):
             self.tree.heading(c, text=c, command=lambda i=i: self.sort(i))
             self.tree.column(c, width=w, anchor="center")
-        self.tree.tag_configure("已完成", background="#e8f5ee", foreground="#146453")
-        self.tree.tag_configure("NAS 異常", foreground="#984600")
+        self.tree.tag_configure("已完成", **theme.DONE)
+        self.tree.tag_configure("NAS 異常", **theme.WARN)
         scroll = ttk.Scrollbar(table, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
-        ttk.Label(body, textvariable=self.status, foreground="#085b75").pack(anchor="w", pady=8)
+        ttk.Label(body, textvariable=self.status, foreground=theme.DEEP).pack(anchor="w", pady=8)
         ttk.Label(body, text="未署名代表 NAS 有資料，但沒有打字員完成紀錄。").pack(anchor="w")
         self.reload()
 

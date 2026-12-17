@@ -11,10 +11,11 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
+from . import prior_theme as theme
 from . import worklist_preview as preview
 from .prior_batch import Row
 
-FONT = "Microsoft JhengHei UI"
+FONT = theme.FONT
 COLS = ("勾選", "列號", "病歷號", "檢單號", "檢查日", "名稱", "檢查別", "醫令代碼", "命中／原因")
 WIDTHS = (46, 52, 100, 140, 90, 190, 64, 84, 260)
 
@@ -38,9 +39,9 @@ class PreviewWindow:
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(3, weight=1)
-        ttk.Label(body, text="匯入預覽：勾選要查詢舊片的檢單", font=(FONT, 14, "bold")).grid(
+        ttk.Label(body, text="匯入預覽：勾選要查詢舊片的檢單", style="Title.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(body, textvariable=self.notices, foreground="#994900", wraplength=920,
+        ttk.Label(body, textvariable=self.notices, foreground=theme.AMBER, wraplength=920,
                   justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 6))
         bar = ttk.Frame(body)
         bar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
@@ -49,7 +50,7 @@ class PreviewWindow:
         box.pack(side="left", padx=8)
         box.bind("<<ComboboxSelected>>", lambda event: self.redraw())
         ttk.Label(bar, text="點一下或按空白鍵切換勾選。灰色列資料無效，不能勾選。",
-                  foreground="#506070").pack(side="left", padx=8)
+                  style="Hint.TLabel").pack(side="left", padx=8)
 
         table = ttk.Frame(body)
         table.grid(row=3, column=0, sticky="nsew")
@@ -60,7 +61,10 @@ class PreviewWindow:
             self.tree.column(col, width=width, anchor="w" if col in ("名稱", "命中／原因") else "center",
                              stretch=col in ("名稱", "命中／原因"))
         self.tree.tag_configure("invalid", foreground="#8a8a8a")
-        self.tree.tag_configure("conflict", foreground="#994900")
+        self.tree.tag_configure("conflict", **theme.WARN)
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(xscrollcommand=horizontal.set)
+        horizontal.pack(side="bottom", fill="x")
         scroll = ttk.Scrollbar(table, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -71,22 +75,22 @@ class PreviewWindow:
         side = ttk.Frame(body, padding=(12, 0, 0, 0))
         side.grid(row=2, column=1, rowspan=2, sticky="ns")
         ttk.Label(side, text="名稱關鍵字（每行一個）").pack(anchor="w")
-        self.keywords = tk.Text(side, width=22, height=8, font=(FONT, 10))
+        self.keywords = tk.Text(side, width=22, height=8, font=(FONT, 10), **theme.TEXT)
         self.keywords.pack(anchor="w", pady=(2, 8))
         ttk.Label(side, text="醫令代碼（每行一個，完整相符）").pack(anchor="w")
-        self.codes = tk.Text(side, width=22, height=5, font=(FONT, 10))
+        self.codes = tk.Text(side, width=22, height=5, font=(FONT, 10), **theme.TEXT)
         self.codes.pack(anchor="w", pady=(2, 8))
         self.keywords.insert("1.0", "\n".join(rules.keywords))
         self.codes.insert("1.0", "\n".join(rules.codes))
         ttk.Button(side, text="重新比對", command=self.rematch).pack(anchor="w")
-        ttk.Label(side, text="規則存在本機。重新比對\n不會改掉手動勾選。", foreground="#506070",
+        ttk.Label(side, text="規則存在本機。重新比對\n不會改掉手動勾選。", style="Hint.TLabel",
                   justify="left").pack(anchor="w", pady=6)
 
-        bottom = ttk.Frame(body)
-        bottom.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        bottom = ttk.Frame(body, padding=(8, 5))
+        bottom.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Label(bottom, textvariable=self.summary, font=(FONT, 11, "bold")).pack(side="left")
         ttk.Button(bottom, text="取消", command=self.close).pack(side="right")
-        self.confirm_btn = ttk.Button(bottom, text="確認匯入", command=self.ok)
+        self.confirm_btn = ttk.Button(bottom, text="確認匯入", command=self.ok, style="Primary.TButton")
         self.confirm_btn.pack(side="right", padx=8)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.redraw()
