@@ -748,6 +748,20 @@ def test_benign_three_phrases_preview_and_submit():
     app.processEvents()
 
 
+@pytest.mark.parametrize("order,shown", [
+    ("自費乳房攝影", "醫囑名稱　自費乳房攝影"),
+    ("  高風險乳房攝影 ", "醫囑名稱　高風險乳房攝影"),
+    ("", "醫囑名稱　未取得"),
+])
+def test_screening_dialog_shows_order_name(order, shown):
+    from app.ui_benign import ScreeningDialog
+    app = _get_qapp()
+    dlg = ScreeningDialog("light", "Test", lambda text: True, order)
+    assert dlg.order_label.text() == shown
+    dlg.reject()
+    app.processEvents()
+
+
 @pytest.mark.parametrize("order,opening,technique", [
     ("高風險乳房攝影", "Screening mammography", "conventional 2D + digital breast tomosynthesis (3D) + synthesized 2D (s2D)"),
     ("乳房攝影", "Screening mammography", "Full-Field Digital Mammography"),

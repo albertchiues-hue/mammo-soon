@@ -39,7 +39,7 @@ from bridge import ris_bridge_setup
 
 
 APP_NAME = "Mammo Soon Right-PC"
-APP_VERSION = "1.4.10"
+APP_VERSION = "1.4.11"
 EXE_NAME = "MammoSoonRight.exe"
 RUN_VALUE_NAME = "MammoSoonRight"
 LEGACY_RUN_VALUE_NAME = "MammoSoonRisBridge"
