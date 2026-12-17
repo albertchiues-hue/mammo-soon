@@ -555,21 +555,33 @@ def launcher_path(desc: Descriptor, desktop: Optional[str] = None) -> str:
     return os.path.join(desktop or _desktop_dir(), f"{stem}{LAUNCHER_SUFFIX}.lnk")
 
 
+# Fixed script: every value arrives through the environment, never in the command text
+# (the description carries the JNLP title, and PowerShell also ends strings at curly quotes).
+_CREATE_SHORTCUT_PS = r"""
+$ErrorActionPreference = 'Stop'
+$sc = (New-Object -ComObject WScript.Shell).CreateShortcut($env:MAMMO_SC_LNK)
+$sc.TargetPath = $env:MAMMO_SC_TARGET
+$sc.Arguments = $env:MAMMO_SC_ARGS
+$sc.WorkingDirectory = $env:MAMMO_SC_DIR
+$sc.IconLocation = $env:MAMMO_SC_ICON
+$sc.Description = $env:MAMMO_SC_DESC
+$sc.Save()
+"""
+
+
 def _create_shortcut(lnk: str, target: str, arguments: str, work_dir: str, icon: str, description: str) -> None:
-    esc = lambda s: s.replace("'", "''")
-    ps = (
-        "$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut('{esc(lnk)}'); "
-        f"$sc.TargetPath = '{esc(target)}'; "
-        f"$sc.Arguments = '{esc(arguments)}'; "
-        f"$sc.WorkingDirectory = '{esc(work_dir)}'; "
-        f"$sc.IconLocation = '{esc(icon)}'; "
-        f"$sc.Description = '{esc(description)}'; "
-        "$sc.Save()"
+    env = dict(
+        os.environ,
+        MAMMO_SC_LNK=lnk,
+        MAMMO_SC_TARGET=target,
+        MAMMO_SC_ARGS=arguments,
+        MAMMO_SC_DIR=work_dir,
+        MAMMO_SC_ICON=icon,
+        MAMMO_SC_DESC=description,
     )
     subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW, check=True, timeout=30,
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _CREATE_SHORTCUT_PS],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, creationflags=_NO_WINDOW, check=True, timeout=30,
     )
 
 
