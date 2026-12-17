@@ -63,8 +63,8 @@ def _make_system_jre(base: Path) -> Path:
     return jre
 
 
-def _make_webstart(base: Path) -> Path:
-    ws = base / "j2re1.4.2_08" / "javaws"
+def _make_webstart(base: Path, version: str = "j2re1.4.2_08") -> Path:
+    ws = base / version / "javaws"
     ws.mkdir(parents=True)
     for name in ("javaws.exe", "javaws.jar", "javaws-l10n.jar", "javaws.policy"):
         (ws / name).write_bytes(b"x")
@@ -123,7 +123,7 @@ def test_launchers_use_the_installed_icon(tmp_path: Path, monkeypatch: pytest.Mo
     made = []
     monkeypatch.setattr(priv, "_create_shortcut", lambda lnk, target, args, wd, icon, desc: made.append((lnk, args, icon)))
     app = tmp_path / "MammoSoonRight.exe"
-    desc = priv.Descriptor("C:/x/PohaiRisTest.lnk", "c", RIS_TEST_JNLP, "PohaiRisTest", "PohaiRisTest.jnlp", "256m", "512m")
+    desc = priv.Descriptor("C:/x/PohaiRisTest.lnk", "c", RIS_TEST_JNLP, "PohaiRisTest", "PohaiRisTest.jnlp", "256m", "512m", str(tmp_path / "javaws"))
     priv.create_launchers(str(app), str(tmp_path), [desc], desktop=str(tmp_path))
     assert made[0][2].endswith("javaws.exe,0")  # no icon installed yet: fall back to Web Start's
     (tmp_path / priv.LAUNCHER_ICON).write_bytes(b"ico")
@@ -148,42 +148,78 @@ def test_parse_jnlp_refuses_changed_descriptors(mutate) -> None:
         priv.parse_jnlp(mutate(RIS_TEST_JNLP))
 
 
-def test_parse_descriptor_follows_the_indirect_reference(tmp_path: Path) -> None:
+def test_parse_descriptor_follows_the_indirect_reference(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(priv, "JAVA_ROOT", str(tmp_path / "java"))
     ws = _make_webstart(tmp_path / "java")
     appdata = tmp_path / "appdata"
     ind = _make_cache(appdata, RIS_TEST_JNLP)
     desc = priv.parse_descriptor("C:/x/PohaiRisTest.lnk", str(ws / "javaws.exe"), f'"@{ind}"',
-                                 appdata=str(appdata), webstart_dir=str(ws))
+                                 appdata=str(appdata))
     assert desc.href == "PohaiRisTest.jnlp" and desc.data == RIS_TEST_JNLP
 
     with pytest.raises(priv.PrivateRisError):  # not the Web Start launcher
-        priv.parse_descriptor("x.lnk", str(tmp_path / "javaw.exe"), f"@{ind}", appdata=str(appdata), webstart_dir=str(ws))
+        priv.parse_descriptor("x.lnk", str(tmp_path / "javaw.exe"), f"@{ind}", appdata=str(appdata))
     with pytest.raises(priv.PrivateRisError):  # reference outside the user's cache
         other = tmp_path / "elsewhere.ind"
         other.write_text(str(ind), encoding="utf-8")
-        priv.parse_descriptor("x.lnk", str(ws / "javaws.exe"), f"@{other}", appdata=str(appdata), webstart_dir=str(ws))
+        priv.parse_descriptor("x.lnk", str(ws / "javaws.exe"), f"@{other}", appdata=str(appdata))
 
 
-def test_parse_descriptor_refuses_cache_entry_from_another_host(tmp_path: Path) -> None:
+def test_parse_descriptor_refuses_cache_entry_from_another_host(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(priv, "JAVA_ROOT", str(tmp_path / "java"))
     ws = _make_webstart(tmp_path / "java")
     appdata = tmp_path / "appdata"
     ind = _make_cache(appdata, RIS_TEST_JNLP, host_dir="D10.0.0.99")
     with pytest.raises(priv.PrivateRisError):
-        priv.parse_descriptor("x.lnk", str(ws / "javaws.exe"), f"@{ind}", appdata=str(appdata), webstart_dir=str(ws))
+        priv.parse_descriptor("x.lnk", str(ws / "javaws.exe"), f"@{ind}", appdata=str(appdata))
 
 
-def test_prepare_seeds_once_installs_agent_and_isolates_web_start(tmp_path: Path) -> None:
+def test_webstart_is_selected_per_shortcut(tmp_path: Path, monkeypatch) -> None:
+    java = tmp_path / "java"
+    monkeypatch.setattr(priv, "JAVA_ROOT", str(java))
+    appdata = tmp_path / "appdata"
+    ind = _make_cache(appdata, RIS_TEST_JNLP)
+    old = _make_webstart(java)
+    new = _make_webstart(java, "j2re1.4.2_19")
+    invalid = [_make_webstart(tmp_path / "user"), _make_webstart(java, "jre6"),
+               _make_webstart(java, "j2re1.4.2_fake")]
+    rows = [(f"RIS{i}.lnk", str(ws / "javaws.exe"), f"@{ind}")
+            for i, ws in enumerate([old, new, *invalid])]
+    monkeypatch.setattr(priv, "read_shortcuts", lambda paths: rows)
+    descs = priv.find_descriptors(["desktop"], str(appdata))
+    assert [d.webstart_dir for d in descs] == [str(old), str(new)]
+    icons = []
+    monkeypatch.setattr(priv, "_create_shortcut", lambda *args: icons.append(args[4]))
+    priv.create_launchers(str(tmp_path / "app.exe"), str(tmp_path), descs, str(tmp_path))
+    assert icons == [f"{ws / 'javaws.exe'},0" for ws in (old, new)]
+
+    # Missing files must never trigger a fallback to the other installation.
+    (new / "javaws.policy").unlink()
+    assert priv.find_descriptors(["desktop"], str(appdata)) == descs[:1]
+    with pytest.raises(priv.PrivateRisError, match="javaws.policy"):
+        priv.prepare(descs[1], root=str(tmp_path / "private"))
+
+
+@pytest.mark.parametrize("version", ["j2re1.4.2_08", "j2re1.4.2_19", "j2re1.4.2_12"])
+def test_prepare_seeds_once_installs_agent_and_isolates_web_start(tmp_path: Path, monkeypatch, version) -> None:
     java = tmp_path / "java"
     source = _make_system_jre(java)
-    ws = _make_webstart(java)
+    monkeypatch.setattr(priv, "JAVA_ROOT", str(java))
+    ws = _make_webstart(java, version)
     jar = tmp_path / "bundle" / "RisBridgeAgent.jar"
     _make_jar(jar, 11)
     source_props = (source / "lib" / "accessibility.properties").read_bytes()
     source_jar = (source / "lib" / "ext" / "RisBridgeAgent.jar").read_bytes()
     root = tmp_path / "local" / "MammoSoon" / "RIS-Private"
-    desc = priv.Descriptor("C:/x/PohaiRisTest.lnk", "c", RIS_TEST_JNLP, "PohaiRisTest", "PohaiRisTest.jnlp", "256m", "512m")
+    appdata = tmp_path / "appdata"
+    ind = _make_cache(appdata, RIS_TEST_JNLP)
+    shortcut = "C:/x/PohaiRisTest.lnk"
+    monkeypatch.setattr(priv, "read_shortcuts", lambda paths: [(shortcut, str(ws / "javaws.exe"), f'"@{ind}"')])
+    desc = priv.descriptor_from_shortcut(shortcut, str(appdata))
+    assert priv.find_descriptors([shortcut], str(appdata)) == [desc]
+    assert desc.webstart_dir == str(ws)
 
-    args = priv.prepare(desc, str(jar), str(root), source=str(source), webstart_dir=str(ws))
+    args = priv.prepare(desc, str(jar), str(root), source=str(source))
 
     private = root / "jre"
     assert ris_bridge_setup.jar_version(str(private / "lib" / "ext" / "RisBridgeAgent.jar")) == 11
@@ -196,6 +232,10 @@ def test_prepare_seeds_once_installs_agent_and_isolates_web_start(tmp_path: Path
     assert "deployment.javaws.jre.0.product=1.4.2_19" in props
     assert f"deployment.javaws.jre.0.path={(private / 'bin' / 'javaw.exe').as_posix()}" in props
     assert (root / "PohaiRisTest.jnlp").read_bytes() == RIS_TEST_JNLP
+    assert f"-Djnlpx.home={ws}" in args
+    assert f"-Xbootclasspath/a:{ws / 'javaws.jar'}" in args
+    assert str(ws / "javaws-l10n.jar") in args
+    assert f"-Djava.security.policy=file:{ws / 'javaws.policy'}" in args
     assert args[0] == str(private / "bin" / "javaw.exe")
     assert "-Xms256m" in args and "-Xmx512m" in args and "-Djnlpx.heapsize=256m,512m" in args
     assert f"-Djnlpx.deployment.user.home={root / 'Deployment'}" in args
@@ -203,7 +243,7 @@ def test_prepare_seeds_once_installs_agent_and_isolates_web_start(tmp_path: Path
 
     # Reused, never re-copied: a newer private agent survives a second prepare.
     _make_jar(private / "lib" / "ext" / "RisBridgeAgent.jar", 12)
-    priv.prepare(desc, str(jar), str(root), source=str(source), webstart_dir=str(ws))
+    priv.prepare(desc, str(jar), str(root), source=str(source))
     assert ris_bridge_setup.jar_version(str(private / "lib" / "ext" / "RisBridgeAgent.jar")) == 12
 
 
@@ -314,7 +354,7 @@ def test_installer_private_mode_never_touches_system_jre(tmp_path: Path, monkeyp
 
 
 def test_launcher_refuses_when_original_shortcut_changed_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    desc = priv.Descriptor("C:/x/Pohai.lnk", "c", RIS_PLATFORM_JNLP, "Pohai", "PohaiTest.jnlp", "512m", "1024m")
+    desc = priv.Descriptor("C:/x/Pohai.lnk", "c", RIS_PLATFORM_JNLP, "Pohai", "PohaiTest.jnlp", "512m", "1024m", str(tmp_path / "javaws"))
     monkeypatch.setattr(priv, "descriptor_from_shortcut", lambda _lnk: desc)
     monkeypatch.setattr(priv, "prepare", lambda *a, **k: pytest.fail("must not prepare"))
     with pytest.raises(priv.PrivateRisError, match="不會自動切換"):

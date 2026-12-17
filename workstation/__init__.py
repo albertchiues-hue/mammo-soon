@@ -1,3 +1,3 @@
 """Workstation Helper package."""
 
-__version__ = "1.4.16"
+__version__ = "1.4.17"

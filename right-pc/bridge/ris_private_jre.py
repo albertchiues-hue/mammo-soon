@@ -6,7 +6,7 @@ can be installed without administrator rights (docs/RIS-Private-JRE.md).
 * The copy lives in %LOCALAPPDATA%\\MammoSoon\\RIS-Private (jre, Deployment, JNLP copy).
 * The system JRE, its accessibility.properties, the original shortcuts, %APPDATA% Web Start
   settings, the registry and JAVA_HOME are only ever read.
-* RIS is started through Java Web Start (j2re1.4.2_08\\javaws, read-only) with a private
+* RIS is started through the original shortcut's Java Web Start (read-only) with a private
   Deployment home whose only registered JRE is the private copy, so Web Start cannot pick
   the system JRE again.
 * The JNLP comes from the user's own Web Start cache, found through an existing RIS
@@ -37,7 +37,8 @@ except ImportError:  # pragma: no cover - run as a script from right-pc/bridge
 
 
 SOURCE_JRE = ris_bridge_setup.DEFAULT_JRE_DIR
-WEBSTART_DIR = os.path.join(os.path.dirname(SOURCE_JRE), "j2re1.4.2_08", "javaws")
+JAVA_ROOT = os.path.dirname(SOURCE_JRE)
+WEBSTART_FILES = ("javaws.exe", "javaws.jar", "javaws-l10n.jar", "javaws.policy")
 JRE_PLATFORM = "1.4"
 JRE_PRODUCT = "1.4.2_19"
 AUTODL_LOCATION = "http://java.sun.com/products/autodl/j2se"
@@ -67,6 +68,7 @@ class Descriptor:
     href: str
     initial_heap: str
     max_heap: str
+    webstart_dir: str
 
 
 # ---------------------------------------------------------------------------
@@ -275,16 +277,31 @@ def parse_jnlp(data: bytes) -> Dict[str, str]:
     }
 
 
+def _webstart_dir(target: str) -> str:
+    """Only load Web Start code and policy from a system Java 1.4.2 installation."""
+    version = os.path.basename(os.path.dirname(os.path.dirname(target)))
+    if not re.fullmatch(r"j2re1\.4\.2_[0-9]+", version, re.IGNORECASE):
+        raise PrivateRisError("RIS 捷徑必須使用 Java 1.4.2 的 Java Web Start。")
+    jre = os.path.join(JAVA_ROOT, version)
+    ws = os.path.join(jre, "javaws")
+    if (not os.path.isabs(target) or not _same(target, os.path.join(ws, "javaws.exe"))
+            or _is_reparse(jre) or _is_reparse(ws)):
+        raise PrivateRisError("RIS 捷徑必須使用系統 Java 1.4.2 的 Java Web Start。")
+    for name in WEBSTART_FILES:
+        path = os.path.join(ws, name)
+        if not os.path.isfile(path) or _is_reparse(path):
+            raise PrivateRisError(f"Java Web Start 檔案缺失或無效：{path}")
+    return ws
+
+
 def parse_descriptor(
     shortcut: str,
     target: str,
     arguments: str,
     appdata: Optional[str] = None,
-    webstart_dir: str = WEBSTART_DIR,
 ) -> Descriptor:
     """Follow a javaws.exe "@...indirect...ind" shortcut to its cached JNLP and validate it."""
-    if not target or not _same(target, os.path.join(webstart_dir, "javaws.exe")):
-        raise PrivateRisError("這個捷徑不是 j2re1.4.2_08 的 Java Web Start RIS 捷徑。")
+    ws = _webstart_dir(target)
     arg = arguments.strip().strip('"').strip()
     if not arg.startswith("@"):
         raise PrivateRisError("RIS 捷徑沒有 Web Start 快取參照。")
@@ -314,6 +331,7 @@ def parse_descriptor(
         href=info["href"],
         initial_heap=info["initial_heap"],
         max_heap=info["max_heap"],
+        webstart_dir=ws,
     )
 
 
@@ -470,10 +488,10 @@ def deployment_properties(java_exe: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_args(root: str, desc: Descriptor, jnlp_copy: str, webstart_dir: str = WEBSTART_DIR) -> List[str]:
+def build_args(root: str, desc: Descriptor, jnlp_copy: str) -> List[str]:
     java = os.path.join(private_jre(root), "bin", "javaw.exe")
     system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Sun", "Java", "Deployment")
-    ws = webstart_dir
+    ws = desc.webstart_dir
     args = [java]
     if desc.initial_heap:
         args.append(f"-Xms{desc.initial_heap}")
@@ -500,8 +518,9 @@ def build_args(root: str, desc: Descriptor, jnlp_copy: str, webstart_dir: str = 
 
 
 def prepare(desc: Descriptor, jar_src: Optional[str] = None, root: Optional[str] = None,
-            source: str = SOURCE_JRE, webstart_dir: str = WEBSTART_DIR) -> List[str]:
+            source: str = SOURCE_JRE) -> List[str]:
     """Seed the JRE, install the agent, write the private Deployment and JNLP; return the JVM args."""
+    _webstart_dir(os.path.join(desc.webstart_dir, "javaws.exe"))
     root = root or private_root()
     status = install_private_agent(jar_src, root, source)
     if status == "no_jre":
@@ -512,9 +531,6 @@ def prepare(desc: Descriptor, jar_src: Optional[str] = None, root: Optional[str]
         raise PrivateRisError("私人 RIS 仍在執行，請先關閉後再開啟。")
     if status not in ("ok", "already"):
         raise PrivateRisError(f"私人 JRE 外掛安裝失敗：{status.partition(':')[2] or status}")
-    for name in ("javaws.exe", "javaws.jar", "javaws-l10n.jar", "javaws.policy"):
-        if not os.path.isfile(os.path.join(webstart_dir, name)):
-            raise PrivateRisError("找不到 j2re1.4.2_08 的 Java Web Start，無法開啟 RIS。")
     home = deployment_dir(root)
     _check_layout(root, source)
     os.makedirs(home, exist_ok=True)
@@ -522,7 +538,7 @@ def prepare(desc: Descriptor, jar_src: Optional[str] = None, root: Optional[str]
     _write_atomic(os.path.join(home, "deployment.properties"), deployment_properties(java).encode("ascii"))
     jnlp_copy = os.path.join(root, desc.href)
     _write_atomic(jnlp_copy, desc.data)
-    return build_args(root, desc, jnlp_copy, webstart_dir)
+    return build_args(root, desc, jnlp_copy)
 
 
 def _write_atomic(path: str, data: bytes) -> None:
@@ -633,8 +649,8 @@ def create_launchers(app_exe: str, work_dir: str, descriptors: Optional[Sequence
     descs = list(descriptors) if descriptors is not None else find_descriptors()
     made: List[str] = []
     own_icon = os.path.join(os.path.dirname(os.path.abspath(app_exe)), LAUNCHER_ICON)
-    icon = (own_icon if os.path.isfile(own_icon) else os.path.join(WEBSTART_DIR, "javaws.exe")) + ",0"
     for desc in descs:
+        icon = (own_icon if os.path.isfile(own_icon) else os.path.join(desc.webstart_dir, "javaws.exe")) + ",0"
         lnk = launcher_path(desc, desktop)
         try:
             _create_shortcut(lnk, app_exe, f'--launch-ris "{desc.shortcut}" --ris-jnlp "{desc.href}"', work_dir, icon,
