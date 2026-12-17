@@ -27,6 +27,38 @@ function Invoke-WithRetry([scriptblock]$Step, [string]$What, [scriptblock]$Clean
     }
 }
 
+# Zip a folder (entries start with the folder's own name, like Compress-Archive -Path).
+# OneDrive and antivirus briefly lock files that were just written, and Compress-Archive then
+# restarts from scratch on any single locked file. Here each file is opened with full sharing
+# and retried on its own. OneDrive's desktop.ini files are left out.
+function New-FolderZip([string]$Folder, [string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $base = Split-Path -Parent $Folder
+    $zip = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in Get-ChildItem -LiteralPath $Folder -Recurse -File -Force) {
+            if ($f.Name -ieq 'desktop.ini') { continue }
+            $rel = $f.FullName.Substring($base.Length + 1).Replace('\', '/')
+            for ($try = 1; ; $try++) {
+                try {
+                    $src = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+                        [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                    break
+                } catch [IO.IOException] {
+                    if ($try -ge 30) { throw }
+                    Start-Sleep -Milliseconds (200 * $try)
+                }
+            }
+            try {
+                $entry = $zip.CreateEntry($rel, [IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = $f.LastWriteTime
+                $dst = $entry.Open()
+                try { $src.CopyTo($dst) } finally { $dst.Dispose() }
+            } finally { $src.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+}
+
 $RootDir = $PSScriptRoot
 $Version = (Get-Content -LiteralPath (Join-Path $RootDir 'VERSION') -Raw).Trim()
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
@@ -113,7 +145,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $RootDir 'workstation\Check-MammoOCR.cmd') -Destination (Join-Path $OutDir 'MammoSoon')
     $WsZip = Join-Path $OutDir "MammoSoon-Workstation-v$Version.zip"
     Invoke-WithRetry -What 'Workstation zip' -Step {
-        Compress-Archive -Path (Join-Path $OutDir 'MammoSoon') -DestinationPath $WsZip -ErrorAction Stop
+        New-FolderZip (Join-Path $OutDir 'MammoSoon') $WsZip
     } -Cleanup { Remove-Item -LiteralPath $WsZip -Force -ErrorAction SilentlyContinue }
 
     # 5. Right PC
