@@ -516,3 +516,88 @@ def test_comparison_dialog_and_assistant_window_ui(tmp_path, monkeypatch):
     assert len(copied) == 1 and "第一次篩檢" in copied[0]
     assert "Rt C" not in copied[0] and "ref_only_note" not in copied[0]
     awin.close()
+
+
+# 8. 異常報告走實際 RIS 同步 + ComparisonLoader + 左機工作站 payload，備稿比較段進入報告
+def test_abnormal_report_receives_draft_through_loader_and_workstation_payload(tmp_path, monkeypatch):
+    from workstation.schema import encode_payload
+
+    _qapp()
+    shared, _ = _setup_env(tmp_path, monkeypatch, role="doctor")
+    case = sync.Case.identify("0012345", "MG-AB02", "2026-12-19")
+    res = sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),), masses=("RUO",))
+    ref = store.Reference(op_site="Rt UOQ", note="secret_ref_note")
+    store.publish_draft(shared, case, prior_base=sync.Snapshot(case), draft_base=0,
+                        result=res, reference=ref, assistant=sync.ASSISTANTS[0])
+    demo = {"ok": True, "patientId": "0012345", "accessionNo": "MG-AB02", "examDate": "2026-12-19",
+            "orderName": "乳房攝影", "doctorName": rp_config.DEFAULT_RADIOLOGIST, "demographicsComplete": True}
+    win = RightPcMainWindow(
+        config_getter=lambda: dict(rp_config.DEFAULT_CONFIG),
+        stats_store=StatsStore(tmp_path / "stats.db"),
+        ris_demographics_reader=lambda: dict(demo),
+        clipboard_writer=lambda _t: None,
+    )
+    win._handoff_recorder = handoff_progress.Recorder(run=lambda fn: fn())
+    payload = encode_payload([{"type": "mass", "side": "Rt", "quadrant": "UOQ", "depth": "middle third",
+                               "distance": "3.0", "shape": "irregular", "margin": "spiculated",
+                               "density": "high density", "size": "1.5"}],
+                             study_date="2026-12-19", pid_candidates=["0012345"])
+
+    # Payload first: the lookup is still running in the background when findings arrive
+    assert win.apply_workstation_payload(payload, sync_ris=True) is True
+    for _ in range(150):
+        if not win._prior_loading:
+            break
+        QTest.qWait(20)
+    assert not win._prior_loading
+    text = win._report_edit.toPlainText()
+    assert ">    2024/05/01 : BI-RADS category 2" in text
+    assert "secret_ref_note" not in text and "Rt UOQ" not in text
+    assert "secret_ref_note" in win._prior_note.text()
+    assert store.latest(shared, "read", case).state == "reading"
+
+    # The same version read again on the next RIS sync is not applied twice nor prompted
+    win._confirm_apply_prior = lambda _r: pytest.fail("same version must not prompt")
+    assert win.apply_workstation_payload(payload, sync_ris=True) is True
+    for _ in range(150):
+        if not win._prior_loading:
+            break
+        QTest.qWait(20)
+    assert win._report_edit.toPlainText().count("> Comparison with previous study") == 1
+    win.close()
+
+
+# 9. 篩檢對話框：醫師先勾良性片語、備稿才到 -> 直接帶入比較段，不覆蓋片語、不卡住預覽
+def test_screening_draft_arriving_after_phrases_is_applied(tmp_path, monkeypatch):
+    _qapp()
+    _setup_env(tmp_path, monkeypatch, role="doctor")
+    dlg = ScreeningDialog("light", "病歷號 0012345", lambda _t: True, order_name="乳房攝影", exam_date="2026-12-19")
+    dlg._handoff_recorder = handoff_progress.Recorder(run=lambda fn: None)
+    dlg.side.setCurrentIndex(dlg.side.findData("B"))
+    dlg.rows[0][0].setChecked(True)
+    dlg.extra.setText("extra line")
+    picked = dlg.phrases()
+    assert picked
+    dlg._confirm_apply_prior = lambda _r: pytest.fail("phrases alone must not prompt")
+    lk = prior.Lookup(
+        "已帶入助理備稿（第 1 版）",
+        "> Comparison with previous study: Yes:\n>    2024/05/01 : BI-RADS category 2",
+        "備註：screen_only", "B", (), sync.Case.identify("0012345", "MG-S2", "2026-12-19").key,
+        1, 1, "found", (("2024/05/01", "BI-RADS category 2"),), True,
+    )
+    dlg.apply_prior(lk)
+    preview = dlg.preview.toPlainText()
+    assert ">    2024/05/01 : BI-RADS category 2" in preview
+    assert all(line in preview for line in picked) and "extra line" in preview
+    assert "screen_only" not in preview
+    assert dlg.copy_button.isEnabled()
+
+    # After the physician edits the comparison, a newer draft is offered, never forced
+    dlg.comparison_edited = True
+    asked = []
+    dlg._confirm_apply_prior = lambda r: (asked.append(r), False)[1]
+    lk2 = prior.Lookup(lk.message, "> Comparison with previous study: No 第一次篩檢", "", "B", (),
+                       lk.case_key, 2, 2, "first", (), True)
+    dlg.apply_prior(lk2)
+    assert len(asked) == 1 and "2024/05/01" in dlg.preview.toPlainText()
+    dlg.close()

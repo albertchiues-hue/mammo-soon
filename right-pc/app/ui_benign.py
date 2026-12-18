@@ -206,8 +206,10 @@ class ScreeningDialog(BenignDialog):
         if result.ready and result.case_key and self.exam_date:
             self.current_prior_case = (result.case_key, self.exam_date, result.draft_revision)
             self._handoff_recorder.mark(*self.current_prior_case, "reading")
-        has_doctor_text = bool(self.comparison_edited or self.extra.text().strip() or self.phrases())
-        action = prior_comparison.decide(self.applied_prior, result, doctor_text=has_doctor_text)
+        # Applying the draft replaces only the comparison paragraph; benign phrases and the
+        # extra line are kept. Ask only when the physician already edited the comparison,
+        # otherwise a declined first prompt would leave no preview and block sending.
+        action = prior_comparison.decide(self.applied_prior, result, doctor_text=self.comparison_edited)
         if action == "skip":
             self.prior_status.setText("　".join(filter(None, [result.message, ref_line])))
             return
