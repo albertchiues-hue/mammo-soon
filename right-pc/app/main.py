@@ -304,6 +304,16 @@ class RightPcController:
         self._benign_toggle.setCheckable(True)
         self._benign_toggle.triggered.connect(self._toggle_benign)
 
+        self._handoff_board = None
+        self._assistant_window = None
+        self._handoff_action = QAction("協作清單…", menu)
+        self._handoff_action.triggered.connect(self._open_handoff_board)
+        menu.addAction(self._handoff_action)
+
+        assistant_act = QAction("助理備稿視窗…", menu)
+        assistant_act.triggered.connect(self._open_assistant_handoff)
+        menu.addAction(assistant_act)
+
         self._prior_action = QAction("舊片同步…", menu)
         self._prior_action.triggered.connect(self._open_priors)
         menu.addAction(self._prior_action)
@@ -348,6 +358,18 @@ class RightPcController:
         self._ris_timer = QTimer(self.qt_app)
         self._ris_timer.timeout.connect(self.window.poll_ris_status_light)
         self._ris_timer.start(2500)
+
+        from app.ui_handoff_board import HandoffBoardPoller
+
+        self._handoff_poller = HandoffBoardPoller(self.qt_app, interval_ms=5000)
+        self._handoff_poller.updated.connect(
+            self._on_handoff_board_updated, Qt.ConnectionType.QueuedConnection
+        )
+        self._handoff_poller.notify.connect(
+            lambda msg: self.tray.showMessage(APP_TITLE, msg),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._handoff_poller.start()
 
         # Single-instance wake event listener
         self._show_event_handle = None
@@ -422,6 +444,7 @@ class RightPcController:
                 self.config.get("theme", "light"), label,
                 lambda text: self._submit_screening(state, demo, text),
                 order_name=demo.get("orderName", ""),
+                exam_date=demo.get("examDate", ""),
             )
             self._benign_dialog.loader.load(demo["patientId"], demo["accessionNo"], demo.get("examDate", ""))
         self._benign_dialog.showNormal()
@@ -492,6 +515,8 @@ class RightPcController:
         if not result.ok:
             self._QMessageBox.warning(dialog, APP_TITLE, result.message or result.error)
             return False
+        if getattr(dialog, "current_prior_case", None):
+            dialog._handoff_recorder.mark(*dialog.current_prior_case, "sent")
         self.tray.showMessage(APP_TITLE, "已寫入 RIS，請確認後自行存檔。")
         return True
 
@@ -502,6 +527,37 @@ class RightPcController:
     def _open_stats(self) -> None:
         self.show_window()
         self.window.open_stats_dialog()
+
+    def _on_handoff_board_updated(self, board_obj, _ok_time: str, err: str) -> None:
+        if board_obj is not None and board_obj.imported:
+            ready = len(board_obj.ready_keys())
+            suffix = "（資料可能過期）" if err else ""
+            self._handoff_action.setText(f"協作清單（待判讀 {ready}）…{suffix}")
+            self.tray.setToolTip(f"{APP_TITLE} v{__version__}｜可判讀 {ready} 筆{suffix}")
+        elif err:
+            self._handoff_action.setText("協作清單（斷線）…")
+            self.tray.setToolTip(f"{APP_TITLE} v{__version__}｜協作清單斷線")
+        else:
+            self._handoff_action.setText("協作清單（尚未匯入名單）…")
+            self.tray.setToolTip(f"{APP_TITLE} v{__version__}")
+
+    def _open_handoff_board(self) -> None:
+        from app.ui_handoff_board import HandoffBoardDialog
+
+        if self._handoff_board is None:
+            self._handoff_board = HandoffBoardDialog(self.window, poller=self._handoff_poller)
+        self._handoff_board.showNormal()
+        self._handoff_board.raise_()
+        self._handoff_board.activateWindow()
+
+    def _open_assistant_handoff(self) -> None:
+        from app.ui_assistant_handoff import AssistantHandoffWindow
+
+        if self._assistant_window is None:
+            self._assistant_window = AssistantHandoffWindow(self.window)
+        self._assistant_window.showNormal()
+        self._assistant_window.raise_()
+        self._assistant_window.activateWindow()
 
     def _refresh_priors(self):
         from bridge import prior_sync
@@ -756,6 +812,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="執行離線自我測試後結束")
     parser.add_argument("--self-test-out", default=None, help="將自我測試輸出寫入指定檔案")
     parser.add_argument("--prior-sync", action="store_true", help="僅開啟舊片同步")
+    parser.add_argument("--assistant-handoff", action="store_true", help="開啟獨立助理備稿視窗")
     parser.add_argument("--ris-row-attributes", default=None, metavar="PATH",
                         help="將 RIS 目前檢單的欄位名稱（不含內容）寫入指定檔案後結束")
     args = parser.parse_args(argv)
@@ -767,6 +824,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         from bridge import prior_window
         prior_window.main()
         return 0
+
+    if args.assistant_handoff:
+        from PySide6.QtWidgets import QApplication
+        from app.ui_assistant_handoff import AssistantHandoffWindow
+
+        qt_app = QApplication(sys.argv)
+        win = AssistantHandoffWindow()
+        win.show()
+        return qt_app.exec()
 
     if args.launch_ris:
         return launch_private_ris(args.launch_ris, args.ris_jnlp)

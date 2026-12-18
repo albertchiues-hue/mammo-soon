@@ -9,6 +9,7 @@ move to the next. Nothing reaches the shared folder from the import step.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from queue import Empty, Queue
 import threading
@@ -19,6 +20,7 @@ from . import prior_theme as theme
 from . import prior_batch as batch
 from . import prior_images
 from . import prior_review as review
+from . import handoff_store
 from . import prior_sync as sync
 from . import worklist_preview as preview
 from .preview_window import PreviewWindow
@@ -359,6 +361,12 @@ class ReviewWindow:
         def go():
             run = batch.execute(proc, people, progress.put)
             counts = review.save_batch(rows, people, run.outcomes, batch.why)
+            if self.folder:
+                try:
+                    cases = [sync.Case.identify(r.pid, r.acc, r.exam) for r in rows]
+                    handoff_store.publish_list(self.folder, date.today().isoformat(), cases)
+                except (OSError, ValueError):
+                    pass
             index = {pid: i for i, (pid, _) in enumerate(people)}
             results = [run.outcomes[index[r.pid]].sides(r) for r in rows
                        if run.outcomes[index[r.pid]].state]

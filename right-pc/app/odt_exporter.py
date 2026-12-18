@@ -309,6 +309,7 @@ def _fill_one_odt_xml(
     form_data: dict[str, Any],
     patient_info: dict[str, Any],
     assoc_item: int | None = None,
+    comparison: str = "",
 ) -> str:
     """Fill one ODT page's content.xml string."""
     xml = template_xml
@@ -426,7 +427,30 @@ def _fill_one_odt_xml(
         if "病歷號：" in xml:
             xml = xml.replace("病歷號：", "病歷號：" + _esc_xml(pat_id), 1)
 
+    # 10. The same comparison paragraph as the report text sent to RIS, below the form
+    if comparison.strip():
+        end = xml.rfind("</table:table>")
+        if end > 0:
+            end += len("</table:table>")
+            xml = xml[:end] + _comparison_paragraphs(comparison) + xml[end:]
+
     return xml
+
+
+def _comparison_paragraphs(comparison: str) -> str:
+    """ODT paragraphs for the report's comparison lines (without the '>' markers)."""
+    out = []
+    for raw in comparison.replace("\r\n", "\n").split("\n"):
+        body = raw.strip()
+        if body.startswith(">"):
+            body = body[1:]
+        indent = len(body) - len(body.lstrip(" "))
+        body = body.strip()
+        if not body:
+            continue
+        gap = f'<text:s text:c="{indent}"/>' if indent > 1 else ""
+        out.append(f'<text:p text:style-name="Standard">{gap}{_esc_xml(body)}</text:p>')
+    return "".join(out)
 
 
 def _extract_odt_body(content_xml: str) -> str:
@@ -444,8 +468,14 @@ def generate_odt_bytes(
     form_data: dict[str, Any],
     patient_info: dict[str, Any],
     template_path: Path | None = None,
+    comparison: str = "",
 ) -> bytes:
-    """Generate a single- or multi-page ODT document matching mammo.html output."""
+    """Generate a single- or multi-page ODT document matching mammo.html output.
+
+    `comparison` is the comparison paragraph taken from the final report text,
+    so the ODT and the text sent to RIS always agree. Reference notes for the
+    physician (OP site, history, masses, notes) are never passed here.
+    """
     tpl_path = template_path or resolve_template_path()
     tpl_bytes = tpl_path.read_bytes()
 
@@ -457,11 +487,11 @@ def generate_odt_bytes(
     page_xmls: list[str] = []
 
     for f in findings:
-        page_xmls.append(_fill_one_odt_xml(template_xml, f, form_data, patient_info, None))
+        page_xmls.append(_fill_one_odt_xml(template_xml, f, form_data, patient_info, None, comparison))
     for item_num in active_assoc:
-        page_xmls.append(_fill_one_odt_xml(template_xml, None, form_data, patient_info, item_num))
+        page_xmls.append(_fill_one_odt_xml(template_xml, None, form_data, patient_info, item_num, comparison))
     if not page_xmls:
-        page_xmls.append(_fill_one_odt_xml(template_xml, None, form_data, patient_info, None))
+        page_xmls.append(_fill_one_odt_xml(template_xml, None, form_data, patient_info, None, comparison))
 
     if len(page_xmls) == 1:
         final_xml = page_xmls[0]

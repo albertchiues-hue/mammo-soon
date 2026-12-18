@@ -1,5 +1,18 @@
-"""Read only the published assistant record for this exact examination."""
+"""Read only the published assistant record for this exact examination.
+
+With a published draft (handoff_store) the newest draft revision is read with
+the exact prior_sync revision it names; versions are never mixed. A legacy
+prior_sync version without a draft is shown as 已有舊片 and never as ready.
+
+The comparison is prefilled as editable rows, newest first: date and its own
+grade, blank when there is none. The reference fields (OP site, surgery,
+masses, mastectomy, note) are for the screen only and never part of `block`.
+"""
+from __future__ import annotations
+
+import re
 from dataclasses import dataclass
+
 from . import prior_sync as sync
 
 
@@ -10,23 +23,61 @@ class Lookup:
     reference: str = ""
     imaged_side: str = ""
     mastectomy: tuple[str, ...] = ()
+    case_key: str = ""          # the case this reply belongs to (late replies are compared)
+    draft_revision: int = 0     # 0: no published draft
+    prior_revision: int = 0
+    state: str = ""             # sync.STATES key of the prior result
+    rows: tuple[tuple[str, str], ...] = ()  # (YYYY/MM/DD, grade label or "")
+    ready: bool = False         # a complete published draft
+
+    @property
+    def token(self) -> tuple[str, int, int]:
+        return self.case_key, self.draft_revision, self.prior_revision
 
 
 NO_PRIOR_REASONS = {"first": "第一次篩檢", "none": "無法取得舊片", "failed": "無法獲知是否有舊片"}
 MAX_PRIORS = 3
+EXTERNAL_LABEL = "外院片"
+GRADE_LABEL = re.compile(r"BI-RADS category (0|1|2|3|4|4A|4B|4C|5|6)")
+
+
+def prior_label(prior: sync.Prior) -> str:
+    if prior.label == sync.EXTERNAL:
+        return EXTERNAL_LABEL
+    return f"BI-RADS category {prior.grade}" if prior.grade else ""
+
+
+def comparison_rows(result: sync.Result) -> tuple[tuple[str, str], ...]:
+    if result.state != "found":
+        return ()
+    newest = sorted(result.priors, key=lambda item: item.taken, reverse=True)[:MAX_PRIORS]
+    return tuple((p.taken.replace("-", "/"), prior_label(p)) for p in newest)
+
+
+def block_from_rows(state: str, rows) -> str:
+    """The comparison paragraph from (date, grade) rows; without rows, the checked reason."""
+    rows = list(rows)
+    if rows:
+        lines = ["> Comparison with previous study: Yes:"]
+        for taken, label in rows:
+            lines.append(">    " + taken + (" : " + label if label else ""))
+        return "\n".join(lines)
+    if state in NO_PRIOR_REASONS:
+        return "> Comparison with previous study: No " + NO_PRIOR_REASONS[state]
+    return ""
+
+
+def parse_row(taken: str, label: str) -> tuple[str, str]:
+    """Validate one edited row. Dates YYYY/MM/DD (or YYYY-MM-DD, YYYYMMDD)."""
+    day = sync.day(taken.strip().replace("/", "-"))
+    label = " ".join(label.split())
+    if label and label != EXTERNAL_LABEL and not GRADE_LABEL.fullmatch(label):
+        raise ValueError("分級請填 BI-RADS category 0–6（含 4A/4B/4C）、外院片或留空。")
+    return day.replace("-", "/"), label
 
 
 def comparison_block(result: sync.Result) -> str:
-    if result.state in NO_PRIOR_REASONS:
-        return "> Comparison with previous study: No " + NO_PRIOR_REASONS[result.state]
-    if result.state != "found":
-        return ""
-    lines = ["> Comparison with previous study: Yes:"]
-    newest = sorted(result.priors, key=lambda item: item.taken, reverse=True)[:MAX_PRIORS]
-    for prior in newest:
-        label = "外院片" if prior.label == sync.EXTERNAL else (f"BI-RADS category {prior.grade}" if prior.grade else "")
-        lines.append(">    " + prior.taken.replace("-", "/") + (" : " + label if label else ""))
-    return "\n".join(lines)
+    return block_from_rows(result.state, comparison_rows(result))
 
 
 def imaged_side(snapshot: sync.Snapshot) -> str:
@@ -43,7 +94,20 @@ def imaged_side(snapshot: sync.Snapshot) -> str:
     return ""
 
 
+def reference_text(result: sync.Result, notes=()) -> str:
+    parts = [
+        title + " " + "、".join(labels[v] for v in values)
+        for title, values, labels in (
+            ("腫塊", result.masses, sync.SITES), ("手術位置", result.sites, sync.SITES),
+            ("手術", result.surgery, sync.SIDES), ("全乳切除", result.mastectomy, sync.SIDES),
+        ) if values
+    ]
+    return "　".join([*parts, *notes])
+
+
 def lookup(pid, accession, exam):
+    from . import handoff_store as store
+
     try:
         case = sync.Case.identify(pid, accession, exam)
     except ValueError:
@@ -51,21 +115,49 @@ def lookup(pid, accession, exam):
     try:
         folder = sync.configured_folder()
         if not folder:
-            return Lookup("未設定舊片同步資料夾，請人工核對")
-        snapshot = sync.read(folder, case)
+            return Lookup("未設定舊片同步資料夾，請人工核對", case_key=case.key)
+        known = store.listing(folder)
+        published = store.read_draft(folder, case, known=known)
+        if published is not None:
+            snapshot, notes = published.prior, published.draft.reference.lines()
+        else:
+            snapshot, notes = sync.read(folder, case), ()
     except (ValueError, OSError):
-        return Lookup("無法核對助理資料，請人工核對舊片")
+        return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key)
     result = snapshot.result
     if not result:
-        return Lookup("尚無助理備稿，請人工核對舊片")
-    reference = "　".join(
-        title + " " + "、".join(labels[v] for v in values)
-        for title, values, labels in (
-            ("腫塊", result.masses, sync.SITES), ("手術位置", result.sites, sync.SITES),
-            ("手術", result.surgery, sync.SIDES), ("全乳切除", result.mastectomy, sync.SIDES),
-        ) if values
-    )
+        return Lookup("尚無助理備稿，請人工核對舊片", case_key=case.key)
     block = comparison_block(result)
-    message = ("已帶入助理備稿（舊片查詢失敗，請人工核對）" if result.state == "failed"
-               else "已帶入助理備稿" if block else "舊片查詢失敗，請人工核對")
-    return Lookup(message, block, reference, imaged_side(snapshot), result.mastectomy)
+    if published is not None:
+        message = f"已帶入助理備稿（第 {published.draft.revision} 版）"
+        if result.state == "failed":
+            message += "（舊片查詢失敗，請人工核對）"
+        if known.priors.get(case.key, 0) > snapshot.revision:
+            message += "；舊片資料另有未備稿的新版本，請人工核對"
+    elif result.state == "failed":
+        message = "已有舊片紀錄（舊片查詢失敗，請人工核對，助理尚未完成備稿）"
+    else:
+        message = "已有舊片（助理尚未完成備稿），已帶入舊片資料，請人工核對"
+    return Lookup(message, block, reference_text(result, notes), imaged_side(snapshot), result.mastectomy,
+                  case.key, published.draft.revision if published else 0, snapshot.revision,
+                  result.state, comparison_rows(result), published is not None)
+
+
+def decide(applied, result: Lookup, *, doctor_text: bool = False, server_report: bool = False) -> str:
+    """What to do with a lookup for the open case: "apply", "skip" or "ask".
+
+    The same published version is never applied twice. A newer version, or a
+    case where the physician already has text or a server report, is offered
+    for the physician to choose.
+    """
+    if not result.block:
+        return "apply" if applied is None else "skip"
+    if not result.case_key:
+        return "apply"
+    if applied == result.token:
+        return "skip"
+    if applied is not None and applied[0] == result.case_key:
+        return "ask"
+    if doctor_text or server_report:
+        return "ask"
+    return "apply"

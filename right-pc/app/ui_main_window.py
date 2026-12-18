@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
 
 from app import __version__
 from app.comparison_loader import ComparisonLoader
+from app import handoff_progress
+from app.ui_comparison import ComparisonDialog
 from app.config import (
     DEFAULT_HOSPITAL,
     DEFAULT_RADIOLOGIST,
@@ -51,7 +53,9 @@ from app.report_generator import (
     ASSOCIATED_ITEM5_DETAILS,
     ASSOCIATED_ITEM_LABELS,
     build_form_data,
+    comparison_from_report,
     generate_birads_report,
+    replace_comparison_in_report,
     report_header,
     COMPOSITIONS,
     validate_all_findings,
@@ -74,7 +78,7 @@ from app.ui_theme_color import (
     make_color_icon,
     repolish,
 )
-from bridge import mammo_ris_inject
+from bridge import mammo_ris_inject, prior_comparison
 from workstation.clipboard_win import get_clipboard_text, set_clipboard_text
 from workstation.serial_link import list_serial_ports, normalize_port_setting
 from workstation.schema import (
@@ -447,6 +451,12 @@ class RightPcMainWindow(QWidget):
         self.setWindowTitle(f"Mammo Soon Right-PC v{__version__}")
         self._build_ui()
         self._comparison = ""
+        self._comparison_state = "none"
+        self._comparison_rows: tuple[tuple[str, str], ...] = ()
+        self._applied_prior = None
+        self._server_report_loaded = False
+        self._current_prior_case: tuple[str, str, int] | None = None
+        self._handoff_recorder = handoff_progress.Recorder()
         self._imaged_side = ""
         self._mastectomy = ()
         self._prior_loading = False
@@ -845,10 +855,20 @@ class RightPcMainWindow(QWidget):
         hdr.addWidget(self._copy_text_btn)
         lay.addLayout(hdr)
 
+        prior_row = QHBoxLayout()
+        prior_row.setSpacing(8)
         self._prior_note = QLabel(card)
         self._prior_note.setWordWrap(True)
         self._prior_note.hide()
-        lay.addWidget(self._prior_note)
+        prior_row.addWidget(self._prior_note, 1)
+        self._edit_prior_btn = QPushButton("編輯比較段", card)
+        self._edit_prior_btn.setProperty("variant", "secondary")
+        self._edit_prior_btn.setProperty("size", "sm")
+        self._edit_prior_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._edit_prior_btn.setEnabled(False)
+        self._edit_prior_btn.clicked.connect(self._edit_comparison)
+        prior_row.addWidget(self._edit_prior_btn)
+        lay.addLayout(prior_row)
         protocol = QHBoxLayout()
         self._exam_side = QComboBox(card)
         for label, side in (("確認攝影側別", ""), ("雙側攝影", "B"), ("右側攝影", "R"), ("左側攝影", "L")):
@@ -1053,13 +1073,20 @@ class RightPcMainWindow(QWidget):
     def _invalidate_prior(self):
         self._prior_loader.cancel()
         self._prior_loading = False
+        self._prior_note.setText("")
         self._prior_note.hide()
+        self._edit_prior_btn.setEnabled(False)
         self._order_name = ""
         self._mastectomy = ()
         self._density.set_current("c")
         self._exam_side.setCurrentIndex(0)
         self._refresh_odt_route()
         self._comparison = ""
+        self._comparison_state = "none"
+        self._comparison_rows = ()
+        self._applied_prior = None
+        self._server_report_loaded = False
+        self._current_prior_case = None
         self._imaged_side = ""
         self._regenerate_report()
 
@@ -1080,18 +1107,69 @@ class RightPcMainWindow(QWidget):
                 return
         self._set_status("手動報告沒有密度欄，請核對報告。", "warning")
 
+    def _confirm_apply_prior(self, result) -> bool:
+        reply = QMessageBox.question(
+            self,
+            "套用助理備稿比較段",
+            f"偵測到既有報告內容、伺服器舊檔或新版助理備稿：\n{result.message}\n\n是否套用此比較段？（僅更新比較段，不改變本次分級）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _apply_comparison_to_editor(self) -> None:
+        if not self._report_manual_override:
+            self._regenerate_report()
+            return
+        updated = replace_comparison_in_report(self._report_edit.toPlainText(), self._comparison)
+        self._suppress_report_dirty = True
+        try:
+            self._report_edit.setPlainText(updated)
+        finally:
+            self._suppress_report_dirty = False
+
+    def _edit_comparison(self) -> None:
+        dlg = ComparisonDialog(self._comparison_state, self._comparison_rows, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._comparison_state = dlg.state
+            self._comparison_rows = dlg.rows
+            self._comparison = dlg.block()
+            self._apply_comparison_to_editor()
+
     def _apply_prior(self, result):
         self._prior_loading = False
-        message = result.message
-        if self._report_manual_override:
-            message = "保留現有報告，請確認比較段"
-        self._prior_note.setText("　".join(filter(None, [message, result.reference])))
+        self._edit_prior_btn.setEnabled(True)
+        # Screen-only reference (OP site, surgery, mass, note); never mixed into formal output.
+        ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
+        if result.ready and result.case_key:
+            exam_day = self._exam_date_field.text().strip()
+            if exam_day:
+                self._current_prior_case = (result.case_key, exam_day, result.draft_revision)
+                self._handoff_recorder.mark(*self._current_prior_case, "reading")
+        action = prior_comparison.decide(
+            self._applied_prior,
+            result,
+            doctor_text=self._report_manual_override,
+            server_report=self._server_report_loaded,
+        )
+        if action == "skip":
+            self._prior_note.setText("　".join(filter(None, [result.message, ref_line])))
+            self._prior_note.show()
+            return
+        if action == "ask" and not self._confirm_apply_prior(result):
+            self._prior_note.setText("　".join(filter(None, ["保留現有報告，請確認比較段", ref_line])))
+            self._prior_note.show()
+            return
+        self._prior_note.setText("　".join(filter(None, [result.message, ref_line])))
         self._prior_note.show()
         self._comparison = result.block
+        self._comparison_state = result.state
+        self._comparison_rows = tuple(result.rows)
+        self._applied_prior = result.token
         self._mastectomy = result.mastectomy
         self._imaged_side = result.imaged_side or self._exam_side.currentData()
         self._exam_side.setCurrentIndex(self._exam_side.findData(self._imaged_side))
-        self._regenerate_report()
+        self._apply_comparison_to_editor()
 
     def _regenerate_report(self) -> None:
         self._refresh_odt_route()
@@ -1389,6 +1467,7 @@ class RightPcMainWindow(QWidget):
             if not silent_404:
                 self._set_status(f"伺服器尚無 {acc}_{pid}.json 的舊檔。", "warning")
             return False
+        self._server_report_loaded = True
         self.restore_state(state)
         if cur.get("patientName"):
             self._name_field.setText(cur["patientName"])
@@ -1537,7 +1616,8 @@ class RightPcMainWindow(QWidget):
         findings = self.collect_all_findings()
         assoc = self.collect_assoc_data()
         form_data = build_form_data(findings, assoc, pinfo["birthDate"], pinfo["examDate"])
-        return generate_odt_bytes(findings, form_data, pinfo)
+        comp = comparison_from_report(self._report_edit.toPlainText())
+        return generate_odt_bytes(findings, form_data, pinfo, comparison=comp)
 
     def save_odt_as(self) -> Path | None:
         """Save generated ODT locally via file dialog without modifying server/stats."""
@@ -1631,7 +1711,8 @@ class RightPcMainWindow(QWidget):
         if send_odt:
             form_data = build_form_data(findings, assoc, pinfo["birthDate"], pinfo["examDate"])
             try:
-                odt_bytes = generate_odt_bytes(findings, form_data, pinfo)
+                comp = comparison_from_report(report_txt)
+                odt_bytes = generate_odt_bytes(findings, form_data, pinfo, comparison=comp)
             except Exception as exc:
                 self._set_status(f"產生 ODT 失敗：{exc}", "danger")
                 return False
@@ -1685,6 +1766,9 @@ class RightPcMainWindow(QWidget):
             ris_msg = f"非 {', '.join(RIS_ALLOWED_RADIOLOGISTS)} 醫師，略過 RIS 注入"
         else:
             ris_msg = "未勾選自動注入 RIS"
+
+        if self._current_prior_case and ((upload_res and upload_res.get("ok")) or ris_msg == "已注入 RIS Exam 欄"):
+            self._handoff_recorder.mark(*self._current_prior_case, "sent")
 
         if not send_odt:
             reason = ("無可疑病灶" if not findings else

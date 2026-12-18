@@ -1,0 +1,166 @@
+"""The collaboration state table, shared by the assistant and physician views.
+
+| event                                  | shown                    | bucket        |
+|----------------------------------------|--------------------------|---------------|
+| nothing published                      | 待備稿                   | 待備稿        |
+| only a legacy prior_sync version       | 已有舊片                 | 待備稿        |
+| draft published, no RIS receipt        | 已備妥／RIS 待人工暫存   | 已備妥待判讀  |
+| durable temp-save receipt              | RIS 已暫存               | 已備妥待判讀  |
+| known not executed                     | 暫存失敗                 | 需處理        |
+| timeout, moved on or no receipt        | 結果待確認               | 需處理        |
+| physician started                      | 判讀中                   | 判讀中        |
+| only uploaded or injected              | 已送入／待確認           | 判讀中        |
+| RIS reported formal completion         | 已完成                   | 已完成        |
+| physician marked it by hand            | 人工確認完成             | 已完成        |
+| records disagree or cannot be read     | 需核對                   | 需處理        |
+
+A terminal state is never rolled back: a newer draft after completion shows
+需核對 while the completion record stays.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import handoff_store as store
+from . import prior_sync as sync
+
+BUCKETS = ("待備稿", "已備妥待判讀", "判讀中", "已完成", "需處理")
+VIEWS = ("可判讀", "未完成", "全部")
+NOT_IMPORTED = "尚未匯入名單"
+
+PENDING = "待備稿"
+PRIOR_ONLY = "已有舊片"
+READY_MANUAL = "已備妥／RIS 待人工暫存"
+READY_AUTO = "已備妥／RIS 待暫存"
+SAVED = "RIS 已暫存"
+FAILED = "暫存失敗"
+UNKNOWN = "結果待確認"
+READING = "判讀中"
+SENT = "已送入／待確認"
+DONE = "已完成"
+DONE_MANUAL = "人工確認完成"
+CHECK = "需核對"
+
+BUCKET_OF = {
+    PENDING: "待備稿", PRIOR_ONLY: "待備稿",
+    READY_MANUAL: "已備妥待判讀", READY_AUTO: "已備妥待判讀", SAVED: "已備妥待判讀",
+    READING: "判讀中", SENT: "判讀中",
+    DONE: "已完成", DONE_MANUAL: "已完成",
+    FAILED: "需處理", UNKNOWN: "需處理", CHECK: "需處理",
+}
+
+
+@dataclass(frozen=True)
+class CaseState:
+    key: str
+    exam: str
+    seq: int
+    batch: int
+    state: str
+    draft_revision: int = 0
+    note: str = ""          # e.g. why it needs checking, or a draft/RIS difference
+    terminal: str = ""      # kept completion when CHECK is shown
+
+    @property
+    def bucket(self) -> str:
+        return BUCKET_OF[self.state]
+
+
+def classify(*, has_prior: bool, draft: int, receipts: list[store.Receipt],
+             progress: store.Progress | None, auto_stage: bool = False) -> tuple[str, str, str]:
+    """(state, note, kept terminal state) for one case."""
+    if progress is not None:
+        if progress.state in store.DONE:
+            terminal = DONE if progress.state == "done_ris" else DONE_MANUAL
+            if draft > progress.draft_revision:
+                return CHECK, f"完成後備稿更新為第 {draft} 版，請核對", terminal
+            if progress.draft_revision > draft:
+                return CHECK, "完成紀錄與備稿版本不同步，請核對", terminal
+            return terminal, "", ""
+        if progress.draft_revision > draft:
+            return CHECK, "醫師進度與備稿版本不同步，請核對", ""
+        note = f"判讀開始後備稿更新為第 {draft} 版" if draft > progress.draft_revision else ""
+        return (READING if progress.state == "reading" else SENT), note, ""
+    if not draft:
+        return (PRIOR_ONLY if has_prior else PENDING), "", ""
+    if any(r.draft_revision > draft for r in receipts):
+        return CHECK, "RIS 回執與備稿版本不同步，請核對", ""
+    mine = [r for r in receipts if r.draft_revision == draft]
+    older_saved = [r for r in receipts if r.draft_revision < draft and r.state == "saved"]
+    note = (f"RIS 暫存為第 {older_saved[-1].draft_revision} 版，備稿已更新，請人工處理"
+            if older_saved and not mine else "")
+    if mine:
+        last = mine[-1].state
+        if last == "saved":
+            return SAVED, "", ""
+        if last == "failed":
+            return FAILED, "確知未執行，核對後可單獨重試", ""
+        return UNKNOWN, "請回查原單，勿自動重試", ""
+    if older_saved:
+        return SAVED, note, ""
+    return (READY_AUTO if auto_stage else READY_MANUAL), "", ""
+
+
+def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,
+               known: store.Listing | None = None, auto_stage: bool = False) -> CaseState:
+    known = known or store.listing(folder)
+    seq, batch = (entry.seq, entry.batch) if entry else (0, 0)
+    try:
+        draft = known.revision("draft", case.key)
+        if draft:
+            store.read_draft(folder, case, draft)  # verify, never trust a name alone
+        progress = store.latest(folder, "read", case, known)
+        state, note, terminal = classify(
+            has_prior=case.key in known.priors, draft=draft,
+            receipts=store.receipts(folder, case, known), progress=progress, auto_stage=auto_stage)
+    except (OSError, ValueError):
+        return CaseState(case.key, case.exam, seq, batch, CHECK, 0, "協作檔無法讀取，請核對")
+    return CaseState(case.key, case.exam, seq, batch, state, draft, note, terminal)
+
+
+@dataclass(frozen=True)
+class Board:
+    day: str
+    imported: bool
+    cases: tuple[CaseState, ...]
+
+    def counts(self) -> dict[str, int]:
+        totals = dict.fromkeys(BUCKETS, 0)
+        for case in self.cases:
+            totals[case.bucket] += 1
+        return totals
+
+    def view(self, name: str) -> list[CaseState]:
+        if name == "全部":
+            chosen = list(self.cases)
+        elif name == "未完成":
+            chosen = [c for c in self.cases if c.bucket != "已完成"]
+        else:  # 可判讀: ready for the physician or already being read
+            chosen = [c for c in self.cases if c.bucket in ("已備妥待判讀", "判讀中")]
+        return sorted(chosen, key=lambda c: c.seq)
+
+    def ready_keys(self) -> frozenset[str]:
+        return frozenset(c.key for c in self.cases if c.bucket == "已備妥待判讀")
+
+
+def board(folder: Path, day: str, auto_stage: bool = False) -> Board:
+    """The day's list in import order; every confirmed order, drafted or not."""
+    known = store.listing(folder)
+    work = store.read_list(folder, day, known)
+    if work is None:
+        return Board(sync.day(day), False, ())
+    cases = tuple(case_state(folder, sync.Case(e.key, e.exam), e, known, auto_stage) for e in work.entries)
+    return Board(work.day, True, cases)
+
+
+def summary(counts: dict[str, int]) -> str:
+    return "　".join(f"{name} {counts.get(name, 0)}" for name in BUCKETS)
+
+
+def notification(previous: frozenset[str] | None, current: frozenset[str]) -> str:
+    """Tray text for newly ready cases. Counts only, never an identifier."""
+    if previous is None:
+        return ""
+    fresh = len(current - previous)
+    return f"新備妥 {fresh} 筆，可開始判讀。" if fresh else ""

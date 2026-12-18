@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from workstation.schema import FINDING_TYPE_LABELS, validate_finding
@@ -46,6 +47,46 @@ def report_header(order_name, side, comparison, density, mastectomy=()):
         lines.append(f"> S/p {removed} mastectomy, which is not included in the current study.")
     lines.append(f"> Breast composition categories: {density} - {COMPOSITIONS[density]}")
     return "\n".join(lines)
+
+
+def comparison_from_report(text: str) -> str:
+    """The comparison paragraph exactly as it stands in the final report text."""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("> Comparison"):
+            block = [line]
+            for follow in lines[i + 1:]:
+                if not re.match(r">\s{2,}\S", follow):
+                    break
+                block.append(follow)
+            return "\n".join(block)
+    return ""
+
+
+def replace_comparison_in_report(text: str, comparison: str) -> str:
+    """Replace or insert only the comparison block without touching findings or grading."""
+    if not (text or "").strip():
+        return text
+    lines = text.replace("\r\n", "\n").split("\n")
+    new_lines = comparison.strip().split("\n") if comparison.strip() else []
+    for i, line in enumerate(lines):
+        if line.startswith("> Comparison"):
+            end = i + 1
+            while end < len(lines) and re.match(r">\s{2,}\S", lines[end]):
+                end += 1
+            lines[i:end] = new_lines
+            return "\n".join(lines)
+    if not new_lines:
+        return text
+    for i, line in enumerate(lines):
+        if line.startswith("> Breast composition categories:"):
+            lines[i:i] = new_lines
+            return "\n".join(lines)
+    for i, line in enumerate(lines):
+        if line.startswith(">"):
+            lines[i:i] = new_lines
+            return "\n".join(lines)
+    return "\n".join(new_lines + lines)
 
 
 def screening_report(side: str, benign: str, comparison: str = "", *,

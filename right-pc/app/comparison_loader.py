@@ -1,34 +1,49 @@
-"""Keep NAS reads off the UI thread and discard late results."""
+"""Keep NAS reads off the UI thread and discard late results.
+
+A reply is applied only when it belongs to the newest load (its load number)
+and to the case that load asked for. Changing the case cancels at once.
+"""
 from threading import Thread
 from PySide6.QtCore import QObject, Signal, Qt
-from bridge.prior_comparison import lookup
+from bridge import prior_comparison
+from bridge import prior_sync as sync
 
 
 class ComparisonLoader(QObject):
-    finished = Signal(int, object)
+    finished = Signal(int, str, object)
 
-    def __init__(self, parent, apply):
+    def __init__(self, parent, apply, lookup=None):
         super().__init__(parent)
         self.apply = apply
+        self.lookup = lookup or (lambda *ids: prior_comparison.lookup(*ids))
         self.generation = 0
+        self.expected = ""
         self.finished.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
 
     def cancel(self):
         self.generation += 1
+        self.expected = ""
 
     def load(self, pid, acc, exam):
         self.cancel()
         generation = self.generation
+        try:
+            self.expected = expected = sync.Case.identify(pid, acc, exam).key
+        except ValueError:
+            self.expected = expected = ""
 
         def read():
-            result = lookup(pid, acc, exam)
+            result = self.lookup(pid, acc, exam)
             try:
-                self.finished.emit(generation, result)
+                self.finished.emit(generation, expected, result)
             except RuntimeError:  # Window closed while the share was offline.
                 pass
 
         Thread(target=read, daemon=True).start()
 
-    def _deliver(self, generation, result):
-        if generation == self.generation:
-            self.apply(result)
+    def _deliver(self, generation, expected, result):
+        if generation != self.generation or expected != self.expected:
+            return
+        if getattr(result, "case_key", "") not in ("", expected):
+            return  # a reply for another examination
+        self.apply(result)

@@ -3,12 +3,15 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
-    QPushButton, QVBoxLayout, QComboBox, QLineEdit, QInputDialog,
+    QPushButton, QVBoxLayout, QComboBox, QLineEdit,
 )
 
 from app.ui_theme_color import apply_color_palette, build_color_qss, repolish, density_selector
 from app.report_generator import IMAGED_BREASTS, screening_report
 from app.comparison_loader import ComparisonLoader
+from app import handoff_progress
+from app.ui_comparison import ComparisonDialog
+from bridge import prior_comparison
 from workstation.clipboard_win import set_clipboard_text
 
 
@@ -111,14 +114,22 @@ class BenignDialog(QDialog):
 
 
 class ScreeningDialog(BenignDialog):
-    def __init__(self, theme, case_label, submit, order_name=""):
+    def __init__(self, theme, case_label, submit, order_name="", exam_date=""):
         super().__init__(theme)
         self.submit = submit
         self.order_name = order_name
+        self.exam_date = exam_date
         self.mastectomy = ()
+        self.comparison = None
+        self.comparison_state = "none"
+        self.comparison_rows = ()
+        self.comparison_edited = False
+        self.applied_prior = None
+        self.current_prior_case = None
+        self._handoff_recorder = handoff_progress.Recorder()
         self.setWindowTitle("Mammo Soon · BI-RADS 1 / 2")
         self.title.setText("乳攝報告　BI-RADS 1 / 2")
-        self.resize(780, 710)
+        self.resize(780, 740)
         layout = self.layout()
         header = QHBoxLayout()
         case = QVBoxLayout()
@@ -136,14 +147,17 @@ class ScreeningDialog(BenignDialog):
         self.prior_status = QLabel("正在讀取助理備稿…")
         self.prior_status.setWordWrap(True)
         status.addWidget(self.prior_status, 1)
-        self.comparison = None
-        self.edit_prior = QPushButton("編輯 Comparison")
+        self.edit_prior = QPushButton("編輯比較段")
         self.edit_prior.setProperty("variant", "link")
         self.edit_prior.setAutoDefault(False)
         self.edit_prior.setEnabled(False)
         self.edit_prior.clicked.connect(self.edit_comparison)
         status.addWidget(self.edit_prior)
         layout.insertLayout(2, status)
+        self.prior_reference = QLabel("")
+        self.prior_reference.setWordWrap(True)
+        self.prior_reference.hide()
+        layout.insertWidget(3, self.prior_reference)
         density_row = QHBoxLayout()
         density_row.addWidget(QLabel("乳房密度"))
         self.density = density_selector(self)
@@ -152,7 +166,7 @@ class ScreeningDialog(BenignDialog):
         density_row.addStretch()
         layout.removeWidget(self.hint)
         density_row.addWidget(self.hint)
-        layout.insertLayout(3, density_row)
+        layout.insertLayout(4, density_row)
         self.loader = ComparisonLoader(self, self.apply_prior)
         self.finished.connect(self.loader.cancel)
         self.extra = QLineEdit()
@@ -168,21 +182,55 @@ class ScreeningDialog(BenignDialog):
         self.copy_button.setText("確認寫入 RIS  Enter")
         self.refresh_preview()
 
+    def _confirm_apply_prior(self, result) -> bool:
+        reply = QMessageBox.question(
+            self,
+            "套用助理備稿比較段",
+            f"偵測到助理備稿更新或已有醫師編輯內容：\n{result.message}\n\n是否套用新版比較段？（不影響本次良性項目與分級）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def apply_prior(self, result):
+        self.preview.setPlaceholderText("請確認本次攝影側別及良性發現。")
+        self.edit_prior.setEnabled(True)
+        # Reference info (OP site / surgery / mass / note) stays strictly on-screen.
+        ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
+        if ref_line:
+            self.prior_reference.setText(ref_line)
+            self.prior_reference.show()
+        else:
+            self.prior_reference.setText("")
+            self.prior_reference.hide()
+        if result.ready and result.case_key and self.exam_date:
+            self.current_prior_case = (result.case_key, self.exam_date, result.draft_revision)
+            self._handoff_recorder.mark(*self.current_prior_case, "reading")
+        has_doctor_text = bool(self.comparison_edited or self.extra.text().strip() or self.phrases())
+        action = prior_comparison.decide(self.applied_prior, result, doctor_text=has_doctor_text)
+        if action == "skip":
+            self.prior_status.setText("　".join(filter(None, [result.message, ref_line])))
+            return
+        if action == "ask" and not self._confirm_apply_prior(result):
+            self.prior_status.setText("　".join(filter(None, ["保留現有內容，請確認比較段", ref_line])))
+            return
         self.mastectomy = result.mastectomy
         if result.imaged_side and not self.side.currentData():
             self.side.setCurrentIndex(self.side.findData(result.imaged_side))
-        self.preview.setPlaceholderText("請確認本次攝影側別及良性發現。")
-        self.prior_status.setText("　".join(filter(None, [result.message, result.reference])))
+        self.prior_status.setText("　".join(filter(None, [result.message, ref_line])))
         self.comparison = result.block
-        self.edit_prior.setEnabled(True)
+        self.comparison_state = result.state
+        self.comparison_rows = tuple(result.rows)
+        self.applied_prior = result.token
         self.refresh_preview()
 
     def edit_comparison(self):
-        text, accepted = QInputDialog.getMultiLineText(
-            self, "編輯 Comparison", "Comparison", self.comparison or "")
-        if accepted:
-            self.comparison = text
+        dlg = ComparisonDialog(self.comparison_state, self.comparison_rows, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.comparison_state = dlg.state
+            self.comparison_rows = dlg.rows
+            self.comparison = dlg.block()
+            self.comparison_edited = True
             self.refresh_preview()
 
     def refresh_preview(self):
