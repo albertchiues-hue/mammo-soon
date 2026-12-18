@@ -705,14 +705,14 @@ class RightPcController:
         if not getattr(sys, "frozen", False):
             self._QMessageBox.information(self.window, APP_TITLE, "請由安裝後的 MammoSoonRight.exe 建立捷徑。")
             return
-        made = ris_private_jre.create_launchers(sys.executable, _settings_dir())
+        made, reason = ris_private_jre.create_detected_launchers(sys.executable, _settings_dir())
         old = [p for p in ris_private_jre.read_launchers(_settings_dir()) if p not in made]
         ris_private_jre.write_launchers(_settings_dir(), old + made)
         if made:
             names = "、".join(os.path.splitext(os.path.basename(p))[0] for p in made)
             msg = f"已在桌面建立：{names}\n請用這個捷徑開啟 RIS，不要同時開原捷徑。"
         else:
-            msg = "找不到可用的 RIS 捷徑（Java Web Start @快取）。請先用原捷徑開啟一次 RIS 再試。"
+            msg = "未建立 RIS 捷徑。" + reason
         self._QMessageBox.information(self.window, APP_TITLE, msg)
 
     def quit(self) -> None:

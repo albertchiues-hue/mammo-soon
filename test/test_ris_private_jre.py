@@ -174,6 +174,62 @@ def test_parse_descriptor_refuses_cache_entry_from_another_host(tmp_path: Path, 
         priv.parse_descriptor("x.lnk", str(ws / "javaws.exe"), f"@{ind}", appdata=str(appdata))
 
 
+@pytest.fixture
+def shortcut_env(tmp_path, monkeypatch):
+    profile = tmp_path / "User Profile"
+    base = profile / "AppData"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("APPDATA", str(base / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(base / "Local"))
+    monkeypatch.setattr(priv, "JAVA_ROOT", str(tmp_path / "Java"))
+    ws = _make_webstart(tmp_path / "Java", "j2re1.4.2_19")
+    rows = []
+    monkeypatch.setattr(priv, "read_shortcuts", lambda paths: rows)
+    return base, str(ws / "javaws.exe"), rows
+
+
+@pytest.mark.parametrize("folder", ["Roaming", "LocalLow", "Local"])
+def test_scan_and_launch_use_original_cache(shortcut_env, folder, monkeypatch):
+    base, exe, rows = shortcut_env
+    ind = _make_cache(base / folder, RIS_TEST_JNLP)
+    rows.append(("PohaiRisTest.lnk", exe, f'"@{ind}"'))
+    descs, reason = priv.scan_shortcuts(["desktop"])
+    assert reason == ""
+    assert descs == [priv.descriptor_from_shortcut(rows[0][0])]
+    assert Path(descs[0].jnlp_path).is_relative_to(base / folder)
+    monkeypatch.setattr(priv, "create_launchers", lambda *args: [])
+    assert "桌面寫入" in priv.create_detected_launchers("app", "work")[1]
+
+
+def test_reject_cross_cache_and_other_user(shortcut_env, tmp_path):
+    base, exe, rows = shortcut_env
+    ind = _make_cache(base / "LocalLow", RIS_TEST_JNLP)
+    other = _make_cache(base / "Roaming", RIS_TEST_JNLP)
+    ind.write_bytes(other.read_bytes())
+    rows.extend([("Java.lnk", exe, ""), ("PohaiRisTest.lnk", exe, f'"@{ind}"')])
+    descs, reason = priv.scan_shortcuts(["desktop"])
+    assert not descs and "同一個" in reason and "PohaiRisTest" in reason
+    outside = _make_cache(tmp_path / "Other" / "AppData" / "LocalLow", RIS_TEST_JNLP)
+    with pytest.raises(priv.PrivateRisError, match="本帳號"):
+        priv.parse_descriptor("RIS.lnk", exe, f"@{outside}")
+
+
+def test_shortcut_diagnostics(shortcut_env, monkeypatch):
+    base, exe, rows = shortcut_env
+    assert "開始功能表" in priv.scan_shortcuts(["desktop"])[1]
+    ind = _make_cache(base / "LocalLow", RIS_TEST_JNLP)
+    rows.append(("PohaiRisTest.lnk", exe, f"@{ind}"))
+    ind.unlink()
+    assert "快取" in priv.create_detected_launchers("app", "work")[1]
+
+    def fail(paths):
+        raise priv.PrivateRisError("PowerShell 無法讀取捷徑")
+
+    monkeypatch.setattr(priv, "read_shortcuts", fail)
+    assert "PowerShell" in priv.scan_shortcuts(["desktop"])[1]
+
+
 def test_webstart_is_selected_per_shortcut(tmp_path: Path, monkeypatch) -> None:
     java = tmp_path / "java"
     monkeypatch.setattr(priv, "JAVA_ROOT", str(java))

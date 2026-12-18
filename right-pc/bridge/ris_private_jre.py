@@ -87,9 +87,24 @@ def deployment_dir(root: Optional[str] = None) -> str:
     return os.path.join(root or private_root(), "Deployment")
 
 
-def _webstart_cache(appdata: Optional[str] = None) -> str:
-    appdata = appdata or os.environ.get("APPDATA") or ""
-    return os.path.join(appdata, "Sun", "Java", "Deployment", "javaws", "cache")
+def _cache_for_reference(ref: str, appdata: Optional[str]) -> str:
+    """Choose the original shortcut's cache, never search another cache by filename."""
+    if appdata is not None:
+        bases = [appdata]
+    else:
+        profile = os.path.join(os.path.expanduser("~"), "AppData")
+        bases = [os.environ.get("APPDATA") or os.path.join(profile, "Roaming"),
+                 os.path.join(profile, "LocalLow"),
+                 os.environ.get("LOCALAPPDATA") or os.path.join(profile, "Local")]
+    for base in bases:
+        if not os.path.isabs(base):
+            continue
+        root = os.path.realpath(base)
+        cache = os.path.realpath(os.path.join(root, "Sun", "Java", "Deployment", "javaws", "cache"))
+        if (_inside(cache, root) and _same(os.path.dirname(ref), os.path.join(cache, "indirect"))
+                and ref.lower().endswith(".ind")):
+            return cache
+    raise PrivateRisError("捷徑的 .ind 不在本帳號的 Roaming、LocalLow 或 Local Web Start 快取。")
 
 
 def _same(a: str, b: str) -> bool:
@@ -168,9 +183,10 @@ def read_shortcuts(paths: Sequence[str]) -> List[Tuple[str, str, str]]:
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _LIST_SHORTCUTS_PS],
             capture_output=True, env=env, timeout=30, creationflags=_NO_WINDOW,
         )
-        data = json.loads(res.stdout.decode("utf-8", "replace").strip() or "[]")
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return []
+        res.check_returncode()
+        data = json.loads(res.stdout.decode("utf-8", "replace").strip())
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise PrivateRisError("PowerShell 無法讀取捷徑，請確認執行權限。") from exc
     if isinstance(data, dict):
         data = [data]
     out: List[Tuple[str, str, str]] = []
@@ -305,19 +321,21 @@ def parse_descriptor(
     arg = arguments.strip().strip('"').strip()
     if not arg.startswith("@"):
         raise PrivateRisError("RIS 捷徑沒有 Web Start 快取參照。")
-    cache = os.path.realpath(_webstart_cache(appdata))
     ref = os.path.realpath(arg[1:])
-    if not _same(os.path.dirname(ref), os.path.join(cache, "indirect")) or not ref.lower().endswith(".ind"):
-        raise PrivateRisError("RIS 捷徑的快取參照不在本人的 Web Start 快取。")
+    cache = _cache_for_reference(ref, appdata)
     try:
         with open(ref, "r", encoding="mbcs" if sys.platform == "win32" else "utf-8") as f:
             src = os.path.realpath(f.read().strip())
+        if not _inside(src, cache) or not src.lower().endswith(".jnlp"):
+            raise PrivateRisError("捷徑指向的 JNLP 不在同一個 Web Start 快取內。")
         with open(src, "rb") as f:
             data = f.read()
+    except PermissionError as exc:
+        raise PrivateRisError("沒有權限讀取 RIS 快取，請使用平常開啟 RIS 的帳號。") from exc
+    except ValueError as exc:
+        raise PrivateRisError("無法解析 RIS 快取的 .ind 路徑。") from exc
     except OSError as exc:
         raise PrivateRisError("找不到 RIS 捷徑指向的 Web Start 快取，請先用原捷徑開啟一次 RIS。") from exc
-    if not _inside(src, cache) or not src.lower().endswith(".jnlp"):
-        raise PrivateRisError("RIS 捷徑指向 Web Start 快取以外的檔案，已停止。")
     info = parse_jnlp(data)
     rel = os.path.relpath(src, cache).split(os.sep)
     expected = [info["scheme"], "D" + info["host"], "P" + info["port"]]
@@ -345,18 +363,36 @@ def descriptor_from_shortcut(shortcut: str, appdata: Optional[str] = None) -> De
 
 def find_descriptors(paths: Optional[Sequence[str]] = None, appdata: Optional[str] = None) -> List[Descriptor]:
     """Every RIS shortcut on the desktops and Start Menu that passes validation."""
+    return scan_shortcuts(paths, appdata)[0]
+
+
+def scan_shortcuts(paths: Optional[Sequence[str]] = None,
+                   appdata: Optional[str] = None) -> Tuple[List[Descriptor], str]:
+    """Report the most relevant rejection when no usable RIS shortcut was found."""
     out: List[Descriptor] = []
     seen = set()
-    for path, target, args in read_shortcuts(list(paths) if paths is not None else _shortcut_search_paths()):
+    try:
+        rows = read_shortcuts(list(paths) if paths is not None else _shortcut_search_paths())
+    except PrivateRisError as exc:
+        return [], str(exc)
+    reason = "桌面與開始功能表中找不到 Java Web Start 捷徑。"
+    priority = -1
+    for path, target, args in rows:
         try:
             desc = parse_descriptor(path, target, args, appdata=appdata)
-        except PrivateRisError:
+        except PrivateRisError as exc:
+            name = os.path.basename(path)
+            # Prefer PohaiRisTest over CRIS or a generic Web Start control panel.
+            rank = 2 if re.search(r"(?<!c)ris", name, re.I) else int("@" in args)
+            if rank > priority:
+                reason = f"{name}：{exc}"
+                priority = rank
             continue
         key = (os.path.normcase(desc.jnlp_path), os.path.basename(path).lower())
         if key not in seen:
             seen.add(key)
             out.append(desc)
-    return out
+    return out, "" if out else reason
 
 
 # ---------------------------------------------------------------------------
@@ -659,6 +695,14 @@ def create_launchers(app_exe: str, work_dir: str, descriptors: Optional[Sequence
             continue
         made.append(lnk)
     return made
+
+
+def create_detected_launchers(app_exe: str, work_dir: str) -> Tuple[List[str], str]:
+    descs, reason = scan_shortcuts()
+    if not descs:
+        return [], reason
+    made = create_launchers(app_exe, work_dir, descs)
+    return made, "" if made else "已辨識 RIS，但無法建立桌面捷徑，請確認桌面寫入權限。"
 
 
 def write_launchers(settings_dir: str, launchers: Sequence[str]) -> None:

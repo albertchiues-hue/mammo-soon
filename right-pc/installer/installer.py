@@ -40,7 +40,7 @@ from bridge import ris_bridge_setup, ris_private_jre
 
 
 APP_NAME = "Mammo Soon Right-PC"
-APP_VERSION = "1.4.17"
+APP_VERSION = "1.4.18"
 EXE_NAME = "MammoSoonRight.exe"
 RUN_VALUE_NAME = "MammoSoonRight"
 LEGACY_RUN_VALUE_NAME = "MammoSoonRisBridge"
@@ -464,6 +464,7 @@ def perform_install(
 
     ris_bridge_status = "skipped"
     launchers: List[str] = []
+    launcher_error = ""
     use_private = install_jre_bridge and private_jre
     if install_jre_bridge:
         ris_bridge_status = install_ris_bridge(
@@ -472,7 +473,7 @@ def perform_install(
     if register_system:
         ris_private_jre.remove_launchers(install_dir)
         if use_private:
-            launchers = ris_private_jre.create_launchers(exe_dst, install_dir)
+            launchers, launcher_error = ris_private_jre.create_detected_launchers(exe_dst, install_dir)
             ris_private_jre.write_launchers(install_dir, launchers)
             _write_install_manifest(install_dir, [ris_private_jre.LAUNCHERS_FILE])
 
@@ -490,6 +491,7 @@ def perform_install(
         "ris_bridge": ris_bridge_status,
         "private_jre": use_private,
         "ris_launchers": launchers,
+        "ris_launcher_error": launcher_error,
     }
 
 
@@ -718,12 +720,12 @@ class InstallerApp:
 
     def _jre_summary_line(self) -> Tuple[str, str]:
         if self.private_var.get():
-            descs = ris_private_jre.find_descriptors()
+            descs, reason = ris_private_jre.scan_shortcuts()
             names = "、".join(os.path.basename(d.shortcut) for d in descs)
             if not os.path.isdir(ris_private_jre.SOURCE_JRE):
                 return f"未偵測到 Java 1.4.2_19 ({ris_private_jre.SOURCE_JRE})，無法建立私人 JRE", THEME["warn"]
             if not descs:
-                return "找不到可用的 RIS 捷徑（javaws @快取），將只準備私人 JRE、不建立 RIS 捷徑", THEME["warn"]
+                return f"將只準備私人 JRE，不建立 RIS 捷徑。{reason}", THEME["warn"]
             return f"私人 JRE（免系統管理員）· 將為 {names} 建立「（Mammo Soon）」桌面捷徑", THEME["accent"]
         jre_dirs = ris_bridge_setup.detect_jre_dirs()
         target = jre_dirs[0]
@@ -904,7 +906,7 @@ class InstallerApp:
                 ris_msg += "\n請改用桌面捷徑開啟 RIS：" + "、".join(launchers) + "（原捷徑仍可使用，但不會載入 Mammo 外掛；兩者不可同時開啟）"
             else:
                 ris_ok = False
-                ris_msg += "\n找不到可用的 RIS 捷徑，未建立「（Mammo Soon）」捷徑；請先用原捷徑開啟一次 RIS 後重新安裝。"
+                ris_msg += "\n未建立「（Mammo Soon）」捷徑。" + str(res.get("ris_launcher_error") or "")
         tk.Label(
             self.outer,
             text=ris_msg,
