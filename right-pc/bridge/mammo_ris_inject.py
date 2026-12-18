@@ -738,9 +738,11 @@ def inject_mammo_report(
     existing_text = str(state.get("reportText") or state.get("text") or "")
     existing_hash = report_text_hash(existing_text)
     actual_acc = str(state.get("accessionNo") or "").strip()
-    # A confirmed retry must still target the exam and contents the user approved
-    write_acc = (expected_accession or "").strip() or actual_acc
-    if expected_accession and actual_acc and expected_accession.strip().upper() != actual_acc.upper():
+    # Only the initial check may use a PACS accession. Pin writes and retries to RIS.
+    write_acc = actual_acc or (expected_accession or "").strip()
+    if expected_accession and actual_acc and expected_accession.strip().upper() != actual_acc.upper() and (
+        expected_existing_hash is not None or not same_accession(expected_accession.upper(), actual_acc.upper())
+    ):
         return _fail(
             "ACCESSION_MISMATCH",
             {"actualPatientId": actual_pid, "actualAccession": actual_acc},

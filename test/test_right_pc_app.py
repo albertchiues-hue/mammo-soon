@@ -86,7 +86,7 @@ def test_birads_report_parity_all_types_and_assoc() -> None:
     assert report_mass == "\n".join(
         [
             "> Right breast: A 1.2 cm, oval, spiculated, high density mass in the upper outer quadrant and upper inner quadrant, at the middle third, approximately 4.5 cm from the nipple.",
-            "> Left breast: No abnormal mass, suspicious microcalcifications or architectural distortion are found.",
+            "> Left breast: No suspicious mass lesion, microcalcification, architectural distortion are found.",
             "> No enlarged lymph nodes are found in the bilateral axilla.",
             "",
             "> ASSESSMENT: BI-RADS 0 - Incomplete.",
@@ -135,7 +135,8 @@ def test_birads_report_parity_all_types_and_assoc() -> None:
     assert "> Other findings: Dense parenchyma." in multi
     # Bilateral findings -> no contralateral negative line; item6 enabled -> no negative LN line
     assert "No enlarged lymph nodes" not in multi
-    assert "No abnormal mass, suspicious microcalcifications" not in multi
+    assert "No suspicious mass lesion, microcalcification" not in multi
+    assert "> Right breast: No suspicious mass lesion, microcalcification, architectural distortion are found." in generate_birads_report([calc], {})
     assert "Ultrasound of the left axilla" in multi
 
     # Associated-only case -> bilateral no-finding statement included
@@ -710,7 +711,7 @@ def test_assistant_mastectomy_all_reports(tmp_path, monkeypatch, removed, expect
     report = generate_birads_report([dict(type="arch", side="Lt" if expected == "L" else "Rt")],
                                     {}, imaged_side=result.imaged_side)
     assert "BI-RADS 0" in report
-    assert ("No abnormal mass," in report) == (expected == "B")
+    assert ("No suspicious mass lesion," in report) == (expected == "B")
     dlg.close()
     app.processEvents()
 

@@ -343,8 +343,8 @@ def generate_birads_report(
         if only_side in ("Rt", "Lt"):
             contra = "Left" if only_side == "Rt" else "Right"
             lines.append(
-                f"> {contra} breast: No abnormal mass, suspicious microcalcifications "
-                "or architectural distortion are found."
+                f"> {contra} breast: No suspicious mass lesion, microcalcification, "
+                "architectural distortion are found."
             )
 
     if not item6_enabled:

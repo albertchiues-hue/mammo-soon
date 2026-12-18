@@ -491,6 +491,18 @@ def _fake_agent(existing: str, accession: str = "EX123"):
     return calls, fake_request
 
 
+@pytest.mark.parametrize("ris_acc", ["EX123", "EX123001"])
+def test_inject_pins_visible_accession(monkeypatch, ris_acc):
+    calls, fake = _fake_agent("", accession=ris_acc)
+    monkeypatch.setattr(mammo_ris_inject, "_request", fake)
+    inject = mammo_ris_inject.inject_mammo_report
+    retry = inject("> New", "291880", mode="replace_all", expected_accession=ris_acc + "001",
+                   expected_existing_hash=mammo_ris_inject.report_text_hash(""))
+    assert retry.error == "ACCESSION_MISMATCH"
+    assert inject("> New", "291880", mode="replace_all", expected_accession=ris_acc + "001").ok
+    assert [p["expectedAccession"] for c, p in calls if c == "insert_text"] == [ris_acc]
+
+
 def test_inject_sends_compare_and_swap_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     existing = "Custom text typed by the doctor"
     calls, fake = _fake_agent(existing)
