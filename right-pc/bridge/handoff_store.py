@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -449,6 +450,33 @@ def merge_list(base: WorkList | None, day: str, cases: list[sync.Case]) -> WorkL
     if fresh:
         batches += 1
     return WorkList(day, (base.revision if base else 0) + 1, tuple(entries + fresh), batches)
+
+
+LIST_PUBLISH_FAILED = (
+    "當日名單索引寫入 NAS 共用資料夾失敗，醫師端協作清單可能看不到今天匯入的名單。"
+    "PACS 查詢結果已保存在本機，逐筆核對不受影響。"
+    "請確認共用資料夾可寫入後，重新匯入名單。"
+)
+
+
+def publish_day_list(folder: Path | None, rows, day: str) -> str:
+    """Publish the day's index right after the PACS batch query.
+
+    Returns "" on success, or when no shared folder is configured. On failure
+    the error is logged and a Traditional Chinese warning for the assistant is
+    returned instead of being swallowed, so the window can show it.
+    """
+    if not folder:
+        return ""
+    try:
+        cases = [sync.Case.identify(r.pid, r.acc, r.exam) for r in rows]
+        publish_list(Path(folder), day, cases)
+    except Exception as exc:  # never let the index break the PACS review result
+        logging.getLogger(__name__).warning(
+            "daily list index (ms-list) publish failed: %s", exc, exc_info=True)
+        detail = str(exc).strip()
+        return LIST_PUBLISH_FAILED + (f"\n原因：{detail}" if detail else "")
+    return ""
 
 
 def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int = 3) -> WorkList:

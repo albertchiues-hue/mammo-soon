@@ -744,3 +744,119 @@ def test_patient_or_accession_switch_still_clears_and_reloads_draft(tmp_path, mo
     win._pid_field.setText("0011111")
     assert win._comparison == "" and win._applied_prior is None
     win.close()
+
+
+# 當日名單索引 (ms-list) 仍在 PACS 批次查詢後發布；寫入失敗必須提醒助理，不再靜默略過。
+def _day_rows():
+    from bridge import prior_batch as batch
+    return [batch.Row("0012345", "MG-A1", "20261219"), batch.Row("0012346", "MG-A2", "20261219")]
+
+
+def test_day_list_publish_success_and_no_folder(tmp_path):
+    from datetime import date
+    rows = _day_rows()
+    day = date.today().isoformat()
+    assert store.publish_day_list(None, rows, day) == ""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    assert store.publish_day_list(shared, rows, day) == ""
+    wl = store.read_list(shared, day)
+    assert wl is not None and len(wl.entries) == 2
+    # Publishing the same list again is a no-op success.
+    assert store.publish_day_list(shared, rows, day) == ""
+
+
+def test_day_list_publish_failure_returns_warning_and_logs(tmp_path, monkeypatch, caplog):
+    import logging
+    from datetime import date
+    rows = _day_rows()
+    day = date.today().isoformat()
+    blocked = tmp_path / "not-a-folder"
+    blocked.write_text("x")  # a file where the shared folder should be -> OSError
+    with caplog.at_level(logging.WARNING, logger=store.__name__):
+        warning = store.publish_day_list(blocked, rows, day)
+    assert warning.startswith(store.LIST_PUBLISH_FAILED)
+    assert "當日名單索引寫入 NAS 共用資料夾失敗" in warning
+    assert "原因：" in warning
+    assert any("ms-list" in rec.getMessage() for rec in caplog.records)
+
+    def boom(*a, **k):
+        raise store.Conflict("名單索引同時被更新，請重新整理後再匯入。")
+
+    monkeypatch.setattr(store, "publish_list", boom)
+    warning = store.publish_day_list(tmp_path, rows, day)
+    assert "同時被更新" in warning
+
+    bad = [type("R", (), {"pid": "x", "acc": "y", "exam": "z"})()]
+    monkeypatch.undo()
+    assert store.publish_day_list(tmp_path, bad, day).startswith(store.LIST_PUBLISH_FAILED)
+
+
+def _drive_batch(tmp_path, monkeypatch, nas):
+    """Run ReviewWindow.ready through the real Busy worker with PACS stubbed."""
+    import time
+    pytest.importorskip("tkinter")
+    from bridge import prior_batch as batch
+    from bridge import prior_review_window as ui
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    rows = _day_rows()
+    people = batch.patients(rows)
+    monkeypatch.setattr(ui.messagebox, "askokcancel", lambda *a, **k: True)
+    warnings = []
+    monkeypatch.setattr(ui.messagebox, "showwarning",
+                        lambda title, msg, **k: warnings.append((title, msg)))
+    monkeypatch.setattr(batch, "execute",
+                        lambda proc, ppl, progress=None: batch.Run([batch.Outcome(state="none") for _ in ppl]))
+    monkeypatch.setattr(review, "save_batch",
+                        lambda *a, **k: {"found": 0, "none": len(rows), "failed": 0, "errors": 0})
+    class InlineBusy:
+        """Run the batch inline: Tk's after() polling is not exercised here."""
+        active = False
+
+        def run(self, fn, done, fail, failure="", progress=None):
+            try:
+                value = fn()
+            except Exception as exc:  # pragma: no cover - surfaces as test failure
+                return fail(str(exc) or failure)
+            done(value)
+
+    root = ui.tk.Tk()
+    root.withdraw()
+    try:
+        win = ui.ReviewWindow(ui.tk.Toplevel(root), lambda: nas)
+        win.busy = InlineBusy()
+        win.folder = nas
+        win.ready((rows, people, (None, "")))
+        root.update()
+        status_text = win.import_status.get()
+        win.win.destroy()
+    finally:
+        root.destroy()
+    return warnings, status_text
+
+
+def test_review_window_warns_when_day_list_publish_fails(tmp_path, monkeypatch):
+    from datetime import date
+    blocked = tmp_path / "nas-file"
+    blocked.write_text("x")
+    warnings, status_text = _drive_batch(tmp_path, monkeypatch, blocked)
+    assert len(warnings) == 1
+    title, msg = warnings[0]
+    assert title == "請核對匯入結果"
+    assert "當日名單索引寫入 NAS 共用資料夾失敗" in msg
+    assert "本次匯入" in msg
+    assert "當日名單索引寫入 NAS 共用資料夾失敗" in status_text
+    assert date.today()  # index day is today; nothing was written
+
+
+def test_review_window_publishes_day_list_quietly_on_success(tmp_path, monkeypatch):
+    from datetime import date
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    warnings, status_text = _drive_batch(tmp_path, monkeypatch, nas)
+    assert warnings == []
+    assert "當日名單索引" not in status_text
+    assert "本次匯入" in status_text
+    wl = store.read_list(nas, date.today().isoformat())
+    assert wl is not None and len(wl.entries) == 2
