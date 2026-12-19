@@ -462,7 +462,10 @@ class RightPcMainWindow(QWidget):
         self._prior_loading = False
         self._order_name = ""
         self._prior_loader = ComparisonLoader(self, self._apply_prior)
-        for field in (self._pid_field, self._acc_field, self._exam_date_field):
+        # The draft belongs to the patient and accession. The exam date is not part of
+        # that identity: the left workstation's OCR date may differ from RIS, and a
+        # differing date must never clear the assistant draft or comparison.
+        for field in (self._pid_field, self._acc_field):
             field.textChanged.connect(self._invalidate_prior)
         self._apply_defaults_from_config()
         self._refresh_odt_route()
@@ -1142,7 +1145,9 @@ class RightPcMainWindow(QWidget):
         # Screen-only reference (OP site, surgery, mass, note); never mixed into formal output.
         ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
         if result.ready and result.case_key:
-            exam_day = self._exam_date_field.text().strip()
+            # Progress belongs to the exam day the draft was looked up and published under
+            # (RIS), not whatever date the field shows now.
+            exam_day = self._prior_loader.exam.strip() or self._exam_date_field.text().strip()
             if exam_day:
                 self._current_prior_case = (result.case_key, exam_day, result.draft_revision)
                 self._handoff_recorder.mark(*self._current_prior_case, "reading")

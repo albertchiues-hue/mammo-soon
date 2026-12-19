@@ -601,3 +601,146 @@ def test_screening_draft_arriving_after_phrases_is_applied(tmp_path, monkeypatch
     dlg.apply_prior(lk2)
     assert len(asked) == 1 and "2024/05/01" in dlg.preview.toPlainText()
     dlg.close()
+
+
+def _wait_prior(win):
+    for _ in range(150):
+        if not win._prior_loading:
+            break
+        QTest.qWait(20)
+    QTest.qWait(20)
+    assert not win._prior_loading
+
+
+_MASS = {"type": "mass", "side": "Rt", "quadrant": "UOQ", "depth": "middle third", "distance": "3.0",
+         "shape": "irregular", "margin": "spiculated", "density": "high density", "size": "1.5"}
+
+
+# 10. 左機 OCR 日期與 RIS 日期不一致：同一病人同一檢查單，不可清掉備稿與比較段
+def test_exam_date_mismatch_keeps_assistant_draft(tmp_path, monkeypatch):
+    from workstation.schema import encode_payload
+
+    _qapp()
+    shared, _ = _setup_env(tmp_path, monkeypatch, role="doctor")
+    case = sync.Case.identify("0012345", "MG-DT01", "2026-12-19")
+    res = sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),), masses=("RUO",))
+    ref = store.Reference(op_site="Rt UOQ", surgery="excision 2022", mass="Rt 2cm", note="secret_ref_note")
+    store.publish_draft(shared, case, prior_base=sync.Snapshot(case), draft_base=0,
+                        result=res, reference=ref, assistant=sync.ASSISTANTS[0])
+    demo = {"ok": True, "patientId": "0012345", "accessionNo": "MG-DT01", "examDate": "2026-12-19",
+            "patientName": "TEST", "nationalId": "A123456789", "birthDate": "1970-01-01",
+            "orderName": "乳房攝影", "doctorName": rp_config.DEFAULT_RADIOLOGIST, "demographicsComplete": True}
+    uploads, ris_writes, clips = [], [], []
+    win = RightPcMainWindow(
+        config_getter=lambda: dict(rp_config.DEFAULT_CONFIG, auto_ris_inject=True),
+        stats_store=StatsStore(tmp_path / "stats.db"),
+        ris_demographics_reader=lambda: dict(demo),
+        ris_injector=lambda text, pid, **kw: (ris_writes.append(text), mammo_ris_inject.InjectResult(True))[1],
+        report_uploader=lambda _u, odt, *_a: (uploads.append(odt), {"ok": True})[1],
+        clipboard_writer=clips.append,
+    )
+    win._handoff_recorder = handoff_progress.Recorder(run=lambda fn: fn())
+    win._confirm_apply_prior = lambda _r: pytest.fail("same draft must not prompt")
+
+    # Draft arrives through the real RIS sync + ComparisonLoader.
+    win.apply_ris_demographics(demo)
+    _wait_prior(win)
+    comparison = win._comparison
+    assert "2024/05/01 : BI-RADS category 2" in comparison
+    applied = win._applied_prior
+
+    # Left workstation OCR gives a different study date for the same patient and accession.
+    payload = encode_payload([_MASS], study_date="2026-12-18", pid_candidates=["0012345"])
+    assert win.apply_workstation_payload(payload, sync_ris=False) is True
+    assert win._exam_date_field.text() == "2026-12-18"
+    assert win._comparison == comparison and win._applied_prior == applied
+    assert win._comparison_state == "found" and win._comparison_rows
+    assert "secret_ref_note" in win._prior_note.text()
+    assert ">    2024/05/01 : BI-RADS category 2" in win._report_edit.toPlainText()
+
+    # Typing another date by hand does not clear it either.
+    win._exam_date_field.setText("2026-12-17")
+    assert win._comparison == comparison
+    assert ">    2024/05/01 : BI-RADS category 2" in win._report_edit.toPlainText()
+
+    # Payload while the RIS lookup is still in flight: the mismatching date must not cancel it.
+    win._exam_date_field.setText("2026-12-19")
+    win._invalidate_prior()
+    assert win._comparison == ""
+    assert win.apply_workstation_payload(payload, sync_ris=True) is True
+    assert win._exam_date_field.text() == "2026-12-18"
+    _wait_prior(win)
+    assert win._comparison == comparison
+    text = win._report_edit.toPlainText()
+    assert ">    2024/05/01 : BI-RADS category 2" in text
+
+    # Progress is recorded against the exam day the draft was published for.
+    assert win._current_prior_case == (case.key, "2026-12-19", 1)
+    assert store.latest(shared, "read", case).state == "reading"
+
+    # The draft still reaches the report, ODT, upload, RIS and clipboard; references never do.
+    assert win.finish_and_submit() is True
+    (tmp_path / "out.odt").write_bytes(uploads[0])
+    with zipfile.ZipFile(tmp_path / "out.odt") as zf:
+        odt_xml = zf.read("content.xml").decode("utf-8")
+    for target in (ris_writes[0], clips[0], odt_xml, win._report_edit.toPlainText()):
+        assert "2024/05/01 : BI-RADS category 2" in target
+        for forbidden in ("secret_ref_note", "excision 2022", "Rt 2cm", "Rt UOQ"):
+            assert forbidden not in target
+    assert store.latest(shared, "read", case).state == "sent"
+    win.close()
+
+
+# 11. 換病人或換檢查單仍然清掉並重新載入備稿
+def test_patient_or_accession_switch_still_clears_and_reloads_draft(tmp_path, monkeypatch):
+    _qapp()
+    shared, _ = _setup_env(tmp_path, monkeypatch, role="doctor")
+    first = sync.Case.identify("0012345", "MG-SW01", "2026-12-19")
+    store.publish_draft(shared, first, prior_base=sync.Snapshot(first), draft_base=0,
+                        result=sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),)),
+                        reference=store.Reference(), assistant=sync.ASSISTANTS[0])
+    second = sync.Case.identify("0012345", "MG-SW02", "2026-12-19")
+    store.publish_draft(shared, second, prior_base=sync.Snapshot(second), draft_base=0,
+                        result=sync.Result("found", (sync.Prior("2022-03-03", "internal", "reported", "1"),)),
+                        reference=store.Reference(), assistant=sync.ASSISTANTS[0])
+    demo = {"ok": True, "patientId": "0012345", "accessionNo": "MG-SW01", "examDate": "2026-12-19",
+            "orderName": "乳房攝影", "doctorName": rp_config.DEFAULT_RADIOLOGIST, "demographicsComplete": True}
+    win = RightPcMainWindow(
+        config_getter=lambda: dict(rp_config.DEFAULT_CONFIG),
+        stats_store=StatsStore(tmp_path / "stats.db"),
+        ris_demographics_reader=lambda: dict(demo),
+        clipboard_writer=lambda _t: None,
+    )
+    win._handoff_recorder = handoff_progress.Recorder(run=lambda fn: None)
+    win.add_finding("mass", dict(_MASS))
+    win.apply_ris_demographics(demo)
+    _wait_prior(win)
+    assert "2024/05/01 : BI-RADS category 2" in win._comparison
+
+    # Another accession of the same patient: old draft cleared, the new one loaded.
+    demo2 = dict(demo, accessionNo="MG-SW02")
+    assert win.apply_ris_demographics(demo2) is True
+    assert win._comparison == "" and win._applied_prior is None and win._current_prior_case is None
+    _wait_prior(win)
+    assert "2022/03/03 : BI-RADS category 1" in win._comparison
+    assert "2024/05/01" not in win._comparison
+
+    # Another patient with no draft: comparison cleared and stays cleared.
+    demo3 = dict(demo, patientId="0099999", accessionNo="MG-SW03")
+    assert win.apply_ris_demographics(demo3) is True
+    _wait_prior(win)
+    assert "2022/03/03" not in win._comparison and "2024/05/01" not in win._comparison
+    assert win._current_prior_case is None
+
+    # Editing the PID or accession field directly still invalidates at once.
+    win.apply_ris_demographics(demo2)
+    _wait_prior(win)
+    assert "2022/03/03" in win._comparison
+    win._acc_field.setText("MG-SW09")
+    assert win._comparison == "" and win._applied_prior is None
+    win.apply_ris_demographics(demo2)
+    _wait_prior(win)
+    assert "2022/03/03" in win._comparison
+    win._pid_field.setText("0011111")
+    assert win._comparison == "" and win._applied_prior is None
+    win.close()
