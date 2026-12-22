@@ -76,6 +76,8 @@ _POPUP_TAB_LABELS = [
     ("arch", "4. Arch"),
 ]
 
+_SIDE_LABELS = {"Rt": "Rt. 右乳", "Lt": "Lt. 左乳"}
+
 # Time for the window manager to remove a visible popup before the screen is grabbed again
 _REGRAB_DELAY_MS = 150
 
@@ -102,6 +104,8 @@ class PopupWindow(QWidget):
         self._active_type: str = "mass"
         self._detected_side: str | None = None
         self._side_source: str = "待機中"
+        # What OCR or the screen zone said, kept while the user picks another side
+        self._ocr_side: tuple[str | None, str] = (None, "待機中")
         self._measurements: list[MeasurementCandidate] = []
         self._pid_user_edited: bool = False
         # Size / distance values the user chose; automatic pairing never overwrites these
@@ -219,6 +223,7 @@ class PopupWindow(QWidget):
         row2.addWidget(self._source_lbl)
 
         self._pid_badge = RsBadge("PID 未偵測", tone="warning", mono=True, parent=self._header)
+        self._pid_badge.setProperty("large", "true")
         row2.addWidget(self._pid_badge)
         self._other_pid_btn = QPushButton("其他 PID 候選", self._header)
         self._other_pid_btn.setProperty("variant", "link")
@@ -291,7 +296,6 @@ class PopupWindow(QWidget):
         self._dist_field = RsTextField(
             "Distance from nipple", placeholder="0.0", unit="cm", parent=self._fields_host
         )
-        self._dist_field.setMinimumWidth(156)
         self._size_field = RsTextField(
             "Size",
             placeholder="0.0",
@@ -300,18 +304,15 @@ class PopupWindow(QWidget):
             on_action=self._swap_size_distance,
             parent=self._fields_host,
         )
-        self._size_field.setMinimumWidth(148)
         self._dist_field.edit.textEdited.connect(lambda _t: self._mark_manual("distance"))
         self._size_field.edit.textEdited.connect(lambda _t: self._mark_manual("size"))
         self._date_field = RsTextField(
             "Study Date", placeholder="YYYY-MM-DD", parent=self._fields_host
         )
-        self._date_field.setMinimumWidth(156)
 
         self._pid_field = RsTextField(
             "病歷號 (PID)", placeholder="例: 0291880", parent=self._fields_host
         )
-        self._pid_field.setMinimumWidth(156)
         self._pid_field.edit.textEdited.connect(self._on_pid_edited)
 
         self._fields_flow.addWidget(self._dist_field)
@@ -328,12 +329,15 @@ class PopupWindow(QWidget):
         # Common Choice Groups
         self._groups["side"] = RsChoiceGroup(
             "Side",
-            SIDE_OPTIONS_4,
+            [(value, _SIDE_LABELS.get(value, label)) for value, label in SIDE_OPTIONS_4],
             mode="single",
             theme_name=self._theme,
             prominent_values={"Rt", "Lt"},
             parent=self._body_content,
         )
+        for side in _SIDE_LABELS:
+            self._groups["side"].buttons()[side].setProperty("side", side.lower())
+        self._groups["side"].changed.connect(self._on_side_changed)
         body_lay.addWidget(self._groups["side"])
 
         self._groups["quadrant"] = RsChoiceGroup(
@@ -554,13 +558,10 @@ class PopupWindow(QWidget):
         for grp in self._groups.values():
             grp.refresh_theme(self._theme)
         self._error_banner.refresh_theme(self._theme)
+        # Room for the side stripe on either edge of the header
+        edge = max(16, round(8 * scale_mult) + 10)
+        self._header.layout().setContentsMargins(edge, 11, edge, 10)
         self._status_dot.set_status("accent", self._theme)
-
-        field_min_w = round(148 * scale_mult)
-        self._dist_field.setMinimumWidth(field_min_w)
-        self._size_field.setMinimumWidth(round(140 * scale_mult))
-        self._date_field.setMinimumWidth(field_min_w)
-        self._pid_field.setMinimumWidth(field_min_w)
 
     def apply_config(self, new_cfg: dict[str, Any]) -> None:
         scr = self.screen() or QGuiApplication.primaryScreen()
@@ -621,6 +622,7 @@ class PopupWindow(QWidget):
         self._date_field.setText("")
         self._pid_field.setText("")
         self._update_pid_badge("")
+        self._ocr_side = (None, "側別未辨識")
         self._set_side_banner(None, "正在辨識左右側與尺標...")
         self._set_footer_status("OCR 辨識中...", "accent")
         self._render_chips(relayout=False)
@@ -649,11 +651,11 @@ class PopupWindow(QWidget):
         self._pid_detected = bool(res.pid_candidates)
         if self._pid_error:
             self._set_error("", relayout=False)
+        self._ocr_side = (res.side, res.side_source)
+        self._set_side_banner(res.side, res.side_source)
         if res.error:
-            self._set_side_banner(res.side, res.side_source)
             self._set_footer_status("OCR 警示", "warning")
         else:
-            self._set_side_banner(res.side, res.side_source)
             if res.side:
                 self._groups["side"].set(res.side)
             self._set_footer_status("已讀取 PACS 畫面", "success")
@@ -700,6 +702,12 @@ class PopupWindow(QWidget):
         body_inner_w = max(220, target_w - 18)
 
         self._body_content.setFixedWidth(body_inner_w)
+        # Two values per row, so that each has room for large digits; one on a very narrow screen
+        margins = self._body_content.layout().contentsMargins()
+        row_w = body_inner_w - margins.left() - margins.right()
+        half = (row_w - 8) // 2
+        for field in (self._dist_field, self._size_field, self._date_field, self._pid_field):
+            field.setFixedWidth(half if half >= round(170 * mult) else row_w)
         if self._body_content.layout() is not None:
             self._body_content.layout().activate()
         self.layout().activate()
@@ -766,24 +774,40 @@ class PopupWindow(QWidget):
     def _set_side_banner(self, side: str | None, source: str) -> None:
         self._detected_side = side
         self._side_source = source
-        is_manual = source == "手動切換"
-        if side == "Rt":
-            self._side_hero.setText("Rt. 右乳")
-            self._side_hero.setProperty("side_state", "rt")
-            self._side_badge.setText("手動" if is_manual else "自動")
-            self._side_badge.set_tone("accent")
-        elif side == "Lt":
-            self._side_hero.setText("Lt. 左乳")
-            self._side_hero.setProperty("side_state", "lt")
-            self._side_badge.setText("手動" if is_manual else "自動")
-            self._side_badge.set_tone("accent")
+        if side in _SIDE_LABELS:
+            ocr = self._ocr_side[0]
+            manual = source.startswith("手動")
+            if manual and ocr in _SIDE_LABELS and ocr != side:
+                source += f"，與判讀的 {_SIDE_LABELS[ocr]} 不同"
+                self._side_badge.set_tone("warning")
+            else:
+                self._side_badge.set_tone("accent")
+            self._side_badge.setText("手動" if manual else "自動")
+            self._show_side(side.lower(), _SIDE_LABELS[side])
         else:
-            self._side_hero.setText("側別未確定")
-            self._side_hero.setProperty("side_state", "unknown")
             self._side_badge.setText("待機中")
             self._side_badge.set_tone("warning")
-        repolish(self._side_hero)
+            self._show_side("unknown", "側別未確定")
         self._source_lbl.setText(source)
+
+    def _show_side(self, state: str, text: str) -> None:
+        self._side_hero.setText(text)
+        for widget in (self._side_hero, self._header):
+            widget.setProperty("side_state", state)
+            repolish(widget)
+
+    def _on_side_changed(self) -> None:
+        """A side chip was clicked: the banner must never contradict the side that will be sent."""
+        side = self._groups["side"].get()
+        if side in _SIDE_LABELS and side != self._ocr_side[0]:
+            self._set_side_banner(side, "手動選擇")
+        else:
+            self._set_side_banner(*self._ocr_side)
+        if side == "Multiple, Bilateral":
+            self._side_badge.setText("手動")
+            self._side_badge.set_tone("accent")
+            self._source_lbl.setText("手動選擇")
+            self._show_side("both", "雙側 Rt. + Lt.")
 
     def _flip_side(self) -> None:
         cur = self._groups["side"].get() or self._detected_side
@@ -1102,6 +1126,13 @@ class PopupWindow(QWidget):
 
                 badge = RsBadge(f"#{idx + 1}", tone="neutral", mono=True, parent=row)
                 rl.addWidget(badge)
+                side = str(item.get("side") or "")
+                if side in _SIDE_LABELS:
+                    side_badge = RsBadge(_SIDE_LABELS[side], tone=side.lower(), parent=row)
+                else:
+                    side_badge = RsBadge("雙側" if side == "Multiple, Bilateral" else "單側多發", parent=row)
+                side_badge.setProperty("large", "true")
+                rl.addWidget(side_badge)
 
                 lbl = QLabel(summarize_finding(item), row)
                 lbl.setObjectName("LogText")

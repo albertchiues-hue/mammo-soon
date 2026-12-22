@@ -122,7 +122,7 @@ class FlowLayout(QLayout):
 
 
 class StatusDot(QWidget):
-    """Shape-coded monochrome status indicator painted directly via QPainter."""
+    """Status indicator: ring, diamond or disc, so that the colour is not needed to read it."""
 
     def __init__(self, parent: QWidget | None = None, tone: str = "accent", theme_name: str = "dark") -> None:
         super().__init__(parent)
@@ -141,12 +141,12 @@ class StatusDot(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._tone == "warning":
-            p.setPen(QPen(QColor(t["text_primary"]), 1.8))
+            p.setPen(QPen(QColor(t["warning"]), 1.8))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(2, 2, 8, 8)
         elif self._tone == "danger":
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(t["text_primary"]))
+            p.setBrush(QColor(t["danger"]))
             poly = QPainterPath()
             poly.moveTo(6.0, 1.2)
             poly.lineTo(10.8, 6.0)
@@ -156,11 +156,11 @@ class StatusDot(QWidget):
             p.drawPath(poly)
         elif self._tone == "success":
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(t["text_primary"]))
+            p.setBrush(QColor(t["success"]))
             p.drawEllipse(2, 2, 8, 8)
         else:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(t["text_tertiary"]))
+            p.setBrush(QColor(t["accent"]))
             p.drawEllipse(3, 3, 6, 6)
         p.end()
 
@@ -205,7 +205,15 @@ class RsSegmentedControl(QFrame):
         self._buttons: dict[str, QPushButton] = {}
         self._current: str | None = None
 
-        self._flow = FlowLayout(self, margin=3, h_spacing=3, v_spacing=3)
+        # The compact one shares its line with a title, where a wrapping layout would be given only
+        # the width of its longest option and stack them
+        self._flow: QLayout
+        if compact:
+            self._flow = QHBoxLayout(self)
+            self._flow.setContentsMargins(3, 3, 3, 3)
+            self._flow.setSpacing(3)
+        else:
+            self._flow = FlowLayout(self, margin=3, h_spacing=3, v_spacing=3)
         for val, lbl in options:
             btn = QPushButton(lbl, self)
             btn.setProperty("role", "segment")
@@ -343,7 +351,9 @@ class RsChoiceGroup(QWidget):
                 btn.setIconSize(QSize(14, 14))
             else:
                 if is_sel:
-                    btn.setIcon(make_lucide_icon("check", t["text_on_accent"], 13))
+                    side = btn.property("side")
+                    ink = t[f"side_{side}_fg"] if side else t["text_on_accent"]
+                    btn.setIcon(make_lucide_icon("check", ink, 13))
                     btn.setIconSize(QSize(13, 13))
                 else:
                     btn.setIcon(QIcon())
@@ -391,7 +401,7 @@ class RsChoiceGroup(QWidget):
 
 
 class RsTextField(QWidget):
-    """Rad Soon 32px rounded field with top label, optional right action link, and unit suffix."""
+    """Rounded field for one large value, with top label, optional action link and unit suffix."""
 
     def __init__(
         self,

@@ -9,6 +9,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
 
+import pytest
 from PySide6.QtCore import QRect
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
@@ -76,10 +77,45 @@ def test_clamped_geometry_dpi_and_monitor_matrix() -> None:
         assert qx + qw <= wl + ww and qy + qh <= wt + wh
 
 
-def _is_achromatic(hex_color: str) -> bool:
-    c = hex_color.strip().lstrip("#")
-    r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
-    return max(r, g, b) - min(r, g, b) <= 4
+def _contrast(a: str, b: str) -> float:
+    """WCAG contrast ratio of two #RRGGBB colours."""
+
+    def luminance(color: str) -> float:
+        channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    high, low = sorted((luminance(a), luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def _hue(color: str) -> float:
+    import colorsys
+
+    return colorsys.rgb_to_hsv(*(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))[0] * 360
+
+
+@pytest.mark.parametrize("t", [DARK_THEME, LIGHT_THEME], ids=lambda t: t["name"])
+def test_theme_text_is_readable_and_sides_are_distinct(t) -> None:
+    # Text on what it is drawn on in build_qss
+    pairs = [
+        ("text_primary", "surface_base"), ("text_primary", "surface_subtle"), ("text_primary", "surface_hover"),
+        ("text_secondary", "surface_base"), ("text_secondary", "surface_subtle"), ("text_secondary", "surface_well"),
+        ("text_tertiary", "surface_base"), ("text_tertiary", "surface_subtle"), ("text_inverse", "surface_inverse"),
+        ("text_inverse", "surface_inverse_hover"), ("text_inverse", "surface_raised"),
+        ("text_on_accent", "accent_soft"), ("accent", "surface_base"), ("accent", "surface_hover"),
+        ("success", "success_soft"), ("warning", "warning_soft"), ("danger", "danger_soft"),
+        ("side_rt_fg", "side_rt"), ("side_lt_fg", "side_lt"), ("side_rt", "surface_base"), ("side_lt", "surface_base"),
+        ("side_rt", "surface_hover"), ("side_lt", "surface_hover"),
+        ("text_secondary", "side_rt_soft"), ("text_secondary", "side_lt_soft"),
+        ("text_tertiary", "side_rt_soft"), ("text_tertiary", "side_lt_soft"),
+    ]
+    low = {f"{fg} on {bg}": round(_contrast(t[fg], t[bg]), 2) for fg, bg in pairs if _contrast(t[fg], t[bg]) < 4.5}
+    # Side chips are large bold text, for which 3:1 is enough
+    assert not {k: v for k, v in low.items() if not (k.startswith("side_") and v >= 3)}, low
+    apart = abs(_hue(t["side_rt"]) - _hue(t["side_lt"]))
+    assert min(apart, 360 - apart) > 90
+    assert min(_contrast(t["border_strong"], t["surface_base"]), _contrast(t["border_focus"], t["surface_base"])) >= 3
 
 
 def test_rad_soon_tokens_and_no_emojis() -> None:
@@ -88,12 +124,7 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
             if key == "name":
                 continue
             assert val.startswith("#") and len(val) == 7, f"Invalid hex {key}={val}"
-            assert _is_achromatic(val), f"Non-grayscale token {key}={val} in {theme['name']}"
-
-    assert DARK_THEME["surface_base"] == "#0F0F0F"
-    assert DARK_THEME["surface_inverse"] == "#F5F5F5"
-    assert LIGHT_THEME["surface_base"] == "#FFFFFF"
-    assert LIGHT_THEME["surface_inverse"] == "#121212"
+    assert set(DARK_THEME) == set(LIGHT_THEME)
 
     banned_chars = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     for path in (
@@ -102,6 +133,8 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
         ROOT / "workstation" / "ui_popup.py",
         ROOT / "workstation" / "ui_calibrate.py",
         ROOT / "workstation" / "ui_snip.py",
+        ROOT / "workstation" / "ui_search_calibrate.py",
+        ROOT / "workstation" / "auto_retrieval.py",
         ROOT / "right-pc" / "app" / "ui_theme_color.py",
         ROOT / "right-pc" / "app" / "ui_stats_dialog.py",
         ROOT / "right-pc" / "app" / "ui_main_window.py",
@@ -109,6 +142,107 @@ def test_rad_soon_tokens_and_no_emojis() -> None:
     ):
         txt = path.read_text(encoding="utf-8")
         assert not banned_chars.search(txt), f"Unexpected emoji/symbol glyph in {path.name}"
+
+
+def _popup(tmp_path, theme: str = "dark") -> PopupWindow:
+    _get_qapp()
+    cfg = {**load_config(tmp_path / "missing.json"), "theme": theme}
+    return PopupWindow(config_getter=lambda: cfg, on_open_settings=lambda: None)
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_side_is_shown_by_text_colour_and_position(tmp_path, theme) -> None:
+    from workstation.ui_theme import get_theme
+
+    popup, t = _popup(tmp_path, theme), get_theme(theme)
+    popup._apply_theme_and_scale(theme, 1.0)
+    popup._capture_seq = 1
+    try:
+        shots = {}
+        for side, text in (("Rt", "右乳"), ("Lt", "左乳")):
+            popup._apply_capture_result(1, CaptureResult(side=side, side_source="OCR", pid_candidates=["0000123"]))
+            popup._fit_and_position(avail_rect=QRect(0, 0, 1920, 1040), dpr_override=1.0)
+            popup.show()
+            _get_qapp().processEvents()
+            assert popup._side_hero.text() == f"{side}. {text}"
+            assert popup._header.property("side_state") == side.lower()
+            image = popup.grab().toImage()
+            top = popup._header.mapTo(popup, popup._header.rect().topLeft())
+            y = top.y() + popup._header.height() // 2
+            shots[side] = (
+                image.pixelColor(top.x() + 3, y).name().upper(),
+                image.pixelColor(top.x() + popup._header.width() - 4, y).name().upper(),
+            )
+        # Orange stripe at the left edge for the right breast, violet at the right edge for the left one
+        assert shots["Rt"][0] == t["side_rt"] and shots["Rt"][1] != t["side_rt"]
+        assert shots["Lt"][1] == t["side_lt"] and shots["Lt"][0] != t["side_lt"]
+        chips = popup._groups["side"].buttons()
+        assert (chips["Rt"].text(), chips["Lt"].text()) == ("Rt. 右乳", "Lt. 左乳")
+        assert (chips["Rt"].property("side"), chips["Lt"].property("side")) == ("rt", "lt")
+    finally:
+        popup.close()
+
+
+def test_banner_always_follows_the_side_that_will_be_sent(tmp_path) -> None:
+    popup = _popup(tmp_path)
+    popup._capture_seq = 1
+    chips = popup._groups["side"].buttons()
+    try:
+        popup._apply_capture_result(1, CaptureResult(side="Rt", side_source="OCR: R-CC"))
+        assert popup._side_badge.text() == "自動"
+        chips["Lt"].click()
+        assert popup._collect_current_finding()["side"] == "Lt" and popup._side_hero.text() == "Lt. 左乳"
+        assert popup._side_badge.text() == "手動" and popup._side_badge.property("tone") == "warning"
+        assert "Rt. 右乳 不同" in popup._source_lbl.text()
+        chips["Rt"].click()
+        assert popup._side_hero.text() == "Rt. 右乳" and popup._source_lbl.text() == "OCR: R-CC"
+        popup._flip_side()
+        assert popup._groups["side"].get() == "Lt" and popup._side_hero.text() == "Lt. 左乳"
+        chips["Multiple, Bilateral"].click()
+        assert "雙側" in popup._side_hero.text() and popup._header.property("side_state") == "both"
+        chips["Multiple, Bilateral"].click()
+        assert popup._side_hero.text() == "Rt. 右乳"
+    finally:
+        popup.close()
+
+
+def test_entered_values_are_large_and_not_cut_off(tmp_path) -> None:
+    from PySide6.QtGui import QFontMetrics
+
+    popup = _popup(tmp_path)
+    try:
+        for ftype in ("mass", "calc"):
+            popup.switch_tab(ftype, relayout=False)
+            popup._fit_and_position(avail_rect=QRect(0, 0, 1920, 1040), dpr_override=1.0)
+            popup.show()
+            _get_qapp().processEvents()
+            for field, value in (
+                (popup._dist_field, "12.5"), (popup._size_field, "10.2"), (popup._date_field, "2026-12-01"),
+                (popup._pid_field, "0000123456"),
+            ):
+                if field.isHidden():
+                    continue
+                font = field.edit.font()
+                assert font.pixelSize() >= 20 and font.bold()
+                assert field._wrap.height() >= 40
+                assert QFontMetrics(font).horizontalAdvance(value) < field.edit.width() - 8
+    finally:
+        popup.close()
+
+
+def test_queued_findings_show_their_side(tmp_path) -> None:
+    from workstation.ui_widgets import RsBadge
+
+    popup = _popup(tmp_path)
+    try:
+        popup._queue = [{"type": "arch", "side": s} for s in ("Rt", "Lt", "Multiple, Bilateral")]
+        popup._render_queue(relayout=False)
+        rows = [popup._queue_list_lay.itemAt(i).widget().findChildren(RsBadge)[1] for i in range(3)]
+        assert [(b.text(), b.property("tone")) for b in rows] == [
+            ("Rt. 右乳", "rt"), ("Lt. 左乳", "lt"), ("雙側", "neutral"),
+        ]
+    finally:
+        popup.close()
 
 
 def test_qt_popup_zero_clipping_and_contracts(monkeypatch, tmp_path) -> None:
