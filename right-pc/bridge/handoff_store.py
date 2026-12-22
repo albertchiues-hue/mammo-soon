@@ -49,6 +49,36 @@ SOURCES = ("review", "manual")
 # crash or timeout can never be mistaken for "not yet written".
 RIS_STATES = {"staging": "結果待確認", "saved": "RIS 已暫存", "failed": "暫存失敗", "unknown": "結果待確認"}
 RIS_SOURCES = ("agent", "manual")
+# Why a write failed or stayed unclear: a fixed code, never free text. A receipt with a
+# reason is schema 2; every receipt without one keeps its exact schema 1 bytes.
+RIS_REASON = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
+RIS_REASON_SCHEMA = 2
+RIS_REASON_TEXT = {
+    "EXISTING_TEXT": "RIS 已有內容，請人工處理",
+    "TEMPLATE_UNSUPPORTED": "RIS 範本格式未經確認，請人工處理",
+    "STATUS_NOT_STAGEABLE": "RIS 狀態為既有暫存、完成、鎖定或未知，請人工處理",
+    "PATIENT_MISMATCH": "RIS 目前病歷號不符",
+    "ACCESSION_MISMATCH": "RIS 目前檢單號不符",
+    "EXAM_DATE_MISMATCH": "RIS 目前攝影日不符",
+    "FOCUS_CHANGED": "RIS 焦點已改變，已還原原內容",
+    "BUTTON_NOT_FOUND": "找不到已驗證的暫存按鈕",
+    "BUTTON_NOT_UNIQUE": "暫存按鈕不唯一",
+    "BUTTON_MOVED": "暫存按鈕位置與驗證時不同",
+    "BUTTON_DISABLED": "暫存按鈕無法使用",
+    "DIALOG_OPEN": "RIS 有未關閉的對話框",
+    "BRIDGE_NOT_RUNNING": "RIS 未連線",
+    "EDT_TIMEOUT": "RIS 忙碌中",
+    "RIS_PROCESS_UNCERTAIN": "無法確認 RIS 外掛所屬程式",
+    "ROW_MOVED": "暫存後 RIS 已跳到其他檢單",
+    "TARGET_CHANGED": "寫入後 RIS 檢單已改變，未按暫存",
+    "TEXT_CHANGED": "RIS 內容在過程中改變",
+    "NO_RECEIPT": "沒有收到暫存回執",
+    "RECEIPT_MISMATCH": "回執與本次操作不符",
+}
+
+
+def reason_text(code: str) -> str:
+    return RIS_REASON_TEXT.get(code, code)
 # Physician progress.
 READ_STATES = {"reading": "判讀中", "sent": "已送入／待確認", "done_ris": "已完成", "done_manual": "人工確認完成"}
 DONE = ("done_ris", "done_manual")
@@ -147,10 +177,13 @@ class Receipt:
     op: str
     at: str
     source: str = "agent"
+    reason: str = ""
 
     def __post_init__(self):
         if (self.revision < 1 or self.draft_revision < 1 or self.state not in RIS_STATES
-                or not re.fullmatch("[0-9a-f]{32}", self.op) or self.source not in RIS_SOURCES):
+                or not re.fullmatch("[0-9a-f]{32}", self.op) or self.source not in RIS_SOURCES
+                or (self.reason and (self.state not in ("failed", "unknown")
+                                     or not RIS_REASON.fullmatch(self.reason)))):
             raise ValueError("RIS 回執無效。")
         _timestamp(self.at)
 
@@ -184,6 +217,8 @@ def _doc(record) -> dict:
     elif kind == "ris":
         doc.update(draft=record.draft_revision, state=record.state, op=record.op,
                    at=record.at, source=record.source)
+        if record.reason:
+            doc.update(schema=RIS_REASON_SCHEMA, reason=record.reason)
     else:
         doc.update(draft=record.draft_revision, state=record.state, op=record.op, at=record.at)
     return doc
@@ -196,7 +231,8 @@ def _encode(record) -> bytes:
 
 def _decode(kind: str, data: bytes, key: str, revision: int, expected: sync.Case | None):
     doc = json.loads(data)
-    if doc["schema"] != SCHEMA or doc["kind"] != kind or doc["revision"] != revision:
+    schema = RIS_REASON_SCHEMA if kind == "ris" and "reason" in doc else SCHEMA
+    if doc["schema"] != schema or doc["kind"] != kind or doc["revision"] != revision:
         raise ValueError
     case = sync.Case(doc["case"]["key"], doc["case"]["exam"])
     if case.key != key or (expected is not None and case != expected):
@@ -205,7 +241,8 @@ def _decode(kind: str, data: bytes, key: str, revision: int, expected: sync.Case
         record = Draft(case, revision, doc["prior"], doc["fingerprint"], Reference(**doc["reference"]),
                        doc["assistant"], doc["at"], doc["source"])
     elif kind == "ris":
-        record = Receipt(case, revision, doc["draft"], doc["state"], doc["op"], doc["at"], doc["source"])
+        record = Receipt(case, revision, doc["draft"], doc["state"], doc["op"], doc["at"], doc["source"],
+                         doc.get("reason", ""))
     else:
         record = Progress(case, revision, doc["draft"], doc["state"], doc["op"], doc["at"])
     # Same canonical bytes, or the file was not produced by this writer.
@@ -350,8 +387,8 @@ def publish_draft(folder: Path, case: sync.Case, *, prior_base: sync.Snapshot, d
 
 
 def add_receipt(folder: Path, case: sync.Case, draft_revision: int, state: str, op: str,
-                *, base: int, source: str = "agent") -> Receipt:
-    receipt = Receipt(case, base + 1, draft_revision, state, op, _now(), source)
+                *, base: int, source: str = "agent", reason: str = "") -> Receipt:
+    receipt = Receipt(case, base + 1, draft_revision, state, op, _now(), source, reason)
     _append(folder, receipt)
     return receipt
 

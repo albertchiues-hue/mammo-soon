@@ -273,11 +273,9 @@ def test_pipeline_single_write_partial_success_and_manual_default(tmp_path, monk
     class _TimeoutPort:
         can_stage = True
         def read_row(self):
-            return _row_reply(target.pid, target.acc, target.exam)
-        def read_exam_text(self, _t):
-            return ""
-        def stage_once(self, _t, _text, _exp, _op):
-            return "unknown"
+            return _row_reply(target.pid, target.acc, target.exam, extra={"rawAccessNo": target.acc})
+        def stage_once(self, _order):
+            return pipeline.StageAnswer("ambiguous", "NO_RECEIPT")
 
     out1 = pipeline.verify_and_stage(shared, pub, target, _TimeoutPort(), auto=True)
     assert out1.state == "unknown"

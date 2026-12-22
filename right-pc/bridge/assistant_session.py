@@ -8,7 +8,9 @@ locally or discards, and completing is blocked meanwhile. Offline, editing
 continues but nothing is written to RIS.
 
 The assistant side offers no formal save, send or sign-off: completing only
-publishes the shared draft, and RIS temp-save stays manual by default.
+publishes the shared draft, and RIS temp-save stays manual by default. When it
+is automatic, one checked temp-save runs off the UI thread between
+begin_stage() and finish_stage(); nothing else may change the case meanwhile.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from typing import Callable
 
 from . import handoff_pipeline as pipeline
 from . import handoff_role
+from . import handoff_status
 from . import handoff_store as store
 from . import prior_review as review
 from . import prior_sync as sync
@@ -28,6 +31,7 @@ from .prior_comparison import comparison_block
 from .ris_follow import Reading, Target, match
 
 UNQUERIED = "尚未查詢"
+STAGING = "RIS 暫存進行中，請稍候，勿操作 RIS。"
 LOCAL_LIMIT = 256 * 1024
 
 
@@ -118,10 +122,15 @@ class AssistantSession:
         self.online = False
         self.message = "等待 RIS 開啟檢單…"
         self.published: store.Published | None = None
+        self.staging = False                    # one RIS temp-save is running
+        self.ris_state: tuple[str, str] = ("", "")  # handoff_status (state, note) of the open case
+        self.can_retry = False                  # known not executed: one manual retry is possible
 
     # ---------------------------------------------------------------- follow RIS
 
     def on_reading(self, reading: Reading) -> None:
+        if self.staging:
+            return  # the case stays put until the temp-save has its answer
         if reading.offline:
             self.online = False
             self.message = reading.message
@@ -144,6 +153,7 @@ class AssistantSession:
     def open(self, target: Target) -> None:
         self.pending = None
         self.published = None
+        self.ris_state, self.can_retry = ("", ""), False
         record, reason = match(self.records(), target)
         if reason:
             self.work = None
@@ -178,6 +188,7 @@ class AssistantSession:
             work.record, work.unqueried = saved["record"], saved["unqueried"]
             work.reference, work.source = saved["reference"], saved["source"]
         self.work = work
+        self.refresh_ris_state()
         if work.unqueried:
             self.message = f"{UNQUERIED}：本機沒有這張檢單的舊片查詢，請人工核對後填寫（可完成無舊片）。"
         else:
@@ -190,6 +201,8 @@ class AssistantSession:
     def _edited(self) -> Work:
         if self.work is None:
             raise ValueError("目前沒有個案。")
+        if self.staging:
+            raise ValueError(STAGING)
         self.work.dirty = True
         return self.work
 
@@ -239,7 +252,7 @@ class AssistantSession:
     # ---------------------------------------------------------------- leave a case
 
     def save_local(self) -> None:
-        if self.work is None:
+        if self.work is None or self.staging:
             return
         save_work(self.work, self.local)
         self.work.dirty = False
@@ -248,7 +261,7 @@ class AssistantSession:
             self.open(self.pending)
 
     def discard(self) -> None:
-        if self.work is None:
+        if self.work is None or self.staging:
             return
         target = self.pending or self.work.target
         drop_work(self.work.case, self.local)
@@ -260,6 +273,8 @@ class AssistantSession:
     def blocked(self) -> str:
         if self.role() != "assistant":
             return "此電腦未設定為助理端，請先在設定選擇角色。"
+        if self.staging:
+            return STAGING
         if self.pending is not None:
             return "RIS 已換到其他檢單，請先儲存本機或放棄修改。"
         if self.work is None:
@@ -306,6 +321,7 @@ class AssistantSession:
             note = (f"RIS 已暫存第 {saved[-1].draft_revision} 版，本次為第 {published.draft.revision} 版："
                     "只更新共用資料並標示差異，不自動再寫 RIS，請人工處理。")
         self.message = f"已完成備稿第 {published.draft.revision} 版。" + note
+        self.refresh_ris_state()
         return published
 
     def _mark_local_published(self, work: Work) -> None:
@@ -326,18 +342,62 @@ class AssistantSession:
             return ""
         return comparison_block(self.published.result)
 
-    def stage(self, port=None, *, auto: bool = False, retry: bool = False) -> pipeline.Outcome:
+    def refresh_ris_state(self) -> None:
+        """Re-read this case's RIS state from the shared receipts, never from RIS."""
+        self.ris_state, self.can_retry = ("", ""), False
+        folder = self.shared()
+        if self.published is None or not folder:
+            return
+        try:
+            case = handoff_status.case_state(folder, self.published.case)
+            self.ris_state = case.state, case.note
+            self.can_retry = bool(pipeline.blocked(folder, self.published)
+                                  and not pipeline.blocked(folder, self.published, retry=True))
+        except (OSError, ValueError):
+            self.ris_state = handoff_status.CHECK, "協作檔無法讀取，請核對"
+
+    def begin_stage(self, port=None, *, auto: bool = False,
+                    retry: bool = False) -> pipeline.Outcome | Callable[[], pipeline.Outcome]:
+        """The refusal, or a job over fixed inputs that may run on another thread.
+
+        Every job must be followed by finish_stage() with its outcome.
+        """
+        if self.staging:
+            return pipeline.Outcome("refused", STAGING)
+        if self.role() != "assistant":
+            return pipeline.Outcome("refused", "此電腦未設定為助理端，不會寫入 RIS。")
         if not self.online:
             return pipeline.Outcome("refused", "RIS 未連線：可離線編輯，禁止寫入 RIS。")
         if self.published is None or self.work is None or self.work.dirty or self.pending:
             return pipeline.Outcome("refused", "請先完成備稿，且沒有未完成的修改或切換。")
-        return pipeline.verify_and_stage(self.shared(), self.published, self.work.target, port,
-                                         auto=auto, retry=retry)
+        folder, published, target = self.shared(), self.published, self.work.target
+        if not folder:
+            return pipeline.Outcome("refused", "未設定共用資料夾。")
+        self.staging = True
+
+        def job() -> pipeline.Outcome:
+            try:
+                return pipeline.verify_and_stage(folder, published, target, port, auto=auto, retry=retry)
+            except Exception:
+                return pipeline.Outcome("unknown", "結果待確認：請回查原單，勿自動重試。")
+
+        return job
+
+    def finish_stage(self, outcome: pipeline.Outcome) -> pipeline.Outcome:
+        self.staging = False
+        self.refresh_ris_state()
+        return outcome
+
+    def stage(self, port=None, *, auto: bool = False, retry: bool = False) -> pipeline.Outcome:
+        """begin_stage, the job and finish_stage in one blocking call."""
+        job = self.begin_stage(port, auto=auto, retry=retry)
+        return job if isinstance(job, pipeline.Outcome) else self.finish_stage(job())
 
     def mark_saved(self) -> pipeline.Outcome:
         if self.published is None:
             return pipeline.Outcome("refused", "尚未完成備稿。")
-        reason = pipeline.blocked(self.shared(), self.published)
-        if reason:
-            return pipeline.Outcome("refused", reason)
-        return pipeline.mark_manual_saved(self.shared(), self.published)
+        if self.staging:
+            return pipeline.Outcome("refused", STAGING)
+        outcome = pipeline.mark_manual_saved(self.shared(), self.published)
+        self.refresh_ris_state()
+        return outcome

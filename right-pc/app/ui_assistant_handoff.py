@@ -4,10 +4,14 @@ Wraps bridge.assistant_session.AssistantSession and bridge.ris_follow.Follower.
 - Polls RIS once per second (one request in flight, 2 consecutive identical readings).
 - Never writes to RIS while offline; never offers formal save, send or sign-off.
 - Default RIS temp-save mode is manual (RIS 待人工暫存); comparison copy excludes reference fields.
+- With every gate of bridge.ris_staging open, 完成備稿 also temp-saves that one case in RIS after
+  the shared draft is published. A known failure may be retried by hand after a re-check;
+  an unclear result never is.
 """
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -18,13 +22,16 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from app.config import load_config
 from bridge import (
     assistant_session as session_mod,
     handoff_pipeline as pipeline,
     handoff_role,
+    handoff_status as status,
     prior_review as review,
     prior_sync as sync,
     ris_follow,
+    ris_staging,
 )
 from workstation.clipboard_win import set_clipboard_text
 
@@ -33,6 +40,7 @@ class AssistantHandoffWindow(QDialog):
     """Independent assistant drafting window bound to AssistantSession."""
 
     _readingReady = Signal(object)
+    _stageReady = Signal(object)
 
     def __init__(
         self,
@@ -45,6 +53,10 @@ class AssistantHandoffWindow(QDialog):
         review_folder: Path | None = None,
         clipboard_writer: Callable[[str], None] = set_clipboard_text,
         auto_poll: bool = True,
+        config_getter: Callable[[], dict] = load_config,
+        stage_profile: Path | None = None,
+        stage_port: Callable[[ris_staging.Profile], object] = ris_staging.StagingPort,
+        run_stage: Callable[[Callable[[], None]], None] | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Mammo Soon · 助理備稿視窗（僅備稿，不正式存檔／簽核）")
@@ -57,6 +69,12 @@ class AssistantHandoffWindow(QDialog):
         port = pipeline.AgentPort()
         self._read_row = read_row or port.read_row
         self._readingReady.connect(self._apply_poller_callback, Qt.ConnectionType.QueuedConnection)
+        self._config_getter = config_getter
+        self._stage_profile = stage_profile
+        self._stage_port = stage_port
+        self._run_stage = run_stage or (lambda job: threading.Thread(target=job, daemon=True).start())
+        self._resume_poll = False
+        self._stageReady.connect(self._finish_stage, Qt.ConnectionType.QueuedConnection)
         self.poller = ris_follow.Follower(
             self._read_row,
             self._on_stable_reading,
@@ -151,7 +169,8 @@ class AssistantHandoffWindow(QDialog):
 
         # Manual RIS temp-save bar (default until hospital probe passes)
         ris_row = QHBoxLayout()
-        self.ris_mode_label = QLabel("RIS 暫存狀態：RIS 待人工暫存（預設人工暫存，不自動寫入 RIS）")
+        self.ris_mode_label = QLabel("")
+        self.ris_mode_label.setWordWrap(True)
         ris_row.addWidget(self.ris_mode_label, 1)
         self.btn_copy_comp = QPushButton("複製比較段（不含參考欄）")
         self.btn_copy_comp.clicked.connect(self._copy_comparison)
@@ -159,6 +178,9 @@ class AssistantHandoffWindow(QDialog):
         self.btn_mark_saved = QPushButton("標記 RIS 已人工暫存")
         self.btn_mark_saved.clicked.connect(self._mark_manual_saved)
         ris_row.addWidget(self.btn_mark_saved)
+        self.btn_retry_stage = QPushButton("核對後重試暫存")
+        self.btn_retry_stage.clicked.connect(self._retry_stage)
+        ris_row.addWidget(self.btn_retry_stage)
         layout.addLayout(ris_row)
 
         self._poll_timer = QTimer(self)
@@ -245,8 +267,51 @@ class AssistantHandoffWindow(QDialog):
         try:
             self.session.complete(self.assistant_combo.currentText())
         except (OSError, ValueError, sync.Conflict) as exc:
-            self.status_label.setText(str(exc))
+            # Not published: RIS is never touched. A conflict has its own message already.
+            self.refresh_view()
+            if not isinstance(exc, sync.Conflict):
+                self.status_label.setText(str(exc))
+            return
+        self._start_stage()
+
+    def _start_stage(self, *, retry: bool = False) -> None:
+        """Temp-save the published draft once, if every gate is open. Otherwise leave it manual."""
+        profile, _why = ris_staging.local_gate(self._config_getter(), self._stage_profile)
+        if profile is None or (self.session.ris_state[0] != status.READY_MANUAL and not retry):
+            self.refresh_view()
+            return
+        job = self.session.begin_stage(self._stage_port(profile), auto=True, retry=retry)
+        if isinstance(job, pipeline.Outcome):
+            self.session.message += job.message
+            self.refresh_view()
+            return
+        # The agent answers one request at a time: no polling until the receipt is in.
+        self._resume_poll = self._poll_timer.isActive()
+        self._poll_timer.stop()
         self.refresh_view()
+        self._run_stage(lambda: self._stageReady.emit(job()))
+
+    def _finish_stage(self, outcome: pipeline.Outcome) -> None:
+        self.session.finish_stage(outcome)
+        done = self.session.published.draft.revision if self.session.published else 0
+        self.session.message = f"備稿第 {done} 版：{outcome.message}"
+        self.poller.reset()
+        if self._resume_poll:
+            self._poll_timer.start()
+        self.refresh_view()
+
+    def _confirm(self, title: str, text: str) -> bool:
+        buttons = QMessageBox.StandardButton
+        return QMessageBox.question(self, title, text, buttons.Yes | buttons.No, buttons.No) == buttons.Yes
+
+    def _retry_stage(self) -> None:
+        self.session.refresh_ris_state()
+        if not self.session.can_retry:
+            self.refresh_view()
+            return
+        if self._confirm("單獨重試暫存", "請先在 RIS 回查這張檢單。\n"
+                         "是否已確認目前尚未暫存，且內容為空白或未編輯的範本？"):
+            self._start_stage(retry=True)
 
     def _copy_comparison(self) -> None:
         text = self.session.comparison_text()
@@ -262,15 +327,19 @@ class AssistantHandoffWindow(QDialog):
         self.status_label.setText("已複製比較段（不含參考欄），請於 RIS 人工貼上暫存。")
 
     def _mark_manual_saved(self) -> None:
+        if self.session.ris_state[0] != status.READY_MANUAL and not self._confirm(
+                "標記 RIS 已人工暫存", "是否已回查 RIS 原單，確認內容正確且已暫存？"):
+            return
         outcome = self.session.mark_saved()
-        self.status_label.setText(outcome.message)
         self.refresh_view()
+        self.status_label.setText(outcome.message)
 
     def refresh_view(self) -> None:
         cur_role = handoff_role.role()
         role_text = handoff_role.ROLES.get(cur_role, "未設定（須設為助理端才能完成備稿）")
         self.role_label.setText(f"本機角色：{role_text}")
-        self.status_label.setText(self.session.message)
+        staging = self.session.staging
+        self.status_label.setText(session_mod.STAGING if staging else self.session.message)
 
         work = self.session.work
         self._updating_fields = True
@@ -293,26 +362,39 @@ class AssistantHandoffWindow(QDialog):
                     for c, val in enumerate(vals):
                         self.prior_table.setItem(r, c, QTableWidgetItem(val))
                 for key, edit in self.ref_edits.items():
-                    edit.setEnabled(True)
+                    edit.setEnabled(not staging)
                     edit.setText(getattr(work.reference, key))
         finally:
             self._updating_fields = False
 
-        has_work = work is not None
+        has_work = work is not None and not staging
         for btn in (self.btn_add_prior, self.btn_remove_prior, self.btn_first, self.btn_none,
                     self.btn_save_local, self.btn_discard):
             btn.setEnabled(has_work)
         self.btn_complete.setEnabled(not self.session.blocked())
         has_pub = self.session.published is not None
         self.btn_copy_comp.setEnabled(has_pub)
-        self.btn_mark_saved.setEnabled(has_pub)
-        if has_pub:
-            self.ris_mode_label.setText(
-                f"RIS 暫存狀態：已備妥第 {self.session.published.draft.revision} 版／RIS 待人工暫存"
-            )
-        else:
-            self.ris_mode_label.setText("RIS 暫存狀態：RIS 待人工暫存（預設人工暫存，不自動寫入 RIS）")
+        self.btn_mark_saved.setEnabled(has_pub and not staging)
+        self.btn_retry_stage.setEnabled(self.session.can_retry and not staging)
+        self.ris_mode_label.setText("RIS 暫存狀態：" + self._ris_text())
+
+    def _ris_text(self) -> str:
+        profile, why = ris_staging.local_gate(self._config_getter(), self._stage_profile)
+        self.btn_retry_stage.setVisible(profile is not None)
+        published = self.session.published
+        if published is None:
+            return (f"RIS 待人工暫存（{why}，不自動寫入 RIS）" if profile is None
+                    else "完成備稿後自動暫存這一筆")
+        if self.session.staging:
+            return f"第 {published.draft.revision} 版暫存中"
+        state, note = self.session.ris_state
+        if state == status.READY_MANUAL:
+            return f"已備妥第 {published.draft.revision} 版／RIS 待人工暫存" + (f"（{note or why}）" if note or why else "")
+        return f"第 {published.draft.revision} 版　{state}" + (f"（{note}）" if note else "")
 
     def closeEvent(self, event) -> None:
+        if self.session.staging:
+            event.ignore()  # closing now would lose the receipt
+            return
         self._poll_timer.stop()
         super().closeEvent(event)

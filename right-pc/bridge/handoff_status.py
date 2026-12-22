@@ -92,14 +92,19 @@ def classify(*, has_prior: bool, draft: int, receipts: list[store.Receipt],
             if older_saved and not mine else "")
     if mine:
         last = mine[-1].state
+        why = f"（{store.reason_text(mine[-1].reason)}）" if mine[-1].reason else ""
         if last == "saved":
             return SAVED, "", ""
         if last == "failed":
-            return FAILED, "確知未執行，核對後可單獨重試", ""
-        return UNKNOWN, "請回查原單，勿自動重試", ""
+            return FAILED, "確知未執行，核對後可單獨重試" + why, ""
+        return UNKNOWN, "請回查原單，勿自動重試" + why, ""
+    if receipts and receipts[-1].state in ("staging", "unknown"):
+        return UNKNOWN, f"第 {receipts[-1].draft_revision} 版暫存結果待確認，請回查原單，勿自動重試", ""
     if older_saved:
         return SAVED, note, ""
-    return (READY_AUTO if auto_stage else READY_MANUAL), "", ""
+    if receipts and receipts[-1].state == "failed":
+        note = f"第 {receipts[-1].draft_revision} 版暫存確知未執行，核對後可單獨暫存"
+    return (READY_AUTO if auto_stage else READY_MANUAL), note, ""
 
 
 def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,

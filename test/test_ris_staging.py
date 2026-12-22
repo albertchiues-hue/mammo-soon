@@ -1,0 +1,620 @@
+"""RIS 暫存的安全條件、版本化回執與助理畫面。全部使用虛構資料，不連線 RIS。"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from app import config as rp_config
+from app.report_generator import screening_report
+from app.ui_assistant_handoff import AssistantHandoffWindow
+from bridge import (
+    assistant_session as session_mod,
+    handoff_pipeline as pipeline,
+    handoff_role,
+    handoff_status as status,
+    handoff_store as store,
+    mammo_ris_inject as ris,
+    prior_comparison as prior,
+    prior_sync as sync,
+    ris_follow,
+    ris_staging as staging,
+)
+
+TARGET = ris_follow.Target("0012345", "Mg-0001", "2026-12-19")
+WHO = sync.ASSISTANTS[0]
+FOUND = sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),
+                              sync.Prior("2023-02-15", "external", "image_only")))
+MARKERS = ("> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
+           "> Small lymph nodes in the bilateral axilla, benign finding is considered.")
+
+
+def profile_doc(**changes) -> dict:
+    doc = {
+        "schema": 1, "verified": True, "checks": ["probe", "step2", "step3"],
+        "button": {"class": "ui.PohaiButton", "path": "F0/JPanel[0]/PohaiButton[0]", "text": "暫存", "tooltip": "",
+                   "actionCommand": "暫存", "name": "", "listeners": ["ui.Panel$1"]},
+        "statusAttr": "Reportstatus", "stageableStatuses": ["", "N"], "stagedStatuses": ["T"],
+        "guardAttrs": {"Lockflag": ["0"]}, "templateSha256": ["a" * 64],
+    }
+    doc.update(changes)
+    return doc
+
+
+def row(target=TARGET, **extra) -> dict:
+    return {"ok": True, "panelFound": True, "rowFound": True, "rowMatchesVisible": True,
+            "visiblePatientId": target.pid, "visibleAccessionNo": target.acc, "patientId": target.pid,
+            "accessionNo": target.acc + "001", "rawAccessNo": target.acc, "imageAccessNo": target.acc + "001",
+            "examDate": target.exam, **extra}
+
+
+class Port:
+    """A port that counts what reached the RIS."""
+    can_stage = True
+
+    def __init__(self, answer=("staged", ""), reply=None, before=None):
+        self.answer, self.reply, self.before = answer, reply or row(), before
+        self.orders: list[pipeline.StageOrder] = []
+
+    def read_row(self):
+        if self.before:
+            self.before()
+        return self.reply
+
+    def stage_once(self, order):
+        self.orders.append(order)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return pipeline.StageAnswer(*self.answer)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    monkeypatch.setattr(sync, "settings_path", lambda: tmp_path / "settings" / "prior-folder.json")
+    monkeypatch.setattr(sync, "configured_folder", lambda: shared)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    handoff_role.set_role("assistant")
+    return shared
+
+
+def publish(folder, result=None, previous=None, target=TARGET, **reference):
+    prepared = pipeline.prepare(target, result or sync.Result("first"), store.Reference(**reference))
+    return pipeline.publish(folder, prepared, assistant=WHO,
+                            prior_base=previous.prior if previous else sync.Snapshot(target.case),
+                            draft_base=previous.draft.revision if previous else 0)
+
+
+def run(folder, pub, port, **kw):
+    return pipeline.verify_and_stage(folder, pub, TARGET, port, **{"auto": True, **kw})
+
+
+# ------------------------------------------------------------------ gates
+
+
+def test_config_and_profile_gates_are_closed_by_default(tmp_path):
+    assert rp_config.DEFAULT_CONFIG["ris_auto_stage"] is False
+    assert rp_config.load_config(tmp_path / "none.json")["ris_auto_stage"] is False
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile_doc()), encoding="utf-8")
+    assert staging.local_gate({"ris_auto_stage": True}, path)[0] is not None
+    # Only a real JSON true counts, whatever the file next to it says.
+    for value in (False, None, 1, "true", "1", []):
+        assert staging.local_gate({"ris_auto_stage": value}, path)[0] is None
+    assert staging.local_gate({}, path)[0] is None
+    profile, why = staging.local_gate({"ris_auto_stage": True}, tmp_path / "missing.json")
+    assert profile is None and "暫存設定檔" in why
+
+
+def test_profile_path_is_next_to_the_app_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert staging.profile_path() == tmp_path / "MammoSoon" / "ris_staging_profile.json"
+    assert staging.profile_path().parent == rp_config.data_dir()
+
+
+@pytest.mark.parametrize("change", [
+    {"verified": False}, {"verified": "true"}, {"verified": 1}, {"schema": 2}, {"schema": True}, {"checks": []},
+    {"checks": ["probe", "step2"]}, {"checks": ["probe", "step3"]}, {"checks": ["step2", "step3"]},
+    {"checks": "probe step2 step3"}, {"button": None}, {"statusAttr": ""}, {"stageableStatuses": []},
+    {"stagedStatuses": []}, {"stagedStatuses": [""]}, {"stagedStatuses": ["N"]}, {"stagedStatuses": ["<len:3>"]},
+    {"stageableStatuses": ["<excluded>"]}, {"templateSha256": ["abc"]}, {"templateSha256": None},
+    {"guardAttrs": None}, {"guardAttrs": {"Lockflag": []}},
+    {"button": {**profile_doc()["button"], "listeners": []}}, {"button": {**profile_doc()["button"], "path": ""}},
+    {"button": {**profile_doc()["button"], "text": "存檔"}}, {"button": {"text": "暫存"}},
+])
+def test_unverified_or_incomplete_profile_is_refused(change):
+    with pytest.raises(ValueError):
+        staging.parse_profile(profile_doc(**change))
+
+
+def test_damaged_profile_files_are_refused(tmp_path):
+    path = tmp_path / "p.json"
+    for data in (b"", b"[]", b"{", b"\xff\xfe", b" " * (staging.PROFILE_LIMIT + 1)):
+        path.write_bytes(data)
+        with pytest.raises(ValueError):
+            staging.load_profile(path)
+
+
+@pytest.mark.parametrize("ping, ready", [
+    ({"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging", "stage_draft"]}, True),
+    # A high version number means nothing: Rad-Soon numbers its own builds.
+    ({"ok": True, "agentVersion": 99}, False),
+    ({"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging"]}, False),
+    ({"ok": True, "capabilities": "stage_draft raw_accession"}, False),
+    ({"ok": False, "capabilities": ["raw_accession", "stage_draft"]}, False),
+    (OSError(), False),
+])
+def test_agent_support_comes_from_ping_capabilities(monkeypatch, ping, ready):
+    def request(cmd, **_kw):
+        assert cmd == "ping"
+        if isinstance(ping, Exception):
+            raise ping
+        return ping
+    monkeypatch.setattr(ris, "_request", request)
+    assert staging.StagingPort(staging.parse_profile(profile_doc())).can_stage is ready
+
+
+def test_each_closed_gate_leaves_the_case_manual_and_writes_nothing(env):
+    pub = publish(env)
+    port = Port()
+    port.can_stage = False
+    assert run(env, pub, port).state == "manual"
+    assert run(env, pub, None).state == "manual"
+    assert run(env, pub, Port(), auto=False).state == "manual"
+    assert run(env, pub, Port(), auto="yes").state == "manual"
+    assert run(env, pub, pipeline.AgentPort()).state == "manual"
+    assert store.receipts(env, pub.case) == [] and port.orders == []
+    assert status.case_state(env, pub.case).state == status.READY_MANUAL
+
+
+# ------------------------------------------------------------------ one write
+
+
+def test_staged_once_with_only_the_comparison(env):
+    pub = publish(env, FOUND, op_site="Rt UOQ", surgery="excision", mass="Rt 2cm", note="screen_only")
+    port = Port()
+    out = run(env, pub, port)
+    assert out.state == "saved" and len(port.orders) == 1
+    order = port.orders[0]
+    assert order.target == TARGET and order.draft_revision == 1
+    assert (order.raw_access, order.image_access) == ("Mg-0001", "Mg-0001001")
+    assert order.comparison == prior.comparison_block(FOUND)
+    assert not any(word in order.comparison for word in ("Rt", "excision", "screen_only"))
+    receipts = store.receipts(env, pub.case)
+    assert [(r.state, r.op, r.reason) for r in receipts] == [("staging", order.op, ""), ("saved", order.op, "")]
+    # Same version again, with or without retry: refused, nothing reaches the RIS.
+    for retry in (False, True):
+        assert run(env, pub, port, retry=retry).state == "refused"
+    assert len(port.orders) == 1
+
+
+def test_newer_draft_after_staging_only_flags_the_difference(env):
+    v1 = publish(env)
+    port = Port()
+    run(env, v1, port)
+    v2 = publish(env, FOUND, previous=v1)
+    out = run(env, v2, port)
+    assert out.state == "refused" and "人工處理" in out.message
+    assert run(env, v2, port, retry=True).state == "refused" and len(port.orders) == 1
+    state = status.case_state(env, v2.case)
+    assert state.state == status.SAVED and "第 1 版" in state.note and "人工處理" in state.note
+    # The person who updated RIS by hand can record it.
+    assert pipeline.mark_manual_saved(env, v2).state == "saved"
+    assert status.case_state(env, v2.case).note == ""
+
+
+def test_known_failure_needs_a_confirmed_retry(env):
+    pub = publish(env)
+    bad = Port(("not_executed", "FOCUS_CHANGED"))
+    out = run(env, pub, bad)
+    assert out.state == "failed" and "焦點" in out.message
+    assert status.case_state(env, pub.case).state == status.FAILED
+    good = Port()
+    assert run(env, pub, good).state == "refused" and good.orders == []
+    assert run(env, pub, good, retry=True).state == "saved" and len(good.orders) == 1
+    assert good.orders[0].op != bad.orders[0].op
+    assert run(env, pub, good, retry=True).state == "refused"
+
+
+def test_failure_of_an_older_version_still_needs_the_re_check(env):
+    v1 = publish(env)
+    run(env, v1, Port(("not_executed", "EXISTING_TEXT")))
+    v2 = publish(env, FOUND, previous=v1)
+    port = Port()
+    assert run(env, v2, port).state == "refused" and port.orders == []
+    assert "第 1 版" in status.case_state(env, v2.case).note
+    assert run(env, v2, port, retry=True).state == "saved"
+
+
+@pytest.mark.parametrize("answer", [
+    ("ambiguous", "ROW_MOVED"), ("ambiguous", "NO_RECEIPT"), ("ambiguous", ""), ("anything", "X"),
+    TimeoutError(), OSError(), KeyError("x"),
+])
+def test_unclear_result_is_never_retried(env, answer):
+    v1 = publish(env)
+    port = Port(answer)
+    assert run(env, v1, port).state == "unknown"
+    assert status.case_state(env, v1.case).state == status.UNKNOWN
+    good = Port()
+    for retry in (False, True):
+        assert run(env, v1, good, retry=retry).state == "refused"
+    # A newer draft does not hide it and does not open the way either.
+    v2 = publish(env, FOUND, previous=v1)
+    state = status.case_state(env, v2.case)
+    assert state.state == status.UNKNOWN and "第 1 版" in state.note
+    for retry in (False, True):
+        assert run(env, v2, good, retry=retry).state == "refused"
+    assert good.orders == []
+    # Only a person who checked the original order settles it.
+    assert pipeline.mark_manual_saved(env, v2).state == "saved"
+    assert status.case_state(env, v2.case).state == status.SAVED
+    assert run(env, v2, good, retry=True).state == "refused" and good.orders == []
+
+
+def test_crash_after_the_intent_reads_as_unclear(env):
+    pub = publish(env)
+
+    class Killed(BaseException):
+        pass
+
+    with pytest.raises(Killed):
+        port = Port()
+        port.stage_once = lambda _order: (_ for _ in ()).throw(Killed())
+        run(env, pub, port)
+    assert [r.state for r in store.receipts(env, pub.case)] == ["staging"]
+    assert status.case_state(env, pub.case).state == status.UNKNOWN
+    assert run(env, pub, Port(), retry=True).state == "refused"
+
+
+def test_physician_or_new_draft_freezes_the_write(env):
+    pub = publish(env)
+    store.add_progress(env, pub.case, 1, "reading", base=0)
+    port = Port()
+    out = run(env, pub, port)
+    assert out.state == "refused" and "醫師" in out.message and port.orders == []
+    assert pipeline.mark_manual_saved(env, pub).state == "refused"
+
+
+def test_physician_starting_during_the_check_stops_the_write(env):
+    """The last look happens after the intent is stored and right before the agent is called."""
+    pub = publish(env)
+    port = Port(before=lambda: store.add_progress(env, pub.case, 1, "reading", base=0))
+    out = run(env, pub, port)
+    assert out.state == "failed" and "醫師" in out.message and port.orders == []
+    assert [r.reason for r in store.receipts(env, pub.case)] == ["", "STOPPED_BEFORE_WRITE"]
+
+
+def test_draft_changing_during_the_check_stops_the_write(env):
+    v1 = publish(env)
+    port = Port(before=lambda: publish(env, FOUND, previous=v1))
+    assert run(env, v1, port).state == "failed" and port.orders == []
+
+
+def test_two_computers_cannot_both_write(env):
+    pub = publish(env)
+    other = Port()
+    port = Port(before=lambda: run(env, pub, other))
+    assert run(env, pub, port).state == "refused"
+    assert len(other.orders) == 1 and port.orders == []
+
+
+@pytest.mark.parametrize("reply", [
+    row(visiblePatientId="12345", patientId="12345"), row(patientId="12345"), row(rawAccessNo="mg-0001"),
+    row(imageAccessNo="Mg-0002001"), row(rowAccessNo="Mg-0002"), row(examDate="2026-12-18"),
+    row(visibleAccessionNo="Mg-0002", accessionNo="Mg-0002", rawAccessNo="Mg-0002", imageAccessNo=""),
+    row(rawAccessNo="", imageAccessNo=""), {"ok": False, "error": "EDT_TIMEOUT"}, None,
+])
+def test_other_or_unclear_row_is_never_written(env, reply):
+    pub = publish(env)
+    port = Port(reply=reply)
+    port.reply = reply
+    assert run(env, pub, port).state == "refused"
+    assert port.orders == [] and store.receipts(env, pub.case) == []
+
+
+def test_unreachable_shared_folder_never_touches_ris(env, monkeypatch):
+    pub = publish(env)
+    port = Port()
+    assert pipeline.verify_and_stage(env / "gone", pub, TARGET, port, auto=True).state == "refused"
+    monkeypatch.setattr(store, "add_receipt", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    assert run(env, pub, port).state == "refused" and port.orders == []
+
+
+def test_old_prior_dates_stay_manual(env):
+    pub = publish(env, sync.Result("found", (sync.Prior("1999-05-01", "internal", "reported", "2"),)))
+    port = Port()
+    out = run(env, pub, port)
+    assert out.state == "manual" and "2000" in out.message and port.orders == []
+    with pytest.raises(ValueError):
+        pipeline.stage_comparison(sync.Result("failed"))
+
+
+# ------------------------------------------------------------------ receipts
+
+
+def _order(op="1" * 32):
+    return pipeline.StageOrder(TARGET, TARGET.acc, "", "> Comparison with previous study: No 第一次篩檢", 3, op)
+
+
+def _reply(**changes):
+    return {"ok": True, "receipt": True, "outcome": "staged", "reason": "", "opId": "1" * 32, "draftVersion": 3,
+            "caseKey": TARGET.case.key, "written": True, "clicked": True, "rolledBack": False, **changes}
+
+
+@pytest.mark.parametrize("resp, outcome, reason", [
+    (_reply(), "staged", ""),
+    (_reply(ok=False, outcome="not_executed", reason="EXISTING_TEXT", written=False, clicked=False),
+     "not_executed", "EXISTING_TEXT"),
+    (_reply(ok=False, outcome="not_executed", reason="FOCUS_CHANGED", clicked=False, rolledBack=True),
+     "not_executed", "FOCUS_CHANGED"),
+    (_reply(ok=False, outcome="ambiguous", reason="ROW_MOVED"), "ambiguous", "ROW_MOVED"),
+    (_reply(opId="2" * 32), "ambiguous", "RECEIPT_MISMATCH"),
+    (_reply(draftVersion=2), "ambiguous", "RECEIPT_MISMATCH"),
+    (_reply(draftVersion="3"), "ambiguous", "RECEIPT_MISMATCH"),
+    (_reply(caseKey="0" * 64), "ambiguous", "RECEIPT_MISMATCH"),
+    (_reply(clicked=False), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(outcome="not_executed", ok=False), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(outcome="not_executed", ok=False, clicked=False), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(outcome="done"), "ambiguous", "RECEIPT_INCONSISTENT"),
+    ({"ok": False, "error": "EDT_OUTCOME_UNKNOWN"}, "ambiguous", "NO_RECEIPT"),
+    ({"ok": True}, "ambiguous", "NO_RECEIPT"), (None, "ambiguous", "NO_RECEIPT"),
+])
+def test_only_a_complete_matching_receipt_counts(resp, outcome, reason):
+    assert staging.read_answer(resp, _order()) == pipeline.StageAnswer(outcome, reason)
+
+
+@pytest.mark.parametrize("error, outcome", [
+    (FileNotFoundError(), "not_executed"), (ConnectionRefusedError(), "not_executed"),
+    (TimeoutError(), "ambiguous"), (ConnectionResetError(), "ambiguous"), (ValueError(), "ambiguous"),
+])
+def test_port_errors(monkeypatch, error, outcome):
+    monkeypatch.setattr(ris, "_request", lambda *a, **k: (_ for _ in ()).throw(error))
+    assert staging.StagingPort(staging.parse_profile(profile_doc())).stage_once(_order()).outcome == outcome
+
+
+def test_port_sends_exact_identity_and_respects_the_process_guard(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ris, "_request", lambda cmd, **kw: calls.append((cmd, kw)) or _reply())
+    port = staging.StagingPort(staging.parse_profile(profile_doc()))
+    assert port.stage_once(_order()).outcome == "staged"
+    cmd, sent = calls.pop()
+    assert cmd == "stage_draft" and sent["target"]["patientId"] == "0012345" and sent["target"]["accessionNo"] == "Mg-0001"
+    assert sent["opId"] == "1" * 32 and sent["draftVersion"] == 3 and sent["timeout"] > 30
+    assert sent["profile"]["verified"] is True and sent["patientPath"] and sent["reportPath"]
+    monkeypatch.setattr(ris, "STATE_FILE", "no-such-file")
+    monkeypatch.setattr(ris, "AGENT_PROCESS_GUARD", lambda _port: "other RIS")
+    assert port.stage_once(_order()) == pipeline.StageAnswer("not_executed", "RIS_PROCESS_UNCERTAIN")
+    assert calls == []
+
+
+def test_older_receipts_keep_their_exact_bytes(env):
+    """A receipt written before reasons existed is still schema 1, byte for byte."""
+    pub = publish(env)
+    key, op = pub.case.key, "ab" * 16
+    old = (f'{{"at":"2026-12-18T09:00:00","case":{{"exam":"2026-12-19","key":"{key}"}},"draft":1,"kind":"ris",'
+           f'"op":"{op}","revision":1,"schema":1,"source":"agent","state":"failed"}}').encode()
+    path = env / f"ms-ris-{key}-00000001.json"
+    path.write_bytes(old)
+    assert store.receipts(env, pub.case)[0].reason == ""
+    before = {p.name: p.read_bytes() for p in env.iterdir()}
+    assert run(env, pub, Port(("not_executed", "DIALOG_OPEN")), retry=True).state == "failed"
+    after = {p.name: p.read_bytes() for p in env.iterdir()}
+    assert {k: after[k] for k in before} == before
+    assert sorted(after.keys() - before.keys()) == [f"ms-ris-{key}-00000002.json", f"ms-ris-{key}-00000003.json"]
+    newest = json.loads(after[f"ms-ris-{key}-00000003.json"])
+    assert newest["schema"] == 2 and newest["reason"] == "DIALOG_OPEN"
+    assert json.loads(after[f"ms-ris-{key}-00000002.json"])["schema"] == 1
+    with pytest.raises(sync.Conflict):
+        store.add_receipt(env, pub.case, 1, "saved", op, base=0)
+    assert path.read_bytes() == old
+    for name, data in after.items():
+        assert b"0012345" not in data and b"Mg-0001" not in data and "0012345" not in name
+
+
+@pytest.mark.parametrize("state, reason", [
+    ("failed", "free text"), ("failed", "病人"), ("saved", "NO_RECEIPT"), ("staging", "X"), ("unknown", "A" * 41)])
+def test_receipt_reason_is_only_a_code(state, reason):
+    with pytest.raises(ValueError):
+        store.Receipt(TARGET.case, 1, 1, state, "a" * 32, "2026-12-19T09:00:00", "agent", reason)
+
+
+def test_schema_and_reason_must_agree(env):
+    record = store.Receipt(TARGET.case, 1, 1, "failed", "a" * 32, "2026-12-19T09:00:00", "agent", "X1")
+    good = store._encode(record)
+    assert store._decode("ris", good, TARGET.case.key, 1, TARGET.case) == record
+    for bad in (good.replace(b'"schema":2', b'"schema":1'), good.replace(b'"reason":"X1"', b'"reason":""')):
+        with pytest.raises(ValueError):
+            store._decode("ris", bad, TARGET.case.key, 1, TARGET.case)
+
+
+# ------------------------------------------------------------------ RIS field names and final report
+
+
+def test_follow_accepts_raw_access_no_and_its_alias():
+    for name in ("rawAccessNo", "rowAccessNo"):
+        reply = row()
+        del reply["rawAccessNo"]
+        assert ris_follow.verify({**reply, name: "Mg-0001"}).target == TARGET
+        assert ris_follow.verify({**reply, name: "mg-0001"}).error == "ACC_MISMATCH"
+        assert ris_follow.verify({**reply, name: "Mg-0001002"}).error == "ACC_MISMATCH"
+    assert ris_follow.verify(row(rawAccessNo="Mg-0001", rowAccessNo="Mg-0002")).error == "ACC_MISMATCH"
+
+
+@pytest.mark.parametrize("result", [FOUND, sync.Result("first"), sync.Result("none")])
+def test_formal_report_replaces_the_staged_draft_completely(result):
+    staged = pipeline.stage_comparison(result) + "\n" + MARKERS
+    formal = screening_report("B", "", "> Comparison with previous study: Yes:\n>    2025/01/02 : BI-RADS category 1",
+                              order_name="高風險")
+    merged, action, _idx, _line1 = ris.replace_mammo_boilerplate(staged, formal)
+    assert action == "replaced_boilerplate" and merged == formal
+    assert merged.count("Comparison with previous study") == 1 and "2024/05/01" not in merged
+
+
+# ------------------------------------------------------------------ session and window
+
+
+def _session(env, tmp_path):
+    session = session_mod.AssistantSession(lambda: env, lambda: [], local=tmp_path / "local")
+    session.on_reading(ris_follow.Reading(True, TARGET))
+    session.set_state("first")
+    return session
+
+
+def test_session_freezes_the_case_while_staging(env, tmp_path):
+    session = _session(env, tmp_path)
+    pub = session.complete(WHO)
+    job = session.begin_stage(Port(), auto=True)
+    assert callable(job) and session.staging
+    other = ris_follow.Target("0099999", "Mg-0002", "2026-12-19")
+    session.on_reading(ris_follow.Reading(True, other))
+    assert session.work.target == TARGET and session.published is pub
+    assert session.blocked() == session_mod.STAGING
+    with pytest.raises(ValueError):
+        session.set_reference(note="late")
+    session.discard()
+    assert session.work.target == TARGET
+    assert session.begin_stage(Port(), auto=True).state == "refused"
+    assert session.mark_saved().state == "refused"
+    assert session.finish_stage(job()).state == "saved"
+    assert not session.staging and session.ris_state[0] == status.SAVED
+
+
+def test_session_refuses_offline_unpublished_dirty_and_other_roles(env, tmp_path):
+    session = _session(env, tmp_path)
+    port = Port()
+    assert session.stage(port, auto=True).state == "refused"  # not published yet
+    session.complete(WHO)
+    session.set_reference(note="edited")
+    assert session.stage(port, auto=True).state == "refused"  # unpublished edit
+    session.complete(WHO)
+    session.on_reading(ris_follow.Reading(False, offline=True))
+    assert session.stage(port, auto=True).state == "refused"
+    session.on_reading(ris_follow.Reading(True, TARGET))
+    handoff_role.set_role("doctor")
+    assert session.stage(port, auto=True).state == "refused"
+    handoff_role.set_role("assistant")
+    assert port.orders == []
+    assert session.stage(port, auto=True).state == "saved"
+
+
+@pytest.fixture
+def window(env, tmp_path):
+    QApplication.instance() or QApplication([])
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile_doc()), encoding="utf-8")
+    made = []
+
+    def make(port, *, auto=True, profile=path, run_stage=lambda job: job()):
+        win = AssistantHandoffWindow(
+            shared=lambda: env, records=lambda: [], read_row=row, local=tmp_path / "local",
+            clipboard_writer=lambda _t: None, auto_poll=False, config_getter=lambda: {"ris_auto_stage": auto},
+            stage_profile=profile, stage_port=lambda _profile: port, run_stage=run_stage)
+        win._on_stable_reading(ris_follow.Reading(True, TARGET))
+        made.append(win)
+        return win
+    yield make
+    for win in made:
+        win.session.staging = False
+        win.close()
+
+
+def _finish(win):
+    for _ in range(100):
+        QTest.qWait(5)
+        if not win.session.staging:
+            return
+    raise AssertionError("staging did not finish")
+
+
+def test_window_manual_by_default(window, tmp_path):
+    port = Port()
+    for kw in ({"auto": False}, {"profile": tmp_path / "missing.json"}):
+        win = window(port, **kw)
+        win._set_state("first")
+        win._complete()
+        assert "RIS 待人工暫存" in win.ris_mode_label.text()
+        assert win.btn_mark_saved.isEnabled() and win.btn_retry_stage.isHidden()
+    assert port.orders == []
+
+
+def test_window_stages_after_publishing_and_blocks_meanwhile(window, env):
+    jobs = []
+    port = Port()
+    win = window(port, run_stage=jobs.append)
+    win._set_state("first")
+    win._complete()
+    assert store.read_draft(env, TARGET.case).draft.revision == 1 and port.orders == []
+    assert "暫存中" in win.ris_mode_label.text() and win.status_label.text() == session_mod.STAGING
+    for button in (win.btn_complete, win.btn_mark_saved, win.btn_discard, win.btn_retry_stage, win.btn_add_prior):
+        assert not button.isEnabled()
+    assert not win.close()  # closing now would lose the receipt
+    jobs.pop()()
+    _finish(win)
+    assert len(port.orders) == 1
+    assert "RIS 已暫存" in win.ris_mode_label.text() and not win.btn_retry_stage.isEnabled()
+
+    # Editing afterwards only updates the shared draft and flags the difference.
+    win.ref_edits["note"].setText("changed")
+    win._complete()
+    assert jobs == [] and len(port.orders) == 1
+    assert "人工處理" in win.status_label.text() and "第 1 版" in win.ris_mode_label.text()
+
+
+def test_window_failed_publish_never_touches_ris(window, monkeypatch):
+    port = Port()
+    win = window(port)
+    win._set_state("first")
+    for error in (OSError("shared folder"), sync.Conflict("newer")):
+        monkeypatch.setattr(pipeline, "publish", lambda *a, _e=error, **k: (_ for _ in ()).throw(_e))
+        win._complete()
+        assert win.session.published is None and not win.session.staging
+    assert port.orders == [] and "版本衝突" in win.status_label.text()
+
+
+def test_window_retry_only_after_the_re_check(window):
+    port = Port(("not_executed", "DIALOG_OPEN"))
+    win = window(port)
+    win._set_state("first")
+    win._complete()
+    _finish(win)
+    assert "暫存失敗" in win.ris_mode_label.text() and win.btn_retry_stage.isEnabled()
+    asked = []
+    win._confirm = lambda title, _text: asked.append(title) or False
+    win._retry_stage()
+    assert len(asked) == 1 and len(port.orders) == 1
+    port.answer = ("staged", "")
+    win._confirm = lambda *_a: True
+    win._retry_stage()
+    _finish(win)
+    assert len(port.orders) == 2 and "RIS 已暫存" in win.ris_mode_label.text()
+
+
+def test_window_unclear_result_offers_no_retry_only_a_checked_mark(window):
+    port = Port(("ambiguous", "ROW_MOVED"))
+    win = window(port)
+    win._set_state("first")
+    win._complete()
+    _finish(win)
+    assert "結果待確認" in win.ris_mode_label.text() and not win.btn_retry_stage.isEnabled()
+    win._confirm = lambda *_a: pytest.fail("no retry may be offered")
+    win._retry_stage()
+    assert len(port.orders) == 1
+    win._confirm = lambda *_a: False
+    win._mark_manual_saved()
+    assert "結果待確認" in win.ris_mode_label.text()
+    win._confirm = lambda *_a: True
+    win._mark_manual_saved()
+    assert "RIS 已暫存" in win.ris_mode_label.text() and len(port.orders) == 1
+
+
+def test_window_has_no_formal_action(window):
+    from PySide6.QtWidgets import QPushButton
+    labels = " ".join(b.text() for b in window(Port()).findChildren(QPushButton))
+    assert not any(word in labels for word in ("存檔", "發送", "簽核", "送出"))

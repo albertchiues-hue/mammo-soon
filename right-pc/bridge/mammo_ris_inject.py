@@ -273,6 +273,17 @@ def _request(cmd: str, timeout: float = 4.0, **params: Any) -> Dict[str, Any]:
     return json.loads(buf.decode("utf-8"))
 
 
+def agent_process_problem() -> str:
+    """Why nothing may be written through the agent that answers now, or ""."""
+    if AGENT_PROCESS_GUARD is None:
+        return ""
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return AGENT_PROCESS_GUARD(int(json.load(f)["port"]))
+    except Exception as exc:
+        return type(exc).__name__
+
+
 def _fail(code: str, raw: Optional[Dict[str, Any]] = None, extra: str = "") -> InjectResult:
     msg = ERROR_MESSAGES.get(code.split(":")[0], code)
     if extra:
@@ -705,14 +716,9 @@ def inject_mammo_report(
         return _fail(str(ping.get("error") or "BRIDGE_NOT_RUNNING"), ping)
     if int(ping.get("agentVersion") or 0) < MIN_AGENT_VERSION:
         return _fail("AGENT_TOO_OLD", ping)
-    if AGENT_PROCESS_GUARD is not None:
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                problem = AGENT_PROCESS_GUARD(int(json.load(f)["port"]))
-        except Exception as exc:
-            problem = f"{type(exc).__name__}"
-        if problem:
-            return _fail("RIS_PROCESS_UNCERTAIN", extra=problem)
+    problem = agent_process_problem()
+    if problem:
+        return _fail("RIS_PROCESS_UNCERTAIN", extra=problem)
 
     sel = load_selectors()
     try:

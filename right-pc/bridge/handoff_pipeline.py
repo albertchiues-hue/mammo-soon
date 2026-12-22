@@ -7,9 +7,9 @@ Nothing is retried blindly. A later batch controller (plan C) may feed approved
 drafts through the same steps one by one.
 
 RIS temp-save stays manual by default ("RIS 待人工暫存"). An automatic write
-needs both the `auto` setting and an agent that offers a dedicated single-case
-temp-save action; RisBridgeAgent has none until it is validated in the
-hospital's authorised test environment, so production never writes here.
+needs the `auto` setting and a port that can stage. bridge.ris_staging offers
+one only with a hospital-verified profile and an agent that has the dedicated
+single-case action. The write follows a published draft, never precedes it.
 """
 from __future__ import annotations
 
@@ -19,18 +19,11 @@ from typing import Protocol
 
 from . import handoff_store as store
 from . import prior_sync as sync
-from .prior_comparison import comparison_block
+from .prior_comparison import comparison_block, comparison_rows
 from .ris_follow import Target, verify
 
-# The RIS template the physician's formal report replaces later. Kept below the
-# staged comparison so mammo_ris_inject finds its anchor and removes the draft.
-TEMPLATE = ("> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
-            "> Small lymph nodes in the bilateral axilla, benign finding is considered.")
-# Exam texts confirmed on site to be the untouched template. Empty until the
-# authorised test environment confirms them, so only a blank Exam is accepted.
-VERIFIED_TEMPLATES: tuple[str, ...] = ()
-
 MANUAL = "manual"
+MANUAL_MESSAGE = "RIS 待人工暫存：請在 RIS 貼上比較段並按暫存，再按「標記 RIS 已人工暫存」。"
 
 
 @dataclass(frozen=True)
@@ -85,12 +78,31 @@ def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draf
     return published
 
 
-def staged_text(result: sync.Result) -> str:
-    """Only the checked comparison, above the template the final report replaces."""
-    block = comparison_block(result)
-    if not block:
+def stage_comparison(result: sync.Result) -> str:
+    """The checked comparison paragraph: the only text an automatic temp-save may write."""
+    if result.state not in ("found", "first", "none"):
         raise ValueError("查詢失敗須人工補核。")
-    return block + "\n" + TEMPLATE
+    if any(taken < "2000" for taken, _label in comparison_rows(result)):
+        # The later formal report only recognises 20YY dates when it replaces the draft.
+        raise ValueError("含 2000 年以前的舊片日期。")
+    return comparison_block(result)
+
+
+@dataclass(frozen=True)
+class StageOrder:
+    """Everything one temp-save may use. Immutable, for one draft revision and one operation."""
+    target: Target
+    raw_access: str       # the worklist row's own accessions, exactly as read
+    image_access: str
+    comparison: str
+    draft_revision: int
+    op: str
+
+
+@dataclass(frozen=True)
+class StageAnswer:
+    outcome: str          # staged | not_executed | anything else is ambiguous
+    reason: str = ""      # a fixed code, never free text
 
 
 class RisPort(Protocol):
@@ -98,40 +110,36 @@ class RisPort(Protocol):
 
     def read_row(self) -> dict: ...
 
-    def read_exam_text(self, target: Target) -> str: ...
-
-    def stage_once(self, target: Target, text: str, expected_text: str, op: str) -> str:
-        """"saved" with a durable receipt, "not_executed" when known not done; anything else is unknown."""
+    def stage_once(self, order: StageOrder) -> StageAnswer:
+        """Temp-save once. "staged" and "not_executed" only when that is known for certain."""
 
 
-def _ops(receipts: list[store.Receipt], draft_revision: int) -> dict[str, str]:
-    """Final state per operation for one draft revision."""
-    finals: dict[str, str] = {}
-    for receipt in receipts:
-        if receipt.draft_revision == draft_revision:
-            finals[receipt.op] = receipt.state
-    return finals
+def _write_check(folder: Path, published: store.Published, *, retry: bool = False,
+                 own_op: str = "") -> tuple[str, int]:
+    """(why this draft revision may not be written now or "", newest receipt revision)."""
+    case, revision = published.case, published.draft.revision
+    known = store.listing(folder)
+    base = known.revision("ris", case.key)
+    if known.revision("draft", case.key) != revision:
+        return "備稿版本已更動，不自動寫入 RIS，請重新核對。", base
+    if known.revision("read", case.key):
+        return "醫師已開始判讀，已凍結助理端自動寫入。", base
+    receipts = [r for r in store.receipts(folder, case, known) if r.op != own_op]
+    if any(r.draft_revision > revision for r in receipts):
+        return "RIS 回執與備稿版本不同步，請人工核對。", base
+    finals = {r.op: r for r in receipts}  # last receipt of each operation
+    if any(r.state == "saved" and r.draft_revision < revision for r in finals.values()):
+        return "RIS 已暫存較舊版本，備稿差異請人工處理，不自動再寫。", base
+    if any(r.state != "failed" for r in finals.values()):
+        return "這張檢單已寫過或結果待確認，請回查原單，不自動重試。", base
+    if finals and not retry:
+        return "上次確知未執行，請核對後再單獨重試。", base
+    return "", base
 
 
 def blocked(folder: Path, published: store.Published, *, retry: bool = False) -> str:
     """Why this draft revision may not be written to RIS now, or ""."""
-    case = published.case
-    known = store.listing(folder)
-    if known.revision("draft", case.key) != published.draft.revision:
-        return "備稿版本已更動，不自動寫入 RIS，請重新核對。"
-    if known.revision("read", case.key):
-        return "醫師已開始判讀，已凍結助理端自動寫入。"
-    receipts = store.receipts(folder, case, known)
-    if any(r.draft_revision > published.draft.revision for r in receipts):
-        return "RIS 回執與備稿版本不同步，請人工核對。"
-    if any(r.state == "saved" and r.draft_revision < published.draft.revision for r in receipts):
-        return "RIS 已暫存較舊版本，備稿差異請人工處理，不自動再寫。"
-    finals = _ops(receipts, published.draft.revision)
-    if any(state in ("staging", "saved", "unknown") for state in finals.values()):
-        return "這一版已寫過或結果待確認，請回查原單，不自動重試。"
-    if finals and not retry:
-        return "上次確知未執行，請核對後再單獨重試。"
-    return ""
+    return _write_check(folder, published, retry=retry)[0]
 
 
 def verify_and_stage(folder: Path, published: store.Published, target: Target, port: RisPort | None,
@@ -139,56 +147,89 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     """Step 4: re-check everything, then temp-save once (or leave it to the user)."""
     if target.case != published.case:
         return Outcome("refused", "RIS 目前檢單與備稿不符，已停止。")
-    reason = blocked(folder, published, retry=retry)
+    try:
+        reason, base = _write_check(folder, published, retry=retry)
+    except (OSError, ValueError):
+        return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
     if reason:
         return Outcome("refused", reason)
-    if not auto or port is None or not getattr(port, "can_stage", False):
-        return Outcome(MANUAL, "RIS 待人工暫存：請在 RIS 貼上比較段並按暫存，再按「已人工暫存」。")
-    reading = verify(port.read_row())
+    if auto is not True or port is None or getattr(port, "can_stage", False) is not True:
+        return Outcome(MANUAL, MANUAL_MESSAGE)
+    try:
+        comparison = stage_comparison(published.result)
+    except ValueError as exc:
+        return Outcome(MANUAL, f"{exc}{MANUAL_MESSAGE}")
+    try:
+        row = port.read_row()
+    except Exception:
+        row = {}
+    reading = verify(row)
     if not reading.ok or reading.target != target:
         return Outcome("refused", reading.message or "RIS 目前檢單已改變，已停止。")
-    current = port.read_exam_text(target)  # fresh read, never the text seen when opened
-    if current.strip() and current not in VERIFIED_TEMPLATES:
-        return Outcome("refused", "RIS 已有內容（既有暫存、完成、鎖定或未知文字），交人工處理。")
-    text = staged_text(published.result)
-    known = store.listing(folder)
-    base = known.revision("ris", published.case.key)
+    raw, image = str(row.get("rawAccessNo") or ""), str(row.get("imageAccessNo") or "")
+    if not raw and not image:
+        return Outcome("refused", "RIS 橋接未提供清單檢單號，無法核對，未寫入 RIS。")
     op = store.new_op()
     try:  # intent first: a crash or timeout can never look unwritten
         store.add_receipt(folder, published.case, published.draft.revision, "staging", op, base=base)
     except (sync.Conflict, OSError, ValueError):
         return Outcome("refused", "無法記錄暫存意圖，未寫入 RIS。")
+    try:  # last look: the physician or another draft may have come in meanwhile
+        reason = _write_check(folder, published, retry=retry, own_op=op)[0]
+    except (OSError, ValueError):
+        reason = "無法核對共用紀錄。"
+    if reason:
+        stopped = confirm(folder, published, "failed", op, source="agent", reason="STOPPED_BEFORE_WRITE")
+        return Outcome(stopped.state, f"{reason}未寫入 RIS。", stopped.receipt)
     try:
-        answer = port.stage_once(target, text, current, op)
+        answer = port.stage_once(StageOrder(target, raw, image, comparison, published.draft.revision, op))
+        outcome, code = answer.outcome, answer.reason
     except Exception:
-        answer = "unknown"
-    state = {"saved": "saved", "not_executed": "failed"}.get(answer, "unknown")
-    return confirm(folder, published, state, op, source="agent")
+        outcome, code = "ambiguous", "NO_RECEIPT"
+    state = {"staged": "saved", "not_executed": "failed"}.get(outcome, "unknown")
+    if state == "saved":
+        code = ""
+    elif not store.RIS_REASON.fullmatch(code or ""):
+        code = "UNSPECIFIED"
+    return confirm(folder, published, state, op, source="agent", reason=code)
 
 
 def confirm(folder: Path, published: store.Published, state: str, op: str | None = None,
-            *, source: str = "manual") -> Outcome:
+            *, source: str = "manual", reason: str = "") -> Outcome:
     """Step 5: record the receipt (or the user's check of the original order)."""
     messages = {"saved": "RIS 已暫存。", "failed": "暫存失敗（確知未執行），核對後可單獨重試。",
                 "unknown": "結果待確認：請回查原單，勿自動重試。"}
     try:
         base = store.listing(folder).revision("ris", published.case.key)
         receipt = store.add_receipt(folder, published.case, published.draft.revision, state,
-                                    op or store.new_op(), base=base, source=source)
+                                    op or store.new_op(), base=base, source=source, reason=reason)
     except (sync.Conflict, OSError, ValueError):
         return Outcome("unknown", "回執未能記錄，結果待確認：請回查原單。")
-    return Outcome(state, messages[state], receipt)
+    return Outcome(state, messages[state] + (f"（{store.reason_text(reason)}）" if reason else ""), receipt)
 
 
 def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
-    """The assistant temp-saved in RIS by hand and checked the order."""
-    if store.listing(folder).revision("draft", published.case.key) != published.draft.revision:
-        return Outcome("refused", "備稿版本已更動，請重新核對。")
+    """The assistant temp-saved in RIS by hand, or found it saved when checking the order.
+
+    This is also how an unclear result or a newer draft after an earlier temp-save is settled.
+    """
+    case, revision = published.case, published.draft.revision
+    try:
+        known = store.listing(folder)
+        if known.revision("draft", case.key) != revision:
+            return Outcome("refused", "備稿版本已更動，請重新核對。")
+        if known.revision("read", case.key):
+            return Outcome("refused", "醫師已開始判讀，請人工核對。")
+        mine = [r for r in store.receipts(folder, case, known) if r.draft_revision == revision]
+    except (OSError, ValueError):
+        return Outcome("refused", "無法核對共用紀錄，未標記。")
+    if mine and mine[-1].state == "saved":
+        return Outcome("refused", "這一版已記錄 RIS 已暫存。")
     return confirm(folder, published, "saved", source="manual")
 
 
 class AgentPort:
-    """RisBridgeAgent on this PC. Reads only; it has no dedicated temp-save action yet."""
+    """Read-only view of RisBridgeAgent on this PC. bridge.ris_staging adds the temp-save."""
     can_stage = False
 
     def read_row(self) -> dict:
@@ -197,8 +238,5 @@ class AgentPort:
         return ris._request("read_worklist_row", timeout=3.0, patientPath=sel.get("patientPath"),
                             accessionPath=sel.get("accessionPath"))
 
-    def read_exam_text(self, target: Target) -> str:
-        raise NotImplementedError
-
-    def stage_once(self, target, text, expected_text, op) -> str:
-        raise NotImplementedError
+    def stage_once(self, order: StageOrder) -> StageAnswer:
+        return StageAnswer("not_executed", "NOT_SUPPORTED")

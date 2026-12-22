@@ -1,0 +1,182 @@
+"""The gates and the port for one automatic RIS temp-save (暫存). Off by default.
+
+All of these are required, otherwise the case stays "RIS 待人工暫存":
+
+* config ris_auto_stage is exactly true (default false);
+* %LOCALAPPDATA%\\MammoSoon\\ris_staging_profile.json is hospital-verified: "verified": true
+  and "checks" holding "probe", "step2" and "step3". tools/ris-probe/ris_staging_probe.py
+  drafts it, always unverified;
+* the running RisBridgeAgent reports stage_draft in its ping capabilities. The version number
+  is not used: Rad-Soon ships builds of the same agent under its own numbers.
+
+The agent does the checking and the writing on the RIS's own event thread, and answers with a
+receipt. Only a complete receipt for exactly this case, draft revision and operation counts.
+No receipt, a timeout or a receipt that does not add up is always ambiguous.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import mammo_ris_inject as ris
+from .handoff_pipeline import AgentPort, StageAnswer, StageOrder
+
+PROFILE_NAME = "ris_staging_profile.json"
+PROFILE_SCHEMA = 1
+PROFILE_LIMIT = 64 * 1024
+CHECKS = ("probe", "step2", "step3")
+BUTTON_KEYS = ("class", "path", "text", "tooltip", "actionCommand", "name")
+CAPABILITIES = ("stage_draft", "raw_accession")
+# Longer than the agent's own limits (write 7 s, click 10 s, receipt about 9 s).
+STAGE_TIMEOUT = 40.0
+
+_ATTR = re.compile(r"[A-Za-z_][A-Za-z0-9_.$-]{0,60}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def profile_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return Path(base) / "MammoSoon" / PROFILE_NAME
+
+
+@dataclass(frozen=True)
+class Profile:
+    """What the hospital test confirmed about the RIS's staging button and status."""
+    button: dict
+    status_attr: str
+    stageable: tuple[str, ...]
+    staged: tuple[str, ...]
+    templates: tuple[str, ...] = ()
+    guards: dict = field(default_factory=dict)
+
+    def request(self) -> dict:
+        """The profile as the agent expects it; it repeats every check itself."""
+        return {"schema": PROFILE_SCHEMA, "verified": True, "checks": list(CHECKS), "button": dict(self.button),
+                "statusAttr": self.status_attr, "stageableStatuses": list(self.stageable),
+                "stagedStatuses": list(self.staged), "templateSha256": list(self.templates),
+                "guardAttrs": {k: list(v) for k, v in self.guards.items()}}
+
+
+def _strings(value, *, allow_blank: bool = False) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError
+    # "<len:5>" and the like are the probe's redactions, never something to compare with.
+    if any(v.startswith("<") or (not v and not allow_blank) for v in value):
+        raise ValueError
+    return tuple(value)
+
+
+def parse_profile(doc) -> Profile:
+    """A verified profile, or ValueError. Anything missing, extra-loose or redacted is refused."""
+    if not isinstance(doc, dict) or type(doc.get("schema")) is not int or doc["schema"] != PROFILE_SCHEMA:
+        raise ValueError("暫存設定檔格式不符。")
+    if doc.get("verified") is not True:
+        raise ValueError("暫存設定檔尚未經院內驗證。")
+    checks = doc.get("checks")
+    if not isinstance(checks, list) or any(c not in checks for c in CHECKS):
+        raise ValueError("暫存設定檔缺少院內驗證項目。")
+    try:
+        raw = doc["button"]
+        button = {k: raw[k] for k in BUTTON_KEYS}
+        if not all(isinstance(v, str) for v in button.values()) or not button["class"] or not button["path"]:
+            raise ValueError
+        button["listeners"] = list(_strings(raw["listeners"]))
+        if not button["listeners"] or "暫存" not in button["text"] + button["tooltip"]:
+            raise ValueError
+        stageable = _strings(doc["stageableStatuses"], allow_blank=True)
+        staged = _strings(doc["stagedStatuses"])
+        templates = _strings(doc["templateSha256"])
+        guards = {k: _strings(v, allow_blank=True) for k, v in doc["guardAttrs"].items()}
+        if (not _ATTR.fullmatch(doc["statusAttr"]) or not stageable or not staged or set(stageable) & set(staged)
+                or not all(_SHA256.fullmatch(t) for t in templates)
+                or not all(_ATTR.fullmatch(k) and v for k, v in guards.items())):
+            raise ValueError
+        return Profile(button, doc["statusAttr"], stageable, staged, templates, guards)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise ValueError("暫存設定檔內容不完整。") from None
+
+
+def load_profile(path: Path | None = None) -> Profile:
+    path = path or profile_path()
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(PROFILE_LIMIT + 1)
+    except FileNotFoundError:
+        raise ValueError("沒有院內驗證的暫存設定檔。") from None
+    except OSError:
+        raise ValueError("暫存設定檔無法讀取。") from None
+    try:
+        if len(data) > PROFILE_LIMIT:
+            raise ValueError
+        doc = json.loads(data.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise ValueError("暫存設定檔無法解析。") from None
+    return parse_profile(doc)
+
+
+def local_gate(config: dict, path: Path | None = None) -> tuple[Profile | None, str]:
+    """(profile, "") when this PC allows automatic staging, else (None, why). Never contacts RIS."""
+    if config.get("ris_auto_stage") is not True:
+        return None, "未啟用自動暫存"
+    try:
+        return load_profile(path), ""
+    except ValueError as exc:
+        return None, str(exc).rstrip("。")
+
+
+def read_answer(resp, order: StageOrder) -> StageAnswer:
+    """Trust a receipt only if it is for this very operation and does not contradict itself."""
+    if not isinstance(resp, dict) or resp.get("receipt") is not True:
+        return StageAnswer("ambiguous", "NO_RECEIPT")
+    version = resp.get("draftVersion")
+    if (resp.get("opId") != order.op or resp.get("caseKey") != order.target.case.key
+            or type(version) is not int or version != order.draft_revision):
+        return StageAnswer("ambiguous", "RECEIPT_MISMATCH")
+    flags = tuple(resp.get(k) for k in ("written", "clicked", "rolledBack"))
+    outcome, reason = resp.get("outcome"), str(resp.get("reason") or "")
+    if outcome == "staged" and resp.get("ok") is True and flags == (True, True, False) and not reason:
+        return StageAnswer("staged")
+    if outcome == "not_executed" and flags in ((False, False, False), (True, False, True)):
+        return StageAnswer("not_executed", reason)
+    if outcome == "ambiguous":
+        return StageAnswer("ambiguous", reason)
+    return StageAnswer("ambiguous", "RECEIPT_INCONSISTENT")
+
+
+class StagingPort(AgentPort):
+    """RisBridgeAgent on this PC, for exactly one verified temp-save per call."""
+
+    def __init__(self, profile: Profile):
+        self.profile = profile
+
+    @property
+    def can_stage(self) -> bool:  # type: ignore[override]
+        try:
+            ping = ris._request("ping", timeout=1.5)
+        except Exception:
+            return False
+        offered = ping.get("capabilities") if isinstance(ping, dict) and ping.get("ok") is True else None
+        return isinstance(offered, list) and all(c in offered for c in CAPABILITIES)
+
+    def stage_once(self, order: StageOrder) -> StageAnswer:
+        if ris.agent_process_problem():
+            return StageAnswer("not_executed", "RIS_PROCESS_UNCERTAIN")
+        sel = ris.load_selectors()
+        target = order.target
+        try:
+            resp = ris._request(
+                "stage_draft", timeout=STAGE_TIMEOUT,
+                opId=order.op, caseKey=target.case.key, draftVersion=order.draft_revision,
+                target={"patientId": target.pid, "accessionNo": target.acc, "rawAccessNo": order.raw_access,
+                        "imageAccessNo": order.image_access, "examDate": target.exam},
+                comparison=order.comparison, profile=self.profile.request(),
+                patientPath=sel.get("patientPath"), accessionPath=sel.get("accessionPath"),
+                reportPath=sel.get("reportPath"))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return StageAnswer("not_executed", "BRIDGE_NOT_RUNNING")  # nothing was ever sent
+        except Exception:
+            return StageAnswer("ambiguous", "NO_RECEIPT")
+        return read_answer(resp, order)

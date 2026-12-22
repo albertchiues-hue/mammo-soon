@@ -829,6 +829,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         from PySide6.QtWidgets import QApplication
         from app.ui_assistant_handoff import AssistantHandoffWindow
 
+        if ris_bridge_setup.ris_private_jre_enabled(_settings_dir()):
+            mammo_ris_inject.AGENT_PROCESS_GUARD = ris_private_jre.agent_process_problem
         qt_app = QApplication(sys.argv)
         win = AssistantHandoffWindow()
         win.show()
