@@ -73,10 +73,11 @@ def verify(resp: dict) -> Reading:
     if visible_pid != row_pid:
         return Reading(False, error="PID_MISMATCH", message="RIS 畫面與檢單的病歷號不一致，已停止。")
     target = Target(visible_pid, visible_acc, exam)
-    # Agent v12 also reports the raw row accessions. Every one that is present,
-    # and the resolved one, must name this order exactly.
+    # Agent v12 and later also report the raw row accessions (rowAccessNo is an
+    # older alias of rawAccessNo). Every one that is present, and the resolved
+    # one, must name this order exactly.
     row_accs = [str(resp.get("accessionNo") or "")]
-    row_accs += [str(resp[k]) for k in ("rowAccessNo", "imageAccessNo") if str(resp.get(k) or "")]
+    row_accs += [str(resp[k]) for k in ("rawAccessNo", "rowAccessNo", "imageAccessNo") if str(resp.get(k) or "")]
     if not all(row_accs) or not all(target.names(a) for a in row_accs):
         return Reading(False, error="ACC_MISMATCH", message="RIS 畫面與檢單的檢單號無法唯一對應，已停止。")
     try:

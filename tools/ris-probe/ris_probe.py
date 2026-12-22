@@ -10,6 +10,7 @@ if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "right-pc"))
 
 from bridge.mammo_ris_inject import _request
+import ris_staging_probe
 
 TABLE = re.compile(r"rows=([0-9]{1,9}),cols=([0-9]{1,5}),selRow=(-?[0-9]{1,9})")
 WINDOW = re.compile(r"(F[0-9]+(?:/W[0-9]+)*)/JRootPane\[[0-9]+\]/")
@@ -196,7 +197,9 @@ def main():
                ttk.Button(controls, text="PACS 清單結構",
                           command=lambda: start_check("正在檢查 G3PACS 清單…", inspect_pacs)),
                ttk.Button(controls, text="PACS 欄位檢查", command=check_columns),
-               ttk.Button(controls, text="PACS 下方報告", command=check_report)]
+               ttk.Button(controls, text="PACS 下方報告", command=check_report),
+               ttk.Button(controls, text="RIS 暫存結構",
+                          command=lambda: start_check("正在檢查 RIS 暫存結構…", ris_staging_probe.live_summary))]
     for i, button in enumerate(buttons):
         button.grid(row=i // 3, column=i % 3, sticky="ew", padx=(0, 10), pady=3, ipadx=5, ipady=4)
     box = ttk.Frame(panel)

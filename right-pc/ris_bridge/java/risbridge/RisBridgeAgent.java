@@ -3,6 +3,7 @@ package risbridge;
 import java.awt.AWTEvent;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.Dialog;
 import java.awt.Dimension;
 import java.awt.EventQueue;
 import java.awt.Frame;
@@ -12,6 +13,7 @@ import java.awt.Point;
 import java.awt.TextComponent;
 import java.awt.Toolkit;
 import java.awt.Window;
+import java.awt.event.ActionListener;
 import java.awt.event.InputEvent;
 import java.awt.event.InputMethodEvent;
 import java.awt.event.KeyEvent;
@@ -28,6 +30,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.security.AccessController;
+import java.security.MessageDigest;
 import java.security.PrivilegedAction;
 import java.security.SecureRandom;
 import java.text.AttributedCharacterIterator;
@@ -36,12 +39,16 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.swing.AbstractButton;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JEditorPane;
 import javax.swing.JLabel;
+import javax.swing.JMenu;
+import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
@@ -51,6 +58,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.border.Border;
 import javax.swing.border.CompoundBorder;
 import javax.swing.border.TitledBorder;
+import javax.swing.text.BadLocationException;
 import javax.swing.text.Document;
 import javax.swing.text.JTextComponent;
 
@@ -62,7 +70,9 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 11;
+    private static final int AGENT_VERSION = 13;
+    /** The worklist row may carry the PACS image form: the screen accession with this suffix. */
+    private static final String PACS_SUFFIX = "001";
     private static boolean started = false;
     private static boolean queuePushed = false;
     private static final Object START_LOCK = new Object();
@@ -278,7 +288,12 @@ public class RisBridgeAgent {
             result.put("javaVersion", System.getProperty("java.version"));
             Frame[] frames = Frame.getFrames();
             result.put("frameCount", new Integer(frames != null ? frames.length : 0));
+            // Callers test these, not the version: Rad-Soon numbers its own builds of this agent.
+            result.put("capabilities", capabilities());
             return result;
+        }
+        if ("stage_draft".equals(cmd)) {
+            return runStageDraft(req); // several EDT tasks of its own, always a receipt
         }
 
         final Throwable[] errHolder = new Throwable[1];
@@ -297,6 +312,8 @@ public class RisBridgeAgent {
                         handleReadWorklistRow(req, result);
                     } else if ("row_attributes".equals(cmd)) {
                         handleRowAttributes(req, result);
+                    } else if ("probe_staging".equals(cmd)) {
+                        handleProbeStaging(req, result);
                     } else if ("insert_text".equals(cmd)) {
                         handleInsertText(req, result);
                     } else {
@@ -568,6 +585,9 @@ public class RisBridgeAgent {
             result.put("rowMatchesVisible", Boolean.valueOf(rowMatches));
             result.put("patientId", patno);
             result.put("accessionNo", resolvedAcc);
+            // As stored in the row, before the choice above (same names as Rad-Soon's agent v12).
+            result.put("rawAccessNo", accessNo);
+            result.put("imageAccessNo", imgAcc);
             result.put("patientName", patName);
             result.put("nationalId", natId);
             result.put("birthDate", birthDate);
@@ -959,7 +979,7 @@ public class RisBridgeAgent {
     }
 
     private void handleInsertText(Map req, Map result) {
-        if ("true".equalsIgnoreCase(System.getProperty("risbridge.readOnly", "false"))) {
+        if (isReadOnly()) {
             result.put("ok", Boolean.FALSE);
             result.put("error", "READ_ONLY_MODE");
             return;
@@ -2011,6 +2031,1345 @@ public class RisBridgeAgent {
     }
 
     // -----------------------------------------------------------------------
+    // Staging probe (read-only) and single-case staging (暫存)
+    // -----------------------------------------------------------------------
+    private static final int PROFILE_SCHEMA = 1;
+    private static final int PROBE_SCHEMA = 1;
+    private static final String[] PROFILE_CHECKS = new String[] { "probe", "step2", "step3" };
+
+    private static final String OUTCOME_STAGED = "staged";
+    private static final String OUTCOME_NOT_EXECUTED = "not_executed";
+    private static final String OUTCOME_AMBIGUOUS = "ambiguous";
+
+    /** How long to watch the same row for its staged status after the click. */
+    private static final long RECEIPT_WAIT_MS = 5000L;
+    private static final long RECEIPT_POLL_MS = 300L;
+
+    private static final String STAGE_WORD = "\u66ab\u5b58"; // 暫存
+    /** Never part of a staging button, once the word 暫存(檔) itself is taken out. */
+    private static final String[] FORBIDDEN_LABEL = new String[] {
+        "\u5b58\u6a94", "\u5132\u5b58", "\u767c\u9001", "\u50b3\u9001", "\u9001\u51fa", "\u7c3d", "\u6838\u767c", "\u5b8c\u6210", "\u6b63\u5f0f", // 存檔 儲存 發送 傳送 送出 簽 核發 完成 正式
+        "\u53d6\u6d88", "\u522a\u9664", "\u6e05\u9664", "\u8b80\u53d6", "\u8f09\u5165", "\u9084\u539f", "\u5168\u90e8", "\u6279\u6b21", // 取消 刪除 清除 讀取 載入 還原 全部 批次
+        "F2", "F3", "SAVE", "SEND", "SIGN", "FINAL", "SUBMIT", "CANCEL"
+    };
+    /** Programmatic names may well say "saveTemp", so plain SAVE is allowed there. */
+    private static final String[] FORBIDDEN_COMMAND = new String[] {
+        "\u767c\u9001", "\u50b3\u9001", "\u9001\u51fa", "\u7c3d", "\u6838\u767c", "\u5b8c\u6210", "\u6b63\u5f0f", // 發送 傳送 送出 簽 核發 完成 正式
+        "F2", "F3", "SEND", "SIGN", "FINAL", "SUBMIT", "CANCEL"
+    };
+
+    /** The two template lines the physician's formal report replaces later. */
+    private static final String MARKER_1 =
+        "> No evident mass lesion, suspicious calcification, architectural distortion are identified.";
+    private static final String MARKER_2 =
+        "> Small lymph nodes in the bilateral axilla, benign finding is considered.";
+
+    private static final String COMPARISON_YES = "> Comparison with previous study: Yes:";
+    private static final String[] COMPARISON_NO = new String[] {
+        "> Comparison with previous study: No \u7b2c\u4e00\u6b21\u7be9\u6aa2", // 第一次篩檢
+        "> Comparison with previous study: No \u7121\u6cd5\u53d6\u5f97\u820a\u7247" // 無法取得舊片
+    };
+    private static final int MAX_COMPARISON_ROWS = 3;
+    private static final String GRADE_EXTERNAL = "\u5916\u9662\u7247"; // 外院片
+    private static final Pattern COMPARISON_ROW = Pattern.compile(
+        ">    20[0-9]{2}/[0-9]{2}/[0-9]{2}(?: : (?:BI-RADS category (?:0|1|2|3|4|4A|4B|4C|5|6)|\u5916\u9662\u7247))?"); // 外院片
+
+    // Recognised lines of the mammography template, compared in lower case without ">".
+    private static final Pattern LINE_OPENING = Pattern.compile(
+        "(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?)"
+        + " on both craniocaudal and mediolateral oblique views was performed smoothly\\. it reveals:");
+    private static final Pattern LINE_TECHNIQUE = Pattern.compile(
+        "technique: (?:conventional 2d \\+ digital breast tomosynthesis \\(3d\\) \\+ synthesized 2d \\(s2d\\)"
+        + "|full-field digital mammography(?: \\+ digital breast tomosynthesis \\(3d\\))?)");
+    private static final Pattern LINE_COMPOSITION = Pattern.compile(
+        "breast composition categories: [a-d] - [a-z ,]+\\.");
+    private static final Pattern LINE_COMPARISON = Pattern.compile(
+        "comparison with previous study(?::\\s*(?:yes:?|no (?:\u7b2c\u4e00\u6b21\u7be9\u6aa2|\u7121\u6cd5\u53d6\u5f97\u820a\u7247|\u7121\u6cd5\u7372\u77e5\u662f\u5426\u6709\u820a\u7247" // 第一次篩檢無法取得舊片無法獲知是否有舊片
+        + "|\u7b2c\u4e00\u6b21\u7be9\u6aa2/\u7121\u6cd5\u53d6\u5f97\u820a\u7247/\u7121\u6cd5\u7372\u77e5\u662f\u5426\u6709\u820a\u7247yes:)))?"); // 第一次篩檢無法取得舊片無法獲知是否有舊片
+    private static final Pattern LINE_COMPARISON_ITEM = Pattern.compile(
+        "20[0-9]{0,2}/[0-9]{0,2}/[0-9]{0,2}\\s*:?\\s*(?:bi-rads category\\s*[0-6]?[abc]?|\u5916\u9662\u7247)?"); // 外院片
+
+    /** Words a control label may consist of. Any other label is reported only by its length. */
+    private static final String[] LABEL_WORDS = new String[] {
+        "\u66ab\u5b58\u6a94", "\u66ab\u5b58", "\u5b58\u6a94", "\u5132\u5b58", "\u767c\u9001", "\u9001\u51fa", "\u50b3\u9001", "\u7c3d\u6838", "\u7c3d\u7ae0", "\u7c3d\u540d", "\u6838\u767c", "\u78ba\u8a8d", "\u78ba\u5b9a", // 暫存檔 暫存 存檔 儲存 發送 送出 傳送 簽核 簽章 簽名 核發 確認 確定
+        "\u53d6\u6d88", "\u95dc\u9589", "\u96e2\u958b", "\u7d50\u675f", "\u958b\u555f", "\u958b\u59cb", "\u5b8c\u6210", "\u5217\u5370", "\u9810\u89bd", "\u67e5\u8a62", "\u641c\u5c0b", "\u91cd\u65b0", "\u6574\u7406", // 取消 關閉 離開 結束 開啟 開始 完成 列印 預覽 查詢 搜尋 重新 整理
+        "\u66f4\u65b0", "\u65b0\u589e", "\u4fee\u6539", "\u7de8\u8f2f", "\u522a\u9664", "\u6e05\u9664", "\u6e05\u7a7a", "\u8907\u88fd", "\u8cbc\u4e0a", "\u5fa9\u539f", "\u9084\u539f", "\u7bc4\u672c", "\u7247\u8a9e", // 更新 新增 修改 編輯 刪除 清除 清空 複製 貼上 復原 還原 範本 片語
+        "\u532f\u51fa", "\u532f\u5165", "\u9078\u53d6", "\u5168\u9078", "\u9078\u55ae", "\u4e0a\u4e00", "\u4e0b\u4e00", "\u524d\u4e00", "\u5f8c\u4e00", "\u9396\u5b9a", "\u89e3\u9396", "\u89e3\u9664", "\u5831\u544a", // 匯出 匯入 選取 全選 選單 上一 下一 前一 後一 鎖定 解鎖 解除 報告
+        "\u5f71\u50cf", "\u6b77\u53f2", "\u820a\u7247", "\u6e05\u55ae", "\u5de5\u4f5c", "\u8a2d\u5b9a", "\u767b\u5165", "\u767b\u51fa", "\u8aaa\u660e", "\u75c5\u4eba", "\u500b\u6848", "\u6aa2\u67e5", "\u6aa2\u55ae", // 影像 歷史 舊片 清單 工作 設定 登入 登出 說明 病人 個案 檢查 檢單
+        "\u91ab\u4ee4", "\u8cc7\u6599", "\u756b\u9762", "\u8996\u7a97", "\u6b63\u5f0f", "\u5168\u90e8", "\u672c\u6b21", "\u524d\u6b21", "\u8b80\u53d6", "\u8f09\u5165", "\u5167\u5bb9", "\u529f\u80fd", "\u7cfb\u7d71", // 醫令 資料 畫面 視窗 正式 全部 本次 前次 讀取 載入 內容 功能 系統
+        "\u7b46", "\u9801", "\u6a94", "\u4e26", "\u53ca", "\u662f", "\u5426", // 筆 頁 檔 並 及 是 否
+        "TEMPORARY", "TEMPLATE", "TEMP", "TMP", "DRAFT", "SAVE", "STAGING", "STAGE", "SEND", "SUBMIT", "SIGN",
+        "FINAL", "OK", "CANCEL", "CLOSE", "EXIT", "PRINT", "PREVIEW", "QUERY", "SEARCH", "REFRESH", "RELOAD",
+        "NEW", "EDIT", "DELETE", "CLEAR", "COPY", "PASTE", "UNDO", "REDO", "EXPORT", "IMPORT", "UNLOCK", "LOCK",
+        "REPORT", "IMAGE", "HISTORY", "WORKLIST", "LIST", "SETTING", "LOGIN", "LOGOUT", "HELP", "NEXT", "PREV",
+        "YES", "NO", "BUTTON", "BTN", "CMD", "MENU", "ITEM", "ACTION", "EXAM", "FILE"
+    };
+    /** Report states a worklist status may spell out. */
+    private static final String[] STATUS_WORDS = new String[] {
+        "\u672a\u5831\u544a", "\u5df2\u5831\u544a", "\u5f85\u5831\u544a", "\u5831\u544a\u4e2d", "\u5224\u8b80\u4e2d", "\u672a\u5224\u8b80", "\u5df2\u5224\u8b80", "\u672a\u5b8c\u6210", "\u5df2\u5b8c\u6210", "\u5b8c\u6210", // 未報告 已報告 待報告 報告中 判讀中 未判讀 已判讀 未完成 已完成 完成
+        "\u5df2\u66ab\u5b58", "\u672a\u66ab\u5b58", "\u66ab\u5b58", "\u5df2\u5b58\u6a94", "\u5df2\u767c\u9001", "\u672a\u767c\u9001", "\u5df2\u7c3d\u6838", "\u672a\u7c3d\u6838", "\u5df2\u78ba\u8a8d", "\u672a\u78ba\u8a8d", // 已暫存 未暫存 暫存 已存檔 已發送 未發送 已簽核 未簽核 已確認 未確認
+        "\u9396\u5b9a", "\u672a\u9396\u5b9a", "\u8349\u7a3f", "\u6b63\u5f0f", "\u672a\u958b\u59cb", "\u5df2\u6aa2\u67e5", "\u672a\u6aa2\u67e5", "\u662f", "\u5426", "\u6709", "\u7121" // 鎖定 未鎖定 草稿 正式 未開始 已檢查 未檢查 是 否 有 無
+    };
+    private static final String[] STATUS_ATTR_HINTS = new String[] {
+        "status", "stat", "state", "flag", "lock", "temp", "save", "final", "complete", "finish",
+        "sign", "confirm", "verify", "approve", "send", "draft"
+    };
+    private static final String[] STATUS_COLUMN_HINTS = new String[] {
+        "\u72c0\u614b", "\u66ab\u5b58", "\u9396\u5b9a", "\u5b8c\u6210", "\u767c\u9001", "\u7c3d\u6838", "\u78ba\u8a8d" // 狀態 暫存 鎖定 完成 發送 簽核 確認
+    };
+    /** Row values that could name a person or an order; anything containing one is redacted. */
+    private static final String[] IDENTITY_ATTRS = new String[] {
+        "Patno", "Patname", "Patid", "Patbrithdate", "ReportnameVs", "Examoper",
+        "Imageaccessno", "Accessno", "Oldaccessno"
+    };
+
+    // In memory only: tells whether two probes show the same case or text without naming either.
+    private final List probeCases = new ArrayList();
+    private final List probeTexts = new ArrayList();
+
+    // Orders and operations this RIS session already attempted to stage. Never cleared.
+    private final List stageAttempts = new ArrayList();
+    private final List stageOps = new ArrayList();
+
+    private static boolean isReadOnly() {
+        return "true".equalsIgnoreCase(System.getProperty("risbridge.readOnly", "false"));
+    }
+
+    private static List capabilities() {
+        List out = new ArrayList();
+        out.add("raw_accession");
+        out.add("probe_staging");
+        if (!isReadOnly()) {
+            out.add("stage_draft");
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------ probe_staging
+
+    /**
+     * Read-only structure of the staging-related controls: getters only, never a click, a
+     * keystroke, a focus or a selection change. Labels are reported only when they consist of
+     * known control words, statuses only as short codes, the report only as line shapes.
+     */
+    private void handleProbeStaging(Map req, Map result) {
+        List comps = collectShowingComponents();
+        CompRecord patComp = findFieldByPathOrLabel(comps, asString(req.get("patientPath")), PATIENT_LABELS);
+        CompRecord accComp = findFieldByPathOrLabel(comps, asString(req.get("accessionPath")), ACCESSION_LABELS);
+        String visiblePid = extractFieldValue(patComp, PATIENT_LABELS);
+        String visibleAcc = extractFieldValue(accComp, ACCESSION_LABELS);
+        List panels = showingReportMainPanels();
+        Object row = panels.size() == 1 ? currentRow((Component) panels.get(0)) : null;
+
+        List secrets = new ArrayList();
+        addSecret(secrets, visiblePid);
+        addSecret(secrets, visibleAcc);
+        if (row != null) {
+            for (int i = 0; i < IDENTITY_ATTRS.length; i++) {
+                addSecret(secrets, readRowAttr(row, IDENTITY_ATTRS[i]));
+            }
+        }
+
+        result.put("ok", Boolean.TRUE);
+        result.put("agentVersion", new Integer(AGENT_VERSION));
+        result.put("probeSchema", new Integer(PROBE_SCHEMA));
+        result.put("windows", probeWindows());
+        result.put("buttons", probeButtons(secrets));
+        result.put("tables", probeTables(secrets));
+        result.put("worklist", probeWorklist(row, panels.size(), visiblePid, visibleAcc, secrets));
+        result.put("report", probeReport(findReportEditor(comps, asString(req.get("reportPath")))));
+    }
+
+    private List probeWindows() {
+        List out = new ArrayList();
+        List windows = showingWindows();
+        for (int i = 0; i < windows.size(); i++) {
+            WindowRecord wr = (WindowRecord) windows.get(i);
+            Map m = new HashMap();
+            m.put("path", wr.path);
+            m.put("class", wr.window.getClass().getName());
+            m.put("modal", Boolean.valueOf(wr.window instanceof Dialog && ((Dialog) wr.window).isModal()));
+            m.put("active", Boolean.valueOf(wr.window.isActive()));
+            out.add(m);
+        }
+        return out;
+    }
+
+    private List probeButtons(List secrets) {
+        List out = new ArrayList();
+        List buttons = collectButtons();
+        for (int i = 0; i < buttons.size(); i++) {
+            ButtonRecord br = (ButtonRecord) buttons.get(i);
+            Map m = describeButton(br, secrets);
+            m.put("enabled", Boolean.valueOf(br.button.isEnabled()));
+            m.put("visible", Boolean.valueOf(br.button.isShowing()));
+            m.put("menuItem", Boolean.valueOf(br.button instanceof JMenuItem));
+            m.put("stageLabel", Boolean.valueOf(isStageButton(m)));
+            out.add(m);
+        }
+        return out;
+    }
+
+    /** The identity of one button as the probe shows it and as a staging profile records it. */
+    private static Map describeButton(ButtonRecord br, List secrets) {
+        AbstractButton b = br.button;
+        Map m = new HashMap();
+        m.put("path", br.path);
+        m.put("class", b.getClass().getName());
+        m.put("text", safeLabel(b.getText(), secrets));
+        m.put("tooltip", safeLabel(b.getToolTipText(), secrets));
+        m.put("actionCommand", safeLabel(b.getActionCommand(), secrets));
+        m.put("name", safeName(b.getName(), secrets));
+        List listeners = new ArrayList();
+        ActionListener[] al = b.getActionListeners();
+        for (int i = 0; i < al.length; i++) {
+            listeners.add(al[i].getClass().getName());
+        }
+        m.put("listeners", listeners);
+        return m;
+    }
+
+    private List probeTables(List secrets) {
+        List out = new ArrayList();
+        List comps = collectShowingComponents();
+        for (int i = 0; i < comps.size(); i++) {
+            CompRecord cr = (CompRecord) comps.get(i);
+            if (!(cr.comp instanceof JTable)) {
+                continue;
+            }
+            JTable t = (JTable) cr.comp;
+            int sel = t.getSelectedRow();
+            List status = new ArrayList();
+            for (int c = 0; c < t.getColumnCount(); c++) {
+                String column = t.getColumnName(c) != null ? t.getColumnName(c).trim() : "";
+                if (!containsAny(column, STATUS_COLUMN_HINTS) || column.length() > 12
+                    || hasDigitRun(column, 4) || containsSecret(column, secrets)) {
+                    continue;
+                }
+                Object val = sel >= 0 && sel < t.getRowCount() ? t.getValueAt(sel, c) : null;
+                Map s = new HashMap();
+                s.put("column", new Integer(c));
+                s.put("name", column);
+                s.put("value", safeStatus(val != null ? val.toString() : "", secrets));
+                status.add(s);
+            }
+            Map m = new HashMap();
+            m.put("path", cr.path);
+            m.put("rows", new Integer(t.getRowCount()));
+            m.put("cols", new Integer(t.getColumnCount()));
+            m.put("selectedRow", new Integer(sel));
+            m.put("status", status);
+            out.add(m);
+        }
+        return out;
+    }
+
+    private Map probeWorklist(Object row, int panelCount, String visiblePid, String visibleAcc, List secrets) {
+        Map m = new HashMap();
+        m.put("panelCount", new Integer(panelCount));
+        m.put("rowFound", Boolean.valueOf(row != null));
+        if (row == null) {
+            return m;
+        }
+        String patno = readRowAttr(row, "Patno");
+        m.put("pidMatches", Boolean.valueOf(patno.length() > 0 && patno.equals(visiblePid)));
+        m.put("rawAccessForm", accessionForm(readRowAttr(row, "Accessno"), visibleAcc));
+        m.put("imageAccessForm", accessionForm(readRowAttr(row, "Imageaccessno"), visibleAcc));
+        m.put("examDateValid", Boolean.valueOf(normalizeDate(readRowAttr(row, "Examdatedt")).length() > 0));
+        // 1, 2, 3... in the order first seen by a probe in this RIS session. Not an identifier.
+        m.put("caseOrdinal", new Integer(ordinal(this.probeCases, patno + "|" + visibleAcc)));
+
+        List names = new ArrayList();
+        List fields = new ArrayList();
+        List all = rowAttributeNames(row);
+        for (int i = 0; i < all.size(); i++) {
+            String name = (String) all.get(i);
+            if (!isIdentifier(name)) {
+                continue;
+            }
+            names.add(name);
+            if (!isStatusAttr(name)) {
+                continue;
+            }
+            String value = readRowAttrStrict(row, name);
+            Map f = new HashMap();
+            f.put("name", name);
+            f.put("present", Boolean.valueOf(value != null && value.length() > 0));
+            f.put("value", isPersonOrDateAttr(name) ? "<excluded>" : safeStatus(value, secrets));
+            fields.add(f);
+        }
+        m.put("attributeNames", names);
+        m.put("statusFields", fields);
+        return m;
+    }
+
+    private Map probeReport(CompRecord editor) {
+        Map m = new HashMap();
+        boolean found = editor != null && editor.comp instanceof JTextComponent;
+        m.put("found", Boolean.valueOf(found));
+        if (!found) {
+            return m;
+        }
+        JTextComponent tc = (JTextComponent) editor.comp;
+        String text = normalizeNewlines(safeGetText(tc));
+        m.put("path", editor.path);
+        m.put("class", tc.getClass().getName());
+        m.put("editable", Boolean.valueOf(tc.isEditable()));
+        m.put("enabled", Boolean.valueOf(tc.isEnabled()));
+        m.put("length", new Integer(text.length()));
+        m.put("blank", Boolean.valueOf(text.trim().length() == 0));
+        m.put("textOrdinal", new Integer(ordinal(this.probeTexts, sha256(text))));
+
+        String[] lines = text.split("\n", -1);
+        List shapes = new ArrayList();
+        boolean known = true;
+        boolean comparison = false;
+        for (int i = 0; i < lines.length; i++) {
+            String kind = lineKind(lines[i], comparison);
+            comparison = "comparison".equals(kind) || (comparison && "comparison_item".equals(kind));
+            known = known && !"other".equals(kind) && !isAnswered(lines[i], kind);
+            if (i < 60) {
+                Map s = new HashMap();
+                s.put("len", new Integer(lines[i].length()));
+                s.put("blank", Boolean.valueOf("blank".equals(kind)));
+                s.put("bullet", Boolean.valueOf(lines[i].trim().startsWith(">")));
+                s.put("kind", kind);
+                shapes.add(s);
+            }
+        }
+        m.put("lineCount", new Integer(lines.length));
+        m.put("lines", shapes);
+        int[] markers = findMarkers(lines);
+        m.put("marker1Line", new Integer(markers[0]));
+        m.put("marker2Line", new Integer(markers[1]));
+        m.put("markersUnique", Boolean.valueOf(markers[2] == 1));
+        // A fingerprint is given only for a text made of nothing but known, unanswered template
+        // lines: a comparison someone already filled in is not the untouched template.
+        boolean template = known && markers[2] == 1;
+        m.put("pureTemplate", Boolean.valueOf(template));
+        m.put("templateSha256", template ? sha256(text) : "");
+        return m;
+    }
+
+    private static int ordinal(List seen, String key) {
+        int at = seen.indexOf(key);
+        if (at < 0) {
+            if (seen.size() >= 500) {
+                return 0;
+            }
+            seen.add(key);
+            at = seen.size() - 1;
+        }
+        return at + 1;
+    }
+
+    private static String accessionForm(String rowAcc, String visibleAcc) {
+        if (rowAcc.length() == 0) {
+            return "blank";
+        }
+        if (visibleAcc.length() == 0) {
+            return "unknown";
+        }
+        if (rowAcc.equals(visibleAcc)) {
+            return "same";
+        }
+        return rowAcc.equals(visibleAcc + PACS_SUFFIX) ? "pacs" : "other";
+    }
+
+    // ------------------------------------------------------------ redaction
+
+    private static void addSecret(List secrets, String value) {
+        String v = value != null ? value.trim() : "";
+        if (v.length() >= 2) {
+            secrets.add(v.toUpperCase());
+        }
+    }
+
+    private static boolean containsSecret(String s, List secrets) {
+        String upper = s.toUpperCase();
+        for (int i = 0; i < secrets.size(); i++) {
+            if (upper.indexOf((String) secrets.get(i)) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsAny(String s, String[] words) {
+        for (int i = 0; i < words.length; i++) {
+            if (s.indexOf(words[i]) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasDigitRun(String s, int length) {
+        int run = 0;
+        for (int i = 0; i < s.length(); i++) {
+            run = Character.isDigit(s.charAt(i)) ? run + 1 : 0;
+            if (run >= length) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String shape(String s) {
+        return "<len:" + s.length() + ">";
+    }
+
+    private static String safeLabel(String raw, List secrets) {
+        if (raw == null) {
+            return "";
+        }
+        String s = raw.replaceAll("<[^>]{0,80}>", " ").replaceAll("\\s+", " ").trim();
+        if (s.length() == 0) {
+            return "";
+        }
+        String rest = s.toUpperCase();
+        for (int i = 0; i < LABEL_WORDS.length; i++) {
+            rest = replaceAll(rest, LABEL_WORDS[i], " ");
+        }
+        rest = rest.replaceAll("(?:CTRL|ALT|SHIFT|F[0-9]{1,2})(?![A-Z0-9])", " ")
+            .replaceAll("[(\uff08][A-Z][)\uff09]", " ") // （）
+            .replaceAll("[\\s\\p{Punct}\uff08\uff09\u3001\uff0c\uff1a\u2026\u3000]+", ""); // （）、，：…　
+        return s.length() <= 24 && rest.length() == 0 && !containsSecret(s, secrets) ? s : shape(s);
+    }
+
+    private static String safeName(String raw, List secrets) {
+        String s = raw != null ? raw.trim() : "";
+        if (s.length() == 0) {
+            return "";
+        }
+        return isIdentifier(s) && !hasDigitRun(s, 4) && !containsSecret(s, secrets) ? s : shape(s);
+    }
+
+    private static boolean isIdentifier(String s) {
+        return s.matches("[A-Za-z_][A-Za-z0-9_.$-]{0,60}");
+    }
+
+    private static String safeStatus(String raw, List secrets) {
+        String s = raw != null ? raw.trim() : "";
+        if (s.length() == 0) {
+            return "";
+        }
+        for (int i = 0; i < STATUS_WORDS.length; i++) {
+            if (STATUS_WORDS[i].equals(s)) {
+                return s;
+            }
+        }
+        return s.matches("[A-Za-z0-9_-]{1,5}") && !hasDigitRun(s, 4) && !containsSecret(s, secrets) ? s : shape(s);
+    }
+
+    private static boolean isStatusAttr(String name) {
+        return containsAny(name.toLowerCase(), STATUS_ATTR_HINTS);
+    }
+
+    private static boolean isPersonOrDateAttr(String name) {
+        String n = name.toLowerCase();
+        return n.indexOf("name") >= 0 || n.indexOf("user") >= 0 || n.indexOf("oper") >= 0
+            || n.indexOf("doctor") >= 0 || n.indexOf("date") >= 0 || n.indexOf("time") >= 0
+            || n.indexOf("remark") >= 0 || n.indexOf("note") >= 0 || n.indexOf("desc") >= 0
+            || n.endsWith("dt") || n.endsWith("dr") || n.endsWith("no") || n.endsWith("id")
+            || n.endsWith("by") || n.endsWith("vs") || n.indexOf("person") >= 0 || n.indexOf("staff") >= 0
+            || n.startsWith("emp") || n.indexOf("signer") >= 0;
+    }
+
+    // ------------------------------------------------------------ windows and buttons
+
+    private static class WindowRecord {
+        Window window;
+        String path;
+    }
+
+    private static class ButtonRecord {
+        AbstractButton button;
+        String path;
+        Window window;
+    }
+
+    /** Showing windows with the same path prefixes as collectShowingComponents. */
+    private static List showingWindows() {
+        List out = new ArrayList();
+        Frame[] frames = Frame.getFrames();
+        int frameIdx = 0;
+        for (int i = 0; frames != null && i < frames.length; i++) {
+            if (frames[i] != null && frames[i].isShowing()) {
+                addWindow(frames[i], "F" + frameIdx, out);
+                frameIdx++;
+            }
+        }
+        return out;
+    }
+
+    private static void addWindow(Window w, String path, List out) {
+        WindowRecord wr = new WindowRecord();
+        wr.window = w;
+        wr.path = path;
+        out.add(wr);
+        Window[] owned = w.getOwnedWindows();
+        int subIdx = 0;
+        for (int i = 0; owned != null && i < owned.length; i++) {
+            if (owned[i] != null && owned[i].isShowing()) {
+                addWindow(owned[i], path + "/W" + subIdx, out);
+                subIdx++;
+            }
+        }
+    }
+
+    /** Any showing modal dialog, including one whose owner frame is hidden. */
+    private static boolean modalDialogShowing() {
+        Frame[] frames = Frame.getFrames();
+        for (int i = 0; frames != null && i < frames.length; i++) {
+            if (frames[i] != null && ownsModalDialog(frames[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean ownsModalDialog(Window w) {
+        if (w instanceof Dialog && w.isShowing() && ((Dialog) w).isModal()) {
+            return true;
+        }
+        Window[] owned = w.getOwnedWindows();
+        for (int i = 0; owned != null && i < owned.length; i++) {
+            if (owned[i] != null && ownsModalDialog(owned[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Buttons, toggles and menu items of every showing window, menus included without opening them. */
+    private static List collectButtons() {
+        List out = new ArrayList();
+        List windows = showingWindows();
+        for (int i = 0; i < windows.size(); i++) {
+            WindowRecord wr = (WindowRecord) windows.get(i);
+            collectButtonsIn(wr.window, wr.path, wr.window, out);
+        }
+        return out;
+    }
+
+    private static void collectButtonsIn(Container parent, String path, Window window, List out) {
+        Map siblings = new HashMap();
+        for (int i = 0; i < parent.getComponentCount(); i++) {
+            Component c = parent.getComponent(i);
+            if (c == null) {
+                continue;
+            }
+            String cls = shortClassName(c.getClass().getName());
+            if (!c.isShowing()) {
+                // Paths index showing siblings only, so a hidden button gets no usable path.
+                if (c instanceof AbstractButton) {
+                    addButton((AbstractButton) c, path + "/" + cls + "[hidden]", window, out);
+                }
+                continue;
+            }
+            Integer prev = (Integer) siblings.get(cls);
+            int idx = prev != null ? prev.intValue() + 1 : 0;
+            siblings.put(cls, new Integer(idx));
+            String at = path + "/" + cls + "[" + idx + "]";
+            if (c instanceof AbstractButton) {
+                addButton((AbstractButton) c, at, window, out);
+            }
+            if (c instanceof JMenu) {
+                collectMenu((JMenu) c, at, window, out);
+            } else if (c instanceof Container) {
+                collectButtonsIn((Container) c, at, window, out);
+            }
+        }
+    }
+
+    private static void collectMenu(JMenu menu, String path, Window window, List out) {
+        Component[] items = menu.getMenuComponents();
+        for (int i = 0; i < items.length; i++) {
+            if (!(items[i] instanceof JMenuItem)) {
+                continue;
+            }
+            String at = path + "/" + shortClassName(items[i].getClass().getName()) + "[" + i + "]";
+            addButton((JMenuItem) items[i], at, window, out);
+            if (items[i] instanceof JMenu) {
+                collectMenu((JMenu) items[i], at, window, out);
+            }
+        }
+    }
+
+    private static void addButton(AbstractButton b, String path, Window window, List out) {
+        ButtonRecord br = new ButtonRecord();
+        br.button = b;
+        br.path = path;
+        br.window = window;
+        out.add(br);
+    }
+
+    /** True for a label that says 暫存 and nothing that could be a formal save, send or sign-off. */
+    private static boolean isStageButton(Map identity) {
+        String text = asText(identity.get("text"));
+        String tooltip = asText(identity.get("tooltip"));
+        if (text.indexOf(STAGE_WORD) < 0 && tooltip.indexOf(STAGE_WORD) < 0) {
+            return false;
+        }
+        return !isForbidden(text, FORBIDDEN_LABEL) && !isForbidden(tooltip, FORBIDDEN_LABEL)
+            && !isForbidden(asText(identity.get("actionCommand")), FORBIDDEN_COMMAND)
+            && !isForbidden(asText(identity.get("name")), FORBIDDEN_COMMAND);
+    }
+
+    private static boolean isForbidden(String label, String[] words) {
+        String rest = replaceAll(replaceAll(label.toUpperCase(), STAGE_WORD + "\u6a94", " "), STAGE_WORD, " "); // 檔
+        return containsAny(rest, words);
+    }
+
+    private static String asText(Object o) {
+        return o instanceof String ? (String) o : "";
+    }
+
+    // ------------------------------------------------------------ report text
+
+    private static String normLine(String raw) {
+        String s = raw.trim();
+        if (s.startsWith(">")) {
+            s = s.substring(1).trim();
+        }
+        return s.toLowerCase().replaceAll("\\s+", " ");
+    }
+
+    private static String lineKind(String raw, boolean inComparison) {
+        String s = normLine(raw);
+        if (s.length() == 0) {
+            return raw.trim().length() == 0 ? "blank" : "other";
+        }
+        if (s.equals(normLine(MARKER_1))) {
+            return "marker1";
+        }
+        if (s.equals(normLine(MARKER_2))) {
+            return "marker2";
+        }
+        if (LINE_COMPARISON.matcher(s).matches()) {
+            return "comparison";
+        }
+        if (inComparison && LINE_COMPARISON_ITEM.matcher(s).matches()) {
+            return "comparison_item";
+        }
+        if (LINE_OPENING.matcher(s).matches()) {
+            return "opening";
+        }
+        if (LINE_TECHNIQUE.matcher(s).matches()) {
+            return "technique";
+        }
+        return LINE_COMPOSITION.matcher(s).matches() ? "composition" : "other";
+    }
+
+    /** A comparison line that already states a result: one chosen reason, a full date or a grade. */
+    private static boolean isAnswered(String raw, String kind) {
+        String s = normLine(raw);
+        if ("comparison".equals(kind)) {
+            return s.matches(".*:\\s*no .*") && s.indexOf('/') < 0;
+        }
+        return "comparison_item".equals(kind) && (s.matches("20[0-9]{2}/[0-9]{1,2}/[0-9]{1,2}.*")
+            || s.matches(".*category\\s*[0-6].*") || s.indexOf(GRADE_EXTERNAL) >= 0);
+    }
+
+    /** {first marker line, second marker line, 1 when both occur exactly once and adjacent}. */
+    private static int[] findMarkers(String[] lines) {
+        int first = -1;
+        int second = -1;
+        int count = 0;
+        for (int i = 0; i < lines.length; i++) {
+            String s = normLine(lines[i]);
+            if (s.equals(normLine(MARKER_1))) {
+                first = first < 0 ? i : first;
+                count++;
+            } else if (s.equals(normLine(MARKER_2))) {
+                second = second < 0 ? i : second;
+                count++;
+            }
+        }
+        boolean paired = count == 2 && first >= 0
+            && (second == first + 1 || (second == first + 2 && lines[first + 1].trim().length() == 0));
+        return new int[] { first, second, paired ? 1 : 0 };
+    }
+
+    /** Exactly the checked comparison paragraph the assistant's draft may contain. */
+    private static boolean isComparison(String text) {
+        for (int i = 0; i < COMPARISON_NO.length; i++) {
+            if (COMPARISON_NO[i].equals(text)) {
+                return true;
+            }
+        }
+        String[] lines = text.split("\n", -1);
+        if (!COMPARISON_YES.equals(lines[0]) || lines.length < 2 || lines.length > 1 + MAX_COMPARISON_ROWS) {
+            return false;
+        }
+        for (int i = 1; i < lines.length; i++) {
+            if (!COMPARISON_ROW.matcher(lines[i]).matches()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** One replacement in the editor: characters [start, end) become text. */
+    private static class Edit {
+        int start;
+        int end;
+        String text;
+    }
+
+    /**
+     * Where the comparison goes. A blank editor receives it above the two marker lines; a
+     * verified template keeps every character outside its own comparison section.
+     */
+    private static Edit planEdit(String current, String comparison) {
+        Edit e = new Edit();
+        if (current.trim().length() == 0) {
+            e.start = 0;
+            e.end = current.length();
+            e.text = comparison + "\n" + MARKER_1 + "\n" + MARKER_2;
+            return e;
+        }
+        String[] lines = current.split("\n", -1);
+        int[] markers = findMarkers(lines);
+        if (markers[2] != 1) {
+            return null;
+        }
+        int from = -1;
+        int to = -1;
+        boolean open = false;
+        for (int i = 0; i < lines.length; i++) {
+            String kind = lineKind(lines[i], open);
+            if (isAnswered(lines[i], kind)) {
+                return null;
+            }
+            if ("comparison".equals(kind)) {
+                if (from >= 0 || i > markers[0]) {
+                    return null;
+                }
+                from = i;
+                to = i + 1;
+                open = true;
+            } else if (open && "comparison_item".equals(kind)) {
+                to = i + 1;
+            } else {
+                open = false;
+            }
+        }
+        if (from < 0) {
+            from = markers[0];
+            to = from;
+        }
+        e.start = lineStart(lines, from);
+        e.end = lineStart(lines, to);
+        e.text = comparison + "\n";
+        return e;
+    }
+
+    private static int lineStart(String[] lines, int index) {
+        int at = 0;
+        for (int i = 0; i < index; i++) {
+            at += lines[i].length() + 1;
+        }
+        return at;
+    }
+
+    /** The document's own characters, so offsets are exact; null when the view differs from it. */
+    private static String documentText(JTextComponent tc) {
+        try {
+            Document doc = tc.getDocument();
+            String text = doc.getText(0, doc.getLength());
+            return text.indexOf('\r') < 0 && text.equals(normalizeNewlines(safeGetText(tc))) ? text : null;
+        } catch (BadLocationException ex) {
+            return null;
+        }
+    }
+
+    private static void replaceRange(JTextComponent tc, int start, int end, String text) throws BadLocationException {
+        if (tc instanceof JTextArea) {
+            ((JTextArea) tc).replaceRange(text, start, end);
+            return;
+        }
+        Document doc = tc.getDocument();
+        doc.remove(start, end - start);
+        doc.insertString(start, text, null);
+    }
+
+    private static String sha256(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes("UTF-8"));
+            return toHex(digest);
+        } catch (Exception ex) {
+            throw new IllegalStateException("SHA-256 unavailable");
+        }
+    }
+
+    // ------------------------------------------------------------ worklist row
+
+    private static List showingReportMainPanels() {
+        List out = new ArrayList();
+        List windows = showingWindows();
+        for (int i = 0; i < windows.size(); i++) {
+            collectReportMainPanels(((WindowRecord) windows.get(i)).window, out);
+        }
+        return out;
+    }
+
+    private static void collectReportMainPanels(Container parent, List out) {
+        for (int i = 0; i < parent.getComponentCount(); i++) {
+            Component c = parent.getComponent(i);
+            if (c == null || !c.isShowing()) {
+                continue;
+            }
+            if (isReportMainPanelClass(c)) {
+                out.add(c);
+            } else if (c instanceof Container) {
+                collectReportMainPanels((Container) c, out);
+            }
+        }
+    }
+
+    private static Object currentRow(Component panel) {
+        try {
+            Object view = invokeNoArgMethod(panel, "getWorkListViewObject");
+            return view != null ? invokeNoArgMethod(view, "getCurrentRow") : null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** Like readRowAttr, but null when the attribute cannot be read at all. */
+    private static String readRowAttrStrict(Object row, String attrName) {
+        try {
+            Method m = row.getClass().getMethod("getAttribute", new Class[] { String.class });
+            if (!m.isAccessible()) {
+                m.setAccessible(true);
+            }
+            Object val = m.invoke(row, new Object[] { attrName });
+            return val != null ? val.toString().trim() : "";
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static final Pattern DATE_YMD =
+        Pattern.compile("([0-9]{4})[-./]([0-9]{1,2})[-./]([0-9]{1,2})(?:[T\\s].*)?");
+    private static final Pattern DATE_COMPACT = Pattern.compile("([0-9]{4})([0-9]{2})([0-9]{2})");
+
+    /** YYYY-MM-DD, or "" when the value is not a clear date. */
+    private static String normalizeDate(String raw) {
+        String s = raw != null ? raw.trim() : "";
+        Matcher m = DATE_YMD.matcher(s);
+        if (!m.matches()) {
+            m = DATE_COMPACT.matcher(s);
+            if (!m.matches()) {
+                return "";
+            }
+        }
+        int month = Integer.parseInt(m.group(2));
+        int day = Integer.parseInt(m.group(3));
+        if (month < 1 || month > 12 || day < 1 || day > 31) {
+            return "";
+        }
+        return m.group(1) + (month < 10 ? "-0" : "-") + month + (day < 10 ? "-0" : "-") + day;
+    }
+
+    // ------------------------------------------------------------ stage_draft
+
+    /** One staging operation. Fields below the line are set on the EDT. */
+    private static class StageRun {
+        String opId = "";
+        String caseKey = "";
+        long draftVersion;
+        String pid;
+        String acc;
+        String rawAcc;
+        String imageAcc;
+        String exam;
+        String comparison;
+        String patientPath;
+        String accessionPath;
+        String reportPath;
+        Map profile;
+        // ----
+        Component panel;
+        JTextComponent editor;
+        AbstractButton button;
+        Component focusOwner;
+        Window activeWindow;
+        String original;
+        String expected;
+        String statusBefore;
+        volatile boolean written;
+        volatile boolean rolledBack;
+        volatile boolean clicked;
+        volatile String reason = "";
+
+        String orderKey() {
+            return pid + "|" + acc + "|" + exam;
+        }
+    }
+
+    /**
+     * Stage one checked draft for one order: verify, write the comparison, verify again after
+     * the RIS has handled the edit, press the one verified 暫存 button, then watch the same row
+     * for its staged status. Never a formal save, send or sign-off, and never a second try.
+     * The write and the click are separate EDT tasks so that a focus or row change the RIS
+     * makes in response to the edit is seen before the click.
+     */
+    private Map runStageDraft(Map req) {
+        final StageRun run = new StageRun();
+        String refused = readStageRequest(req, run);
+        if (refused.length() > 0) {
+            return stageReceipt(run, OUTCOME_NOT_EXECUTED, refused);
+        }
+        synchronized (this.stageOps) {
+            if (this.stageOps.contains(run.opId)) {
+                return stageReceipt(run, OUTCOME_AMBIGUOUS, "DUPLICATE_OP");
+            }
+            this.stageOps.add(run.opId);
+            if (this.stageAttempts.contains(run.orderKey())) {
+                return stageReceipt(run, OUTCOME_AMBIGUOUS, "ALREADY_ATTEMPTED");
+            }
+        }
+
+        int status = runOnEdt(new Runnable() {
+            public void run() {
+                try {
+                    run.reason = stageWrite(run);
+                } catch (Throwable t) {
+                    run.reason = "INTERNAL_ERROR";
+                }
+            }
+        }, 2000L, 5000L);
+        if (status == EDT_CANCELLED) {
+            return stageReceipt(run, OUTCOME_NOT_EXECUTED, "EDT_TIMEOUT");
+        }
+        if (status != EDT_DONE) {
+            return stageReceipt(run, OUTCOME_AMBIGUOUS, "EDT_OUTCOME_UNKNOWN");
+        }
+        if (run.reason.length() > 0) {
+            return stageReceipt(run, stoppedOutcome(run), run.reason);
+        }
+
+        status = runOnEdt(new Runnable() {
+            public void run() {
+                try {
+                    run.reason = stageClick(run);
+                } catch (Throwable t) {
+                    run.reason = "INTERNAL_ERROR";
+                }
+            }
+        }, 2000L, 8000L);
+        if (status != EDT_DONE) {
+            return stageReceipt(run, OUTCOME_AMBIGUOUS,
+                status == EDT_CANCELLED ? "EDT_TIMEOUT_AFTER_WRITE" : "EDT_OUTCOME_UNKNOWN");
+        }
+        if (run.reason.length() > 0) {
+            return stageReceipt(run, stoppedOutcome(run), run.reason);
+        }
+        return watchReceipt(run);
+    }
+
+    /** Known not executed only when nothing was pressed and the editor is as it was. */
+    private static String stoppedOutcome(StageRun run) {
+        return !run.clicked && (!run.written || run.rolledBack) ? OUTCOME_NOT_EXECUTED : OUTCOME_AMBIGUOUS;
+    }
+
+    private static Map stageReceipt(StageRun run, String outcome, String reason) {
+        Map m = new HashMap();
+        m.put("ok", Boolean.valueOf(OUTCOME_STAGED.equals(outcome)));
+        m.put("receipt", Boolean.TRUE);
+        m.put("outcome", outcome);
+        m.put("reason", reason);
+        m.put("opId", run.opId);
+        m.put("draftVersion", new Long(run.draftVersion));
+        m.put("caseKey", run.caseKey);
+        m.put("written", Boolean.valueOf(run.written));
+        m.put("rolledBack", Boolean.valueOf(run.rolledBack));
+        m.put("clicked", Boolean.valueOf(run.clicked));
+        m.put("agentVersion", new Integer(AGENT_VERSION));
+        return m;
+    }
+
+    private static String readStageRequest(Map req, StageRun run) {
+        String op = asText(req.get("opId"));
+        String key = asText(req.get("caseKey"));
+        Object version = req.get("draftVersion");
+        if (!op.matches("[0-9a-f]{32}") || !key.matches("[0-9a-f]{64}") || !(version instanceof Long)
+            || ((Long) version).longValue() < 1L || !(req.get("target") instanceof Map)) {
+            return "BAD_REQUEST";
+        }
+        run.opId = op;
+        run.caseKey = key;
+        run.draftVersion = ((Long) version).longValue();
+        if (isReadOnly()) {
+            return "READ_ONLY_MODE";
+        }
+        Map target = (Map) req.get("target");
+        run.pid = asText(target.get("patientId"));
+        run.acc = asText(target.get("accessionNo"));
+        run.rawAcc = asText(target.get("rawAccessNo"));
+        run.imageAcc = asText(target.get("imageAccessNo"));
+        run.exam = asText(target.get("examDate"));
+        if (run.pid.length() == 0 || run.acc.length() == 0 || !run.exam.equals(normalizeDate(run.exam))
+            || run.exam.length() == 0 || (run.rawAcc.length() == 0 && run.imageAcc.length() == 0)) {
+            return "TARGET_INCOMPLETE";
+        }
+        run.comparison = asText(req.get("comparison"));
+        if (!isComparison(run.comparison)) {
+            return "BAD_COMPARISON";
+        }
+        run.patientPath = asText(req.get("patientPath"));
+        run.accessionPath = asText(req.get("accessionPath"));
+        run.reportPath = asText(req.get("reportPath"));
+        if (run.patientPath.length() == 0 || run.accessionPath.length() == 0 || run.reportPath.length() == 0) {
+            return "SELECTORS_REQUIRED";
+        }
+        if (!(req.get("profile") instanceof Map)) {
+            return "PROFILE_REQUIRED";
+        }
+        run.profile = (Map) req.get("profile");
+        return checkProfile(run.profile);
+    }
+
+    private static String checkProfile(Map p) {
+        Object schema = p.get("schema");
+        if (!(schema instanceof Long) || ((Long) schema).longValue() != PROFILE_SCHEMA) {
+            return "PROFILE_INVALID";
+        }
+        List checks = asList(p.get("checks"));
+        if (!Boolean.TRUE.equals(p.get("verified"))) {
+            return "PROFILE_NOT_VERIFIED";
+        }
+        for (int i = 0; i < PROFILE_CHECKS.length; i++) {
+            if (!checks.contains(PROFILE_CHECKS[i])) {
+                return "PROFILE_NOT_VERIFIED";
+            }
+        }
+        if (!(p.get("button") instanceof Map)) {
+            return "PROFILE_INVALID";
+        }
+        Map b = (Map) p.get("button");
+        String[] keys = new String[] { "class", "path", "text", "tooltip", "actionCommand", "name" };
+        for (int i = 0; i < keys.length; i++) {
+            if (!(b.get(keys[i]) instanceof String) || (i < 2 && asText(b.get(keys[i])).length() == 0)) {
+                return "PROFILE_INVALID";
+            }
+        }
+        if (asList(b.get("listeners")).isEmpty()) {
+            return "PROFILE_INVALID";
+        }
+        if (!isStageButton(b)) {
+            return "FORBIDDEN_BUTTON";
+        }
+        List stageable = asList(p.get("stageableStatuses"));
+        List staged = asList(p.get("stagedStatuses"));
+        if (!isIdentifier(asText(p.get("statusAttr"))) || stageable.isEmpty() || staged.isEmpty()) {
+            return "PROFILE_INVALID";
+        }
+        for (int i = 0; i < stageable.size(); i++) {
+            if (!(stageable.get(i) instanceof String) || asText(stageable.get(i)).startsWith("<")
+                || staged.contains(stageable.get(i))) {
+                return "PROFILE_INVALID";
+            }
+        }
+        for (int i = 0; i < staged.size(); i++) {
+            String s = asText(staged.get(i));
+            if (s.length() == 0 || s.startsWith("<")) {
+                return "PROFILE_INVALID";
+            }
+        }
+        // Other status attributes (a lock flag, say) that must keep an accepted value.
+        if (!(p.get("guardAttrs") instanceof Map)) {
+            return "PROFILE_INVALID";
+        }
+        Iterator it = ((Map) p.get("guardAttrs")).entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry e = (Map.Entry) it.next();
+            if (!isIdentifier(asText(e.getKey())) || asList(e.getValue()).isEmpty()) {
+                return "PROFILE_INVALID";
+            }
+        }
+        return p.get("templateSha256") instanceof List ? "" : "PROFILE_INVALID";
+    }
+
+    private static List asList(Object o) {
+        return o instanceof List ? (List) o : new ArrayList();
+    }
+
+    /** Screen and row must both name exactly this order: leading zeros and letter case kept. */
+    private String verifyTarget(StageRun run, List comps) {
+        List panels = showingReportMainPanels();
+        if (panels.size() != 1) {
+            return panels.isEmpty() ? "REPORT_PANEL_NOT_FOUND" : "REPORT_PANEL_NOT_UNIQUE";
+        }
+        Component panel = (Component) panels.get(0);
+        if (run.panel != null && run.panel != panel) {
+            return "TARGET_CHANGED";
+        }
+        CompRecord pat = findFieldByPathOrLabel(comps, run.patientPath, PATIENT_LABELS);
+        CompRecord acc = findFieldByPathOrLabel(comps, run.accessionPath, ACCESSION_LABELS);
+        if (pat == null || acc == null || !SwingUtilities.isDescendingFrom(pat.comp, panel)
+            || !SwingUtilities.isDescendingFrom(acc.comp, panel)) {
+            return "TARGET_NOT_FOUND";
+        }
+        Object row = currentRow(panel);
+        if (row == null) {
+            return "ROW_NOT_FOUND";
+        }
+        if (!run.pid.equals(extractFieldValue(pat, PATIENT_LABELS))
+            || !run.pid.equals(readRowAttrStrict(row, "Patno"))) {
+            return "PATIENT_MISMATCH";
+        }
+        String raw = readRowAttrStrict(row, "Accessno");
+        String image = readRowAttrStrict(row, "Imageaccessno");
+        if (!run.acc.equals(extractFieldValue(acc, ACCESSION_LABELS)) || !run.rawAcc.equals(raw)
+            || !run.imageAcc.equals(image) || !namesOrder(raw, run.acc) || !namesOrder(image, run.acc)) {
+            return "ACCESSION_MISMATCH";
+        }
+        if (!run.exam.equals(normalizeDate(readRowAttrStrict(row, "Examdatedt")))) {
+            return "EXAM_DATE_MISMATCH";
+        }
+        run.panel = panel;
+        return "";
+    }
+
+    private static boolean namesOrder(String rowAcc, String acc) {
+        return rowAcc.length() == 0 || rowAcc.equals(acc) || rowAcc.equals(acc + PACS_SUFFIX);
+    }
+
+    private static String readStatus(StageRun run) {
+        Object row = currentRow(run.panel);
+        return row != null ? readRowAttrStrict(row, asText(run.profile.get("statusAttr"))) : null;
+    }
+
+    private static boolean guardsHold(StageRun run) {
+        Object row = currentRow(run.panel);
+        Iterator it = ((Map) run.profile.get("guardAttrs")).entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry e = (Map.Entry) it.next();
+            String value = row != null ? readRowAttrStrict(row, (String) e.getKey()) : null;
+            if (value == null || !asList(e.getValue()).contains(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** First EDT task: verify everything, then write only the comparison. "" when written. */
+    private String stageWrite(StageRun run) throws BadLocationException {
+        if (modalDialogShowing()) {
+            return "DIALOG_OPEN";
+        }
+        List comps = collectShowingComponents();
+        String problem = verifyTarget(run, comps);
+        if (problem.length() > 0) {
+            return problem;
+        }
+        run.statusBefore = readStatus(run);
+        if (run.statusBefore == null) {
+            return "STATUS_UNREADABLE";
+        }
+        if (!asList(run.profile.get("stageableStatuses")).contains(run.statusBefore) || !guardsHold(run)) {
+            return "STATUS_NOT_STAGEABLE";
+        }
+
+        CompRecord rep = findReportEditor(comps, run.reportPath);
+        if (rep == null || !isMultilineTextComponent(rep.comp) || !SwingUtilities.isDescendingFrom(rep.comp, run.panel)) {
+            return "REPORT_EDITOR_NOT_FOUND";
+        }
+        run.editor = (JTextComponent) rep.comp;
+        if (!run.editor.isEnabled() || !run.editor.isEditable()) {
+            return "REPORT_EDITOR_NOT_EDITABLE";
+        }
+        run.original = documentText(run.editor);
+        if (run.original == null) {
+            return "REPORT_EDITOR_UNSUPPORTED";
+        }
+        if (run.original.trim().length() > 0
+            && !asList(run.profile.get("templateSha256")).contains(sha256(run.original))) {
+            return "EXISTING_TEXT";
+        }
+        Edit edit = planEdit(run.original, run.comparison);
+        if (edit == null) {
+            return "TEMPLATE_UNSUPPORTED";
+        }
+        problem = findStageButton(run);
+        if (problem.length() > 0) {
+            return problem;
+        }
+        KeyboardFocusManager kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager();
+        run.focusOwner = kfm.getFocusOwner();
+        run.activeWindow = kfm.getActiveWindow();
+
+        run.expected = run.original.substring(0, edit.start) + edit.text + run.original.substring(edit.end);
+        run.written = true; // from here on, stopping is no longer "nothing happened"
+        replaceRange(run.editor, edit.start, edit.end, edit.text);
+        return "";
+    }
+
+    /** Second EDT task: nothing but our own text may have changed; then press 暫存 once. */
+    private String stageClick(StageRun run) throws BadLocationException {
+        if (modalDialogShowing()) {
+            return "DIALOG_OPEN";
+        }
+        List comps = collectShowingComponents();
+        CompRecord rep = findReportEditor(comps, run.reportPath);
+        if (verifyTarget(run, comps).length() > 0 || rep == null || rep.comp != run.editor) {
+            return "TARGET_CHANGED"; // another order may be open: touch nothing
+        }
+        if (!run.expected.equals(documentText(run.editor))) {
+            return "TEXT_CHANGED";
+        }
+        if (!run.statusBefore.equals(readStatus(run)) || !guardsHold(run)) {
+            return "STATUS_CHANGED";
+        }
+        AbstractButton before = run.button;
+        KeyboardFocusManager kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager();
+        String problem = findStageButton(run);
+        if (problem.length() == 0 && run.button != before) {
+            problem = "BUTTON_CHANGED";
+        }
+        if (problem.length() == 0
+            && (kfm.getFocusOwner() != run.focusOwner || kfm.getActiveWindow() != run.activeWindow)) {
+            problem = "FOCUS_CHANGED";
+        }
+        if (problem.length() > 0) {
+            // Same order, our own unsaved text: put the editor back as it was.
+            replaceRange(run.editor, 0, run.expected.length(), run.original);
+            run.rolledBack = run.original.equals(documentText(run.editor));
+            return problem;
+        }
+        synchronized (this.stageOps) {
+            this.stageAttempts.add(run.orderKey());
+        }
+        run.clicked = true;
+        run.button.doClick();
+        return "";
+    }
+
+    /** The one showing, enabled button with exactly the profile's identity and place. */
+    private static String findStageButton(StageRun run) {
+        Map want = (Map) run.profile.get("button");
+        Window window = SwingUtilities.getWindowAncestor(run.editor);
+        List buttons = collectButtons();
+        ButtonRecord hit = null;
+        for (int i = 0; i < buttons.size(); i++) {
+            ButtonRecord br = (ButtonRecord) buttons.get(i);
+            if (br.button instanceof JMenuItem || !br.button.isShowing() || br.window != window) {
+                continue;
+            }
+            Map have = describeButton(br, new ArrayList());
+            if (!sameButton(want, have)) {
+                continue;
+            }
+            if (hit != null) {
+                return "BUTTON_NOT_UNIQUE";
+            }
+            hit = br;
+        }
+        if (hit == null) {
+            return "BUTTON_NOT_FOUND";
+        }
+        if (!hit.path.equals(want.get("path")) || !sameTabs(hit.button, run.editor)) {
+            return "BUTTON_MOVED";
+        }
+        if (!hit.button.isEnabled()) {
+            return "BUTTON_DISABLED";
+        }
+        run.button = hit.button;
+        return "";
+    }
+
+    private static boolean sameButton(Map want, Map have) {
+        String[] keys = new String[] { "class", "text", "tooltip", "actionCommand", "name", "listeners" };
+        for (int i = 0; i < keys.length; i++) {
+            if (!have.get(keys[i]).equals(want.get(keys[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Every tab the button sits in must also hold the editor. */
+    private static boolean sameTabs(Component button, Component editor) {
+        Component child = button;
+        for (Container p = button.getParent(); p != null; p = p.getParent()) {
+            if (p instanceof JTabbedPane && !SwingUtilities.isDescendingFrom(editor, child)) {
+                return false;
+            }
+            child = p;
+        }
+        return true;
+    }
+
+    /**
+     * After the click, only look. Staged means the very same order, still open with our text,
+     * shows a staged status on two readings in a row. Anything else is left for a person.
+     */
+    private Map watchReceipt(final StageRun run) {
+        long deadline = System.currentTimeMillis() + RECEIPT_WAIT_MS;
+        int hits = 0;
+        while (true) {
+            final String[] seen = new String[] { "" };
+            int status = runOnEdt(new Runnable() {
+                public void run() {
+                    try {
+                        seen[0] = receiptState(run);
+                    } catch (Throwable t) {
+                        seen[0] = "INTERNAL_ERROR";
+                    }
+                }
+            }, 2000L, 2000L);
+            if (status != EDT_DONE) {
+                return stageReceipt(run, OUTCOME_AMBIGUOUS, "EDT_TIMEOUT_AFTER_CLICK");
+            }
+            if (OUTCOME_STAGED.equals(seen[0])) {
+                hits++;
+                if (hits >= 2) {
+                    return stageReceipt(run, OUTCOME_STAGED, "");
+                }
+            } else if (seen[0].length() > 0) {
+                return stageReceipt(run, OUTCOME_AMBIGUOUS, seen[0]);
+            } else {
+                hits = 0;
+                if (System.currentTimeMillis() >= deadline) {
+                    return stageReceipt(run, OUTCOME_AMBIGUOUS, "NO_RECEIPT");
+                }
+            }
+            try {
+                Thread.sleep(RECEIPT_POLL_MS);
+            } catch (InterruptedException ie) {
+                return stageReceipt(run, OUTCOME_AMBIGUOUS, "INTERRUPTED");
+            }
+        }
+    }
+
+    /** "staged", "" while still waiting, or why the result cannot be told. */
+    private String receiptState(StageRun run) {
+        if (modalDialogShowing()) {
+            return "DIALOG_OPEN";
+        }
+        List comps = collectShowingComponents();
+        CompRecord rep = findReportEditor(comps, run.reportPath);
+        if (verifyTarget(run, comps).length() > 0 || rep == null || rep.comp != run.editor) {
+            return "ROW_MOVED";
+        }
+        if (!run.expected.equals(documentText(run.editor))) {
+            return "TEXT_CHANGED";
+        }
+        String status = readStatus(run);
+        if (status == null) {
+            return "STATUS_UNREADABLE";
+        }
+        if (asList(run.profile.get("stagedStatuses")).contains(status)) {
+            return OUTCOME_STAGED;
+        }
+        return run.statusBefore.equals(status) ? "" : "STATUS_UNEXPECTED";
+    }
+
+    // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
     static final int EDT_DONE = 0;
@@ -2206,7 +3565,11 @@ public class RisBridgeAgent {
         SecureRandom rng = new SecureRandom();
         byte[] buf = new byte[numBytes];
         rng.nextBytes(buf);
-        StringBuffer sb = new StringBuffer(numBytes * 2);
+        return toHex(buf);
+    }
+
+    private static String toHex(byte[] buf) {
+        StringBuffer sb = new StringBuffer(buf.length * 2);
         String hex = "0123456789abcdef";
         for (int i = 0; i < buf.length; i++) {
             int v = buf[i] & 0xFF;
