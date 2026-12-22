@@ -1,0 +1,239 @@
+"""Tray menu and life cycle of automatic image retrieval on the workstation (off by default)."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QMenu, QMessageBox
+
+from workstation.local_search import LineReader, LocalSearch, SearchOutcome, rapidocr_line_reader
+from workstation.search_calibration import Calibration, load_calibration
+from workstation.search_packet import SearchRequest
+from workstation.search_receiver import ReceiverEvent, SearchReceiver
+from workstation.serial_link import WorkstationComLink
+from workstation.win_desktop import Desktop, WindowsDesktop
+
+# Set from the tray menu, so the settings window must not write back its older copy
+CONFIG_KEYS = ("auto_retrieval", "auto_retrieval_open")
+_POLL_MS = 100
+
+
+class AutoRetrieval(QObject):
+    _happened = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        config: Callable[[], dict[str, Any]],
+        save: Callable[[dict[str, Any]], None],
+        link: WorkstationComLink,
+        busy: Callable[[], bool],
+        settings_open: Callable[[], bool],
+        notify: Callable[[str, bool], None],
+        make_desktop: Callable[[], Desktop] = WindowsDesktop,
+        make_reader: Callable[[], LineReader] = rapidocr_line_reader,
+        load: Callable[[], Calibration | None] = load_calibration,
+        receiver: Callable[..., SearchReceiver] = SearchReceiver,
+        parent: QObject | None = None,
+    ) -> None:
+        """`busy` is true while the report window is open; `notify(text, is_warning)` shows a tray
+        notification, which Windows may keep, so it is only given text without patient data."""
+        super().__init__(parent)
+        self._config = config
+        self._save = save
+        self._link = link
+        self._busy = busy
+        self._settings_open = settings_open
+        self._notify = notify
+        self._make_desktop = make_desktop
+        self._make_reader = make_reader
+        self._load = load
+        self._calibration: Calibration | None = None
+        self._desktop: Desktop | None = None
+        self._read_line: LineReader | None = None
+        self._dialog: Any = None
+        self._alert: QMessageBox | None = None
+
+        self.receiver = receiver(self._search, self._happened.emit)
+        self._happened.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+        self.menu = QMenu("PACS 自動換病例號")
+        self._act_status = QAction("未啟用", self.menu)
+        self._act_status.setEnabled(False)
+        self._act_enable = QAction("接收右機 RIS 換片", self.menu)
+        self._act_enable.setCheckable(True)
+        self._act_enable.triggered.connect(self.set_enabled)
+        self._act_open = QAction("核對相符後自動開啟影像", self.menu)
+        self._act_open.setCheckable(True)
+        self._act_open.setChecked(bool(self._config().get("auto_retrieval_open", True)))
+        self._act_open.triggered.connect(self._set_open)
+        act_calibrate = QAction("校正 SecurView 位置…", self.menu)
+        act_calibrate.triggered.connect(self.open_calibration)
+        self.menu.addAction(self._act_status)
+        self.menu.addSeparator()
+        self.menu.addAction(self._act_enable)
+        self.menu.addAction(self._act_open)
+        self.menu.addAction(act_calibrate)
+
+    # --- on and off ---
+    def restore(self) -> None:
+        """At start-up: receive again if it was on when the program was last closed."""
+        if self._config().get("auto_retrieval", False) is True:
+            self._start()
+
+    def set_enabled(self, on: bool) -> None:
+        self._save({"auto_retrieval": bool(on)})
+        if on:
+            self._start()
+        else:
+            self._stop("未啟用")
+
+    def _set_open(self, on: bool) -> None:
+        self._save({"auto_retrieval_open": bool(on)})
+        if self.receiver.enabled and not self._ready():
+            self._stop(self._act_status.text())
+
+    def _ready(self) -> bool:
+        """Load the calibration; say what is missing."""
+        problem = ""
+        try:
+            self._desktop = self._desktop or self._make_desktop()
+            self._calibration = self._load()
+            cal = self._calibration
+            missing = "SecurView 位置" if cal is None else cal.missing()
+            if missing == "初始影像版面" and not self._config().get("auto_retrieval_open", True):
+                missing = ""
+            if missing:
+                problem = f"尚未校正{missing}"
+            elif cal is not None and cal.desktop != self._desktop.bounds():
+                problem = "螢幕配置已變更，請重新校正"
+        except Exception as exc:
+            problem = f"無法使用（{type(exc).__name__}）"
+        if problem:
+            self._set_status(problem)
+            self._notify(f"自動叫片未啟用：{problem}。", True)
+        return not problem
+
+    def _start(self) -> None:
+        if not self._ready():
+            self._stop(self._act_status.text())
+            return
+        self.receiver.start()
+        self._timer.start(_POLL_MS)
+        self._listen()
+        self._act_enable.setChecked(True)
+        self._set_status("等待右機傳送")
+
+    def _stop(self, status: str) -> None:
+        self.receiver.stop()
+        self._timer.stop()
+        self._link.stop_listening()
+        self._act_enable.setChecked(False)
+        self._set_status(status)
+
+    def _listen(self) -> None:
+        """COM is used unless reports are set to clipboard only; the clipboard is always watched."""
+        cfg = self._config()
+        if self.receiver.enabled and str(cfg.get("transport")) != "clipboard":
+            self._link.start_listening(self.receiver.submit, str(cfg.get("serial_port") or "auto"))
+        else:
+            self._link.stop_listening()
+
+    def config_changed(self) -> None:
+        self._listen()
+
+    def shutdown(self) -> None:
+        """Only signals; no thread is waited for."""
+        self._timer.stop()
+        self.receiver.stop()
+        self._link.close()
+
+    # --- running ---
+    def _tick(self) -> None:
+        self.receiver.set_blocked(self._busy())
+        self.receiver.set_paused(self._dialog is not None or self._settings_open())
+        self.receiver.poll_clipboard()
+
+    def _search(self, request: SearchRequest, superseded: Callable[[], bool]) -> SearchOutcome:
+        """On the receiver's worker thread."""
+        assert self._calibration is not None and self._desktop is not None
+        if self._read_line is None:
+            self._read_line = self._make_reader()
+        return LocalSearch(self._desktop, self._read_line).run(
+            self._calibration,
+            request,
+            open_images=bool(self._config().get("auto_retrieval_open", True)),
+            superseded=superseded,
+        )
+
+    def _on_event(self, event: ReceiverEvent) -> None:
+        if event.kind == "started":
+            self._set_status("搜尋中…")
+        elif event.kind == "rejected":
+            self._set_status(event.message)
+            self._notify(f"未接受叫片訊息：{event.message}", True)
+        elif event.outcome is not None:
+            self._finished(event.outcome)
+
+    def _finished(self, outcome: SearchOutcome) -> None:
+        if not outcome.safe_to_continue:
+            self._stop("已停止：" + outcome.summary)
+            self._show_alert(outcome)
+            return
+        if not self.receiver.enabled:
+            return  # switched off meanwhile; the menu already says so
+        took = outcome.search_to_click_ms
+        self._set_status(outcome.summary + (f"（搜尋到開片 {took} ms）" if took is not None else ""))
+        if outcome.status == "failed":
+            self._notify("未自動開片：" + outcome.summary, True)
+        elif outcome.status == "found":
+            self._notify(outcome.summary, False)
+
+    def _show_alert(self, outcome: SearchOutcome) -> None:
+        """Stays on top until acknowledged: the images on the screen may not be the RIS patient's."""
+        if self._alert is not None:
+            self._alert.close()
+        box = QMessageBox(QMessageBox.Icon.Critical, "自動叫片已停止", outcome.summary)
+        box.setInformativeText(
+            (outcome.detail + "\n\n" if outcome.detail else "")
+            + "請先確認 SecurView 目前的病人，再從系統匣選單重新啟用接收。"
+        )
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.setModal(False)
+        box.finished.connect(lambda _=0: setattr(self, "_alert", None))
+        self._alert = box
+        box.show()
+
+    def _set_status(self, text: str) -> None:
+        self._act_status.setText(text)
+
+    # --- calibration ---
+    def open_calibration(self) -> None:
+        if self._dialog is not None:
+            self._dialog.raise_()
+            return
+        from workstation.ui_search_calibrate import SearchCalibrationDialog
+
+        try:
+            self._desktop = self._desktop or self._make_desktop()
+        except Exception as exc:
+            self._notify(f"無法校正（{type(exc).__name__}）。", True)
+            return
+        self.receiver.set_paused(True)
+        dialog = SearchCalibrationDialog(
+            self._load(), self._desktop, self._make_reader, theme=str(self._config().get("theme", "dark"))
+        )
+        dialog.destroyed.connect(self._calibration_closed)
+        self._dialog = dialog
+        dialog.show()
+
+    def _calibration_closed(self) -> None:
+        self._dialog = None
+        if self.receiver.enabled and not self._ready():
+            self._stop(self._act_status.text())
+        self.receiver.set_paused(self._settings_open())

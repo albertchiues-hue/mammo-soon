@@ -1,0 +1,388 @@
+"""Search messages over the shared COM link and the clipboard, up to the workstation's receiver."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+from test_serial_link import MockSerialBus
+
+from workstation import search_packet
+from workstation.local_search import SearchOutcome
+from workstation.schema import encode_payload
+from workstation.search_packet import PacketError, SearchRequest, decode_request, encode_request, request_id_of
+from workstation.search_receiver import SearchReceiver
+from workstation.serial_link import SerialReceiverManager, WorkstationComLink
+
+REPORT = encode_payload(
+    [{"type": "mass", "side": "Rt", "quadrant": ["UOQ"], "depth": "middle third", "distance": "4.5", "size": "1.2",
+      "shape": "oval", "margin": "spiculated", "density": "high density"}],
+    study_date="2026-12-15",
+    pid_candidates=["0012345"],
+)
+
+
+def new_request(accession: str = "123456789001") -> SearchRequest:
+    return SearchRequest.create("0012345", accession, "2026-12-17")
+
+
+def wait_for(condition, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.005)
+    return bool(condition())
+
+
+# ---------------------------------------------------------------- message format
+
+
+def test_packet_is_the_trials_format() -> None:
+    request = SearchRequest("0" * 32, "0012345", "123456789001", "2026-12-17")
+    now = search_packet.utc_ticks()
+    text = encode_request(request, now)
+    assert text == f"MAMMO_SEARCH_V1:{'0' * 32}|{now}|0012345|123456789001|2026-12-17"
+    assert decode_request(text, now) == request and request_id_of(text) == "0" * 32
+
+
+def test_ticks_are_dotnet_utc_ticks(monkeypatch) -> None:
+    monkeypatch.setattr(search_packet.time, "time_ns", lambda: 1_797_465_600_000_000_000)  # 2026-12-17 00:00 UTC
+    assert search_packet.utc_ticks() == 639_330_624_000_000_000
+
+
+def test_reencoding_keeps_the_id_and_renews_the_time() -> None:
+    request = new_request()
+    assert encode_request(request, 5) != encode_request(request, 6)
+    assert request_id_of(encode_request(request, 5)) == request_id_of(encode_request(request, 6)) == request.request_id
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda f: f[:4], lambda f: f + ["x"], lambda f: ["Z" * 32] + f[1:], lambda f: [f[0], "-5"] + f[2:],
+        lambda f: f[:2] + ["12 34"] + f[3:], lambda f: f[:2] + [""] + f[3:], lambda f: f[:4] + ["2026-02-30"],
+        lambda f: f[:4] + ["2026/12/17"], lambda f: f[:3] + ["A" * 41] + f[4:], lambda f: f[:4] + [f[4] + "\n"],
+    ],
+)
+def test_malformed_packets_are_refused(change) -> None:
+    prefix, _, body = encode_request(new_request()).partition(":")
+    with pytest.raises(PacketError):
+        decode_request(prefix + ":" + "|".join(change(body.split("|"))))
+
+
+def test_clock_difference_limit() -> None:
+    now = search_packet.utc_ticks()
+    minute = 60 * 10_000_000
+    for minutes in (-10, 10):
+        decode_request(encode_request(new_request(), now + minutes * minute), now)
+        with pytest.raises(PacketError):
+            decode_request(encode_request(new_request(), now + minutes * minute + minutes), now)
+
+
+# ---------------------------------------------------------------- receiver
+
+
+class Clip:
+    def __init__(self) -> None:
+        self.text, self.seq, self.busy = "", 1, False
+
+    def put(self, text: str) -> None:
+        self.text, self.seq = text, self.seq + 1
+
+    def read(self) -> str:
+        if self.busy:
+            raise OSError("busy")
+        return self.text
+
+
+class Bench:
+    """A receiver whose searches run when the test says so."""
+
+    def __init__(self) -> None:
+        self.clip = Clip()
+        self.ran: list[SearchRequest] = []
+        self.events = []
+        self.jobs = []
+        self.during = lambda superseded: None
+        self.outcome = SearchOutcome("opened", "ok")
+        self.receiver = SearchReceiver(
+            self._run, self.events.append, read_clipboard=self.clip.read, read_sequence=lambda: self.clip.seq,
+            spawn=self.jobs.append,
+        )
+        self.receiver.start()
+
+    def _run(self, request, superseded):
+        self.ran.append(request)
+        self.during(superseded)
+        return self.outcome
+
+    def work(self) -> None:
+        while self.jobs:
+            self.jobs.pop(0)()
+
+
+def test_same_request_by_com_and_clipboard_is_searched_once() -> None:
+    bench, packet = Bench(), encode_request(new_request())
+    assert bench.receiver.submit(packet) == "accepted"
+    bench.clip.put(packet)
+    bench.receiver.poll_clipboard()
+    assert bench.receiver.submit(packet) == "duplicate"
+    bench.work()
+    assert len(bench.ran) == 1
+
+    other = encode_request(new_request())
+    bench.clip.put(other)
+    bench.receiver.poll_clipboard()
+    assert bench.receiver.submit(other) == "duplicate"
+    bench.work()
+    assert len(bench.ran) == 2
+
+
+def test_paused_busy_and_disabled_replies_do_not_use_up_the_id() -> None:
+    bench, packet = Bench(), encode_request(new_request())
+    bench.receiver.set_paused(True)
+    assert bench.receiver.submit(packet) == "paused"
+    bench.receiver.set_paused(False)
+    bench.receiver.set_blocked(True)
+    assert bench.receiver.submit(packet) == "busy"
+    bench.receiver.set_blocked(False)
+    bench.receiver.stop()
+    assert bench.receiver.submit(packet) == "disabled"
+    bench.receiver.start()
+    assert bench.receiver.submit(packet) == "accepted"
+
+
+def test_clipboard_request_waits_behind_the_report_window() -> None:
+    bench = Bench()
+    bench.receiver.set_blocked(True)
+    bench.clip.put(encode_request(new_request()))
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs
+    bench.receiver.set_blocked(False)
+    bench.receiver.poll_clipboard()
+    assert len(bench.jobs) == 1
+
+
+def test_old_clipboard_contents_are_not_searched_at_start_or_after_calibration() -> None:
+    bench = Bench()
+    bench.receiver.set_paused(True)
+    bench.clip.put(encode_request(new_request()))
+    bench.receiver.poll_clipboard()
+    bench.receiver.set_paused(False)
+    bench.receiver.poll_clipboard()
+    bench.receiver.stop()
+    bench.clip.put(encode_request(new_request()))
+    bench.receiver.start()
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs
+
+
+def test_busy_clipboard_is_read_again_and_other_text_ignored() -> None:
+    bench = Bench()
+    bench.clip.put("some copied text")
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs and not bench.events
+    bench.clip.put(encode_request(new_request()))
+    bench.clip.busy = True
+    bench.receiver.poll_clipboard()
+    bench.clip.busy = False
+    bench.receiver.poll_clipboard()
+    assert len(bench.jobs) == 1
+
+
+def test_newest_request_replaces_the_running_and_the_waiting_one() -> None:
+    bench = Bench()
+    first, second, third = (new_request(a) for a in ("1", "2", "3"))
+    seen = []
+
+    def during(superseded) -> None:
+        if len(bench.ran) == 1:
+            seen.append(superseded())
+            assert bench.receiver.submit(encode_request(second)) == "accepted"
+            assert bench.receiver.submit(encode_request(third)) == "accepted"
+        seen.append(superseded())
+
+    bench.during = during
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+    assert [r.accession for r in bench.ran] == ["1", "3"]
+    assert seen == [False, True, False]
+
+
+def test_unsafe_outcome_stops_receiving() -> None:
+    bench = Bench()
+    bench.outcome = SearchOutcome("failed", "wrong images", double_clicked=True, safe_to_continue=False)
+    bench.during = lambda _s: bench.receiver.submit(encode_request(new_request("2")))
+    bench.receiver.submit(encode_request(new_request("1")))
+    bench.work()
+    assert len(bench.ran) == 1 and not bench.receiver.enabled
+    assert bench.receiver.submit(encode_request(new_request())) == "disabled"
+
+
+def test_crashing_search_stops_receiving() -> None:
+    bench = Bench()
+
+    def crash(_superseded) -> None:
+        raise RuntimeError("0012345")
+
+    bench.during = crash
+    bench.receiver.submit(encode_request(new_request()))
+    bench.work()
+    assert not bench.receiver.enabled and "0012345" not in bench.events[-1].outcome.summary
+
+
+def test_bad_message_is_reported_once_and_a_corrected_retry_is_taken() -> None:
+    bench, request = Bench(), new_request()
+    stale = encode_request(request, 5)
+    assert bench.receiver.submit(stale) == "invalid"
+    bench.clip.put(stale)
+    bench.receiver.poll_clipboard()
+    assert [e.kind for e in bench.events] == ["rejected"]
+    assert bench.receiver.submit(encode_request(request)) == "accepted"
+
+
+# ---------------------------------------------------------------- one COM link, both directions
+
+
+class Cable:
+    def __init__(self, **link_options) -> None:
+        self.bus = MockSerialBus()
+        self.bus.connect("COM5", "COM6")
+        self.reports: list[str] = []
+        self.report_delay = 0.0
+        self.right = SerialReceiverManager(
+            self._on_report,
+            port_factory=self.bus.make_factory("right"),
+            port_lister=lambda: self.bus.listed_ports("right"),
+            scan_interval_s=0.05,
+            search_ack_timeout_s=0.3,
+        )
+        self.left = WorkstationComLink(
+            port_factory=self.bus.make_factory("left"),
+            port_lister=lambda: self.bus.listed_ports("left"),
+            heartbeat_s=0.05,
+            rescan_s=0.05,
+            ping_timeout_s=0.1,
+            **link_options,
+        )
+        self.right.start()
+
+    def _on_report(self, _port: str, raw: str) -> dict:
+        time.sleep(self.report_delay)
+        self.reports.append(raw)
+        return {"status": "applied"}
+
+    def listen(self, handle) -> None:
+        self.left.start_listening(handle)
+        assert wait_for(self.right.listening_ports)
+
+    def close(self) -> None:
+        self.left.close()
+        self.right.stop()
+
+
+@pytest.fixture
+def cable():
+    c = Cable()
+    yield c
+    c.close()
+
+
+def test_search_is_accepted_over_com_and_the_ack_is_the_receivers_answer(cable) -> None:
+    got = []
+    answers = iter(["accepted", "duplicate", "paused", "busy", "disabled", "invalid"])
+    cable.listen(lambda packet: got.append(packet) or next(answers))
+    packet = encode_request(new_request())
+    results = [cable.right.send_search(packet) for _ in range(6)]
+    assert [r.status for r in results] == ["accepted", "duplicate", "paused", "busy", "disabled", "invalid"]
+    assert [r.ok for r in results] == [True, True, False, False, False, False]
+    assert got == [packet] * 6
+
+
+def test_no_listener_is_known_without_waiting(cable) -> None:
+    assert wait_for(cable.right.active_ports)
+    started = time.monotonic()
+    assert cable.right.send_search(encode_request(new_request())).status == "no_listener"
+    assert time.monotonic() - started < 0.1
+
+
+def test_reports_and_searches_share_one_open_port(cable) -> None:
+    """Both directions at once, while applying a report on the right PC is slow."""
+    cable.report_delay = 0.15
+    cable.listen(lambda _packet: "accepted")
+    opened = cable.bus.open_counts["left:COM5"]
+    results = []
+    sender = threading.Thread(target=lambda: results.extend(cable.left.send_payload(REPORT) for _ in range(3)))
+    sender.start()
+    searches = []
+    while sender.is_alive():
+        searches.append(cable.right.send_search(encode_request(new_request())).status)
+    sender.join()
+    assert [r.status for r in results] == ["applied"] * 3 and len(cable.reports) == 3
+    assert len(searches) >= 3 and set(searches) == {"accepted"}
+    assert cable.bus.open_counts["left:COM5"] == opened
+
+
+def test_lost_reply_then_clipboard_searches_once(cable) -> None:
+    bench = Bench()
+
+    def handle(packet: str) -> str:
+        status = bench.receiver.submit(packet)
+        time.sleep(0.4)  # the right PC gives up waiting
+        return status
+
+    cable.listen(handle)
+    packet = encode_request(new_request())
+    assert cable.right.send_search(packet).status == "ack_timeout"
+    bench.clip.put(packet)
+    bench.receiver.poll_clipboard()
+    bench.work()
+    assert len(bench.ran) == 1
+
+
+def test_stop_listening_is_told_to_the_right_pc_and_frees_the_port(cable) -> None:
+    cable.listen(lambda _packet: "accepted")
+    started = time.monotonic()
+    cable.left.stop_listening()
+    assert time.monotonic() - started < 0.05
+    assert wait_for(lambda: not cable.right.listening_ports(), 0.6)
+    assert cable.left.send_payload(REPORT).ok  # reports go on without listening
+
+
+def test_replugged_cable_is_found_again(cable) -> None:
+    cable.listen(lambda _packet: "accepted")
+    cable.bus.unplug("COM5", "COM6")
+    assert wait_for(lambda: not cable.right.listening_ports())
+    assert not cable.right.send_search(encode_request(new_request())).ok
+    cable.bus.connect("COM7", "COM8")
+    assert wait_for(cable.right.listening_ports, 5.0)
+    assert cable.right.send_search(encode_request(new_request())).port == "COM8"
+
+
+def test_close_does_not_wait_for_a_stuck_port() -> None:
+    release = threading.Event()
+
+    class Stuck:
+        def __init__(self, port: str, baudrate: int = 0) -> None:
+            pass
+
+        def write_line(self, _text: str) -> None:
+            release.wait(5)
+
+        def read_line(self, _timeout: float = 0.25) -> None:
+            release.wait(5)
+
+        def close(self) -> None:
+            pass
+
+    link = WorkstationComLink(port_factory=Stuck, port_lister=lambda: ["COM1"])
+    link.start_listening(lambda _p: "accepted")
+    time.sleep(0.1)
+    started = time.monotonic()
+    link.close()
+    assert time.monotonic() - started < 0.1
+    link.start_listening(lambda _p: "accepted")  # after close: stays closed
+    assert link.listening_port == ""
+    release.set()

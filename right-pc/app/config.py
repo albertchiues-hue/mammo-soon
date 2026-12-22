@@ -36,6 +36,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "serial_port": "auto",
     "auto_ris_inject": True,
     "replace_on_paste": False,
+    # Ask the left workstation to open the images when RIS moves to a mammography order
+    "auto_retrieval": False,
 }
 
 

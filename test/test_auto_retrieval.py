@@ -1,0 +1,376 @@
+"""Tray control, calibration and life cycle of automatic image retrieval on the workstation."""
+
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+from fake_securview import (
+    ACC, BOUNDS, DAY, DIALOG_BUTTON, DIALOG_INPUT, LIST, LIST_BUTTON, NOTEPAD, PID, ROW_H, ROWS, VIEW_DAY, VIEW_PID,
+    FakeSecurView, LineReader, calibration,
+)
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from workstation import search_calibration, ui_search_calibrate
+from workstation.auto_retrieval import AutoRetrieval
+from workstation.config import DEFAULT_CONFIG, load_config
+from workstation.local_search import SearchOutcome
+from workstation.search_calibration import Rect
+from workstation.search_packet import SearchRequest, encode_request
+from workstation.search_receiver import SearchReceiver
+from workstation.ui_search_calibrate import (
+    CalibrationError, SearchCalibrationDialog, calibrate_dialog, calibrate_list, calibrate_viewer,
+)
+
+CELLS = [Rect(c.x, ROWS.y + ROW_H, c.w, c.h) for c in (PID, ACC, DAY)]
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+class Link:
+    def __init__(self) -> None:
+        self.handle = None
+        self.port = ""
+        self.closed = False
+
+    def start_listening(self, handle, port_setting="auto") -> None:
+        self.handle, self.port = handle, port_setting
+
+    def stop_listening(self) -> None:
+        self.handle = None
+
+    def close(self) -> None:
+        self.closed, self.handle = True, None
+
+
+class Rig:
+    def __init__(self, cal, **config) -> None:
+        self.config = {**DEFAULT_CONFIG, **config}
+        self.link, self.desk = Link(), FakeSecurView()
+        self.balloons: list[tuple[str, bool]] = []
+        self.popup_open = self.settings_open = False
+        self.clip = ["", 1]
+        self.auto = AutoRetrieval(
+            config=lambda: self.config,
+            save=self.config.update,
+            link=self.link,
+            busy=lambda: self.popup_open,
+            settings_open=lambda: self.settings_open,
+            notify=lambda text, warning: self.balloons.append((text, warning)),
+            make_desktop=lambda: self.desk,
+            make_reader=lambda: LineReader("0012345", "0012346", "2026-12-17"),
+            load=lambda: cal,
+            receiver=lambda run, notify: SearchReceiver(
+                run, notify, read_clipboard=lambda: self.clip[0], read_sequence=lambda: self.clip[1]
+            ),
+        )
+
+    def settle(self, app) -> None:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self.status in ("搜尋中…", "等待右機傳送"):
+            app.processEvents()
+            time.sleep(0.005)  # let the searching thread run
+
+    @property
+    def status(self) -> str:
+        return self.auto.menu.actions()[0].text()
+
+
+def packet(pid: str = "0012345") -> str:
+    return encode_request(SearchRequest.create(pid, "123456789001", "2026-12-17"))
+
+
+@pytest.fixture
+def rig(qapp):
+    made = []
+
+    def make(cal=calibration(), **config) -> Rig:
+        made.append(Rig(cal, **config))
+        return made[-1]
+
+    yield make
+    for r in made:
+        r.auto.shutdown()
+        if r.auto._alert is not None:
+            r.auto._alert.close()
+
+
+# ---------------------------------------------------------------- off by default
+
+
+def test_off_by_default_and_only_true_turns_it_on(rig, tmp_path) -> None:
+    assert load_config(tmp_path / "none.json")["auto_retrieval"] is False
+    r = rig()
+    r.auto.restore()
+    assert not r.auto.receiver.enabled and r.link.handle is None and not r.auto._act_enable.isChecked()
+    odd = rig(auto_retrieval="false")
+    odd.auto.restore()
+    assert not odd.auto.receiver.enabled
+
+
+def test_enable_listens_on_com_and_saves_the_choice(rig) -> None:
+    r = rig(serial_port="COM7")
+    r.auto.set_enabled(True)
+    assert r.config["auto_retrieval"] is True
+    assert r.link.handle == r.auto.receiver.submit and r.link.port == "COM7"
+    r.auto.set_enabled(False)
+    assert r.config["auto_retrieval"] is False and r.link.handle is None and not r.auto.receiver.enabled
+
+
+def test_clipboard_only_transport_does_not_open_the_com_port(rig) -> None:
+    r = rig(transport="clipboard")
+    r.auto.set_enabled(True)
+    assert r.auto.receiver.enabled and r.link.handle is None
+    r.config["transport"] = "serial_then_clipboard"
+    r.auto.config_changed()
+    assert r.link.handle is not None
+
+
+def test_missing_calibration_or_other_screen_keeps_it_off(rig) -> None:
+    from dataclasses import replace
+
+    cal = calibration()
+    for broken in (None, replace(cal, viewer_pid=None), replace(cal, desktop=Rect(0, 0, 10, 10))):
+        r = rig(broken)
+        r.auto.set_enabled(True)
+        assert not r.auto.receiver.enabled and not r.auto._act_enable.isChecked()
+        assert r.balloons and r.balloons[0][1]
+    finds_only = rig(replace(cal, viewer_pid=None), auto_retrieval_open=False)
+    finds_only.auto.set_enabled(True)
+    assert finds_only.auto.receiver.enabled
+
+
+# ---------------------------------------------------------------- receiving
+
+
+def test_com_request_opens_the_images(rig, qapp) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+    assert r.link.handle(packet()) == "accepted"
+    r.settle(qapp)
+    assert len(r.desk.row_clicks) == 2 and "相符" in r.status and not r.balloons
+
+
+def test_settings_or_calibration_window_answers_paused(rig) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+    r.settings_open = True
+    r.auto._tick()
+    assert r.link.handle(packet()) == "paused"
+    r.settings_open = False
+    r.auto._tick()
+    r.auto.open_calibration()
+    assert r.link.handle(packet()) == "paused"  # at once, not only after the next tick
+    r.auto._tick()
+    assert r.link.handle(packet()) == "paused"
+    r.auto._dialog.close()
+    QApplication.sendPostedEvents(None, 0)
+    QApplication.processEvents()
+
+
+def test_report_window_answers_busy(rig) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+    r.popup_open = True
+    r.auto._tick()
+    assert r.link.handle(packet()) == "busy"
+
+
+def test_wrong_images_stop_receiving_with_an_alert(rig, qapp) -> None:
+    r = rig()
+    r.desk.viewed = ("0012346", "2026-12-17")
+    r.auto.set_enabled(True)
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.auto.receiver.enabled and r.link.handle is None and not r.auto._act_enable.isChecked()
+    assert isinstance(r.auto._alert, QMessageBox) and "人工確認" in r.auto._alert.text()
+    assert r.config["auto_retrieval"] is True  # the user's choice for the next start
+
+
+def test_harmless_failure_keeps_receiving_and_balloons_have_no_identifiers(rig, qapp) -> None:
+    r = rig()
+    r.desk.found = ("0012346", "123456789001", "2026-12-17")
+    r.auto.set_enabled(True)
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert r.auto.receiver.enabled and len(r.balloons) == 1
+    assert "001234" not in r.balloons[0][0] and "123456789" not in r.balloons[0][0]
+
+
+def test_shutdown_during_a_search_returns_at_once(rig) -> None:
+    import threading
+
+    r = rig()
+    hold = threading.Event()
+    r.auto.receiver._run = lambda *_a: (hold.wait(5), SearchOutcome("failed", "x"))[1]
+    r.auto.set_enabled(True)
+    r.link.handle(packet())
+    started = time.monotonic()
+    r.auto.shutdown()
+    assert time.monotonic() - started < 0.1 and r.link.closed
+    hold.set()
+
+
+# ---------------------------------------------------------------- the whole tray application
+
+
+def test_application_shares_one_com_link_and_keeps_tray_settings(qapp, monkeypatch, tmp_path) -> None:
+    from workstation import config as ws_config
+    from workstation import main as ws_main
+
+    path = tmp_path / "config.json"
+    monkeypatch.setattr(ws_config, "get_config_path", lambda: path)
+    monkeypatch.setattr("PySide6.QtWidgets.QApplication", lambda *_a: qapp)
+    monkeypatch.setattr(ws_main, "set_dpi_aware", lambda: None)
+    monkeypatch.setattr(ws_main.WorkstationApp, "_bind_listeners", lambda self: None)
+    monkeypatch.setattr(ws_main.WorkstationApp, "_prewarm_ocr", lambda self: None)
+    monkeypatch.setattr(ws_main, "get_cursor_pos", lambda: (0, 0))
+    monkeypatch.setattr(qapp, "quit", lambda: None, raising=False)
+    app = ws_main.WorkstationApp()
+    try:
+        assert not app.auto_retrieval.receiver.enabled
+        assert app.popup._serial_sender is app.com_link and app.auto_retrieval._link is app.com_link
+        app._open_settings()
+        assert app._calibrate_dlg._serial_sender is app.com_link
+        stale = dict(app.config)
+        app._save_config_keys({"auto_retrieval_open": False})
+        app._on_config_saved({**stale, "hotkey": "F4"})
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert app.config["auto_retrieval_open"] is False and app.config["hotkey"] == "F4"
+        assert saved["auto_retrieval_open"] is False and saved["hotkey"] == "F4"
+    finally:
+        if app._calibrate_dlg is not None:
+            app._calibrate_dlg.close()
+        app._shutdown()
+        app.popup.close()
+
+
+# ---------------------------------------------------------------- calibration
+
+
+def shown_list() -> FakeSecurView:
+    desk = FakeSecurView()
+    desk.list_shown, desk.front = True, LIST
+    return desk
+
+
+def test_calibration_round_trip_and_location(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert search_calibration.load_calibration() is None
+    cal = calibration()
+    path = search_calibration.save_calibration(cal)
+    assert path.parent == tmp_path / "MammoSoon" and search_calibration.load_calibration() == cal
+    path.write_text("{}", encoding="utf-8")
+    assert search_calibration.load_calibration() is None
+
+
+def test_trial_calibration_is_read_but_never_written(monkeypatch, tmp_path) -> None:
+    import base64
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    cal = calibration()
+
+    def xml(rect: Rect) -> str:
+        return (
+            f"<Location><X>{rect.x}</X><Y>{rect.y}</Y></Location><Size><Width>{rect.w}</Width>"
+            f"<Height>{rect.h}</Height></Size><X>{rect.x}</X><Y>{rect.y}</Y><Width>{rect.w}</Width>"
+            f"<Height>{rect.h}</Height>"
+        )
+
+    def array(name: str, *rects: Rect) -> str:
+        return f"<{name}>" + "".join(f"<Rectangle>{xml(r)}</Rectangle>" for r in rects) + f"</{name}>"
+
+    red, green, blue = cal.highlight
+    argb = (0xFF << 24 | red << 16 | green << 8 | blue) - (1 << 32)  # C# Color.ToArgb() is a signed int
+    text = (
+        '<?xml version="1.0"?><LayoutData>'
+        f"<Desktop>{xml(cal.desktop)}</Desktop>"
+        + array("List", cal.list_button, cal.list_rows, *cal.cells)
+        + array("Dialog", cal.dialog_button, cal.dialog_input)
+        + array("Viewer", cal.viewer_pid, cal.viewer_date)
+        + f"<ListProcess>{cal.list_program}</ListProcess><DialogProcess>{cal.dialog_program}</DialogProcess>"
+        f"<ViewerProcess>{cal.viewer_program}</ViewerProcess>"
+        f"<LocalStamp>{base64.b64encode(cal.list_button_stamp).decode()}</LocalStamp>"
+        f"<SearchStamp>{base64.b64encode(cal.dialog_button_stamp).decode()}</SearchStamp>"
+        f"<Highlight>{argb}</Highlight></LayoutData>"
+    )
+    path = search_calibration.trial_calibration_path()
+    path.parent.mkdir(parents=True)
+    path.write_text(text, encoding="utf-8")
+    assert search_calibration.load_calibration() == cal
+    search_calibration.save_calibration(cal)
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_list_step_rejects_unusable_boxes() -> None:
+    desk = shown_list()
+    image = desk.picture()
+    good = [LIST_BUTTON, ROWS, *CELLS]
+    assert calibrate_list(image, BOUNDS, "PatientList", good).highlight == (30, 90, 200)
+    other_row = [Rect(c.x, ROWS.y, c.w, c.h) for c in (PID, ACC, DAY)]
+    overlapping = [CELLS[0], CELLS[0], CELLS[2]]
+    for boxes in (
+        [LIST_BUTTON, ROWS, *other_row],
+        [LIST_BUTTON, ROWS, *overlapping],
+        [LIST_BUTTON, ROWS, CELLS[0], other_row[1], CELLS[2]],
+        [Rect(800, 300, 60, 30), ROWS, *CELLS],
+    ):
+        with pytest.raises(CalibrationError):
+            calibrate_list(image, BOUNDS, "PatientList", boxes)
+
+
+def test_dialog_step_needs_an_empty_field_and_viewer_step_readable_text() -> None:
+    desk = shown_list()
+    cal = calibrate_list(desk.picture(), BOUNDS, "PatientList", [LIST_BUTTON, ROWS, *CELLS])
+    desk.dialog_open, desk.typed = True, "12345"
+    with pytest.raises(CalibrationError):
+        calibrate_dialog(cal, desk.picture(), "PatientList", [DIALOG_BUTTON, DIALOG_INPUT])
+
+    desk = FakeSecurView()
+    desk.viewer_shows = ("0012345", "2026-12-17")
+    reader = LineReader("0012345", "2026-12-17")
+    done, pid, day = calibrate_viewer(cal, desk.picture(), "MammoViewer", [VIEW_PID, VIEW_DAY], reader)
+    assert (pid, day, done.viewer_program) == ("0012345", "2026-12-17", "MammoViewer")
+    with pytest.raises(CalibrationError):
+        calibrate_viewer(cal, desk.picture(), "MammoViewer", [VIEW_PID, VIEW_DAY], LineReader())
+    with pytest.raises(CalibrationError):  # the list is still on the screen
+        calibrate_viewer(cal, shown_list().picture(), "MammoViewer", [VIEW_PID, VIEW_DAY], reader)
+
+
+def test_calibration_window_runs_all_steps(qapp) -> None:
+    desk, saved = shown_list(), []
+    boxes = [[LIST_BUTTON, ROWS, *CELLS], [DIALOG_BUTTON, DIALOG_INPUT], [VIEW_PID, VIEW_DAY]]
+    dialog = SearchCalibrationDialog(
+        None, desk, lambda: LineReader("0012345", "2026-12-17"), save=saved.append,
+        picker=lambda _image, _area, _labels, done: done(boxes[dialog._step]),
+    )
+    assert [b.isEnabled() for b in dialog._buttons] == [True, False, False]
+    dialog._step = 0
+    dialog._grab()
+    desk.dialog_open = True
+    dialog._step = 1
+    dialog._grab()
+    desk.dialog_open = desk.list_shown = False
+    desk.front, desk.viewer_shows = 3, ("0012345", "2026-12-17")
+    dialog._step = 2
+    dialog._grab()
+    assert len(saved) == 3 and saved[-1].can_open and "0012345" in dialog.message.text()
+    desk.front = NOTEPAD
+    dialog._grab()
+    assert "SecurView" in dialog.message.text() and len(saved) == 3
+    dialog.close()
+
+
+def test_pane_maps_scaled_monitors_to_desktop_pixels(qapp) -> None:
+    import numpy as np
+    from PySide6.QtCore import QRect
+
+    pane = ui_search_calibrate._Pane(None, QRect(0, 0, 960, 540), Rect(1200, 100, 1920, 1080),
+                                     np.zeros((1080, 1920, 3), np.uint8))
+    assert pane.to_desktop(QRect(10, 20, 30, 40)) == Rect(1220, 140, 60, 80)
+    pane.close()

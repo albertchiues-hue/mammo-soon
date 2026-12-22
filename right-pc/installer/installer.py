@@ -40,7 +40,7 @@ from bridge import ris_bridge_setup, ris_private_jre
 
 
 APP_NAME = "Mammo Soon Right-PC"
-APP_VERSION = "1.4.18"
+APP_VERSION = "1.4.22"
 EXE_NAME = "MammoSoonRight.exe"
 RUN_VALUE_NAME = "MammoSoonRight"
 LEGACY_RUN_VALUE_NAME = "MammoSoonRisBridge"

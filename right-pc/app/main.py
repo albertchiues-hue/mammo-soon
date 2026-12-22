@@ -22,6 +22,7 @@ if __package__ in (None, ""):
 
 from app import __version__
 from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, is_radiologist_allowed, load_config, save_config
+from app.image_request import ImageRequester, ImageRequestService, no_com
 from app.odt_exporter import generate_odt_bytes
 from app.report_generator import build_form_data, generate_birads_report
 from app.stats_store import StatsStore
@@ -250,6 +251,7 @@ class RightPcController:
             priorStatus = Signal(str)
             priorClosed = Signal(bool)
             payloadReceived = Signal(str, str, object)
+            imageStatus = Signal(str, bool)
 
         _set_dpi_aware()
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -277,6 +279,7 @@ class RightPcController:
         self.window.setWindowIcon(self._tray_icon)
 
         self._last_clip_seq: int = -1
+        self._clip_done_seq: int = -1  # last clipboard change this app has finished looking at
         self._last_payload_key: str = ""
         self._closing = False
         self._ris_bridge_status = "檢查中..."
@@ -307,6 +310,15 @@ class RightPcController:
         self._prior_action = QAction("舊片同步…", menu)
         self._prior_action.triggered.connect(self._open_priors)
         menu.addAction(self._prior_action)
+
+        image_menu = menu.addMenu("PACS 自動換病例號")
+        self._image_status = image_menu.addAction("未啟用")
+        self._image_status.setEnabled(False)
+        image_menu.addSeparator()
+        self._image_toggle = image_menu.addAction("RIS 換到乳攝檢單時通知左機開片")
+        self._image_toggle.setCheckable(True)
+        self._image_toggle.triggered.connect(self._toggle_images)
+        self._image_again = image_menu.addAction("重送目前檢單")
 
         stats_act = QAction("篩檢統計查詢", menu)
         stats_act.triggered.connect(self._open_stats)
@@ -375,18 +387,63 @@ class RightPcController:
         if self.config.get("serial_enabled", True):
             self._serial_mgr.start()
 
+        self._ui_bridge.imageStatus.connect(self._show_image_status)
+        self._image_service = ImageRequestService(
+            ImageRequester(self._send_search_by_com, self._clipboard_consumed),
+            self._ui_bridge.imageStatus.emit,
+        )
+        self._image_again.triggered.connect(self._image_service.send_again)
+        self._apply_image_setting()
+
         if not minimized:
             self.show_window()
 
         self._QMessageBox = QMessageBox
 
     def _on_config_saved(self, new_cfg: dict) -> None:
-        self.config = dict(new_cfg)
+        # Set from the tray menu only; the settings window may hold an older copy
+        self.config = {**new_cfg, "auto_retrieval": self.config.get("auto_retrieval", False)}
         save_config(self.config)
         self._serial_mgr.reconfigure(
             bool(self.config.get("serial_enabled", True)),
             str(self.config.get("serial_port") or "auto"),
         )
+        self._apply_image_setting()
+
+    # --- automatic image retrieval on the workstation ---
+    def _toggle_images(self, enabled: bool) -> None:
+        self.config["auto_retrieval"] = bool(enabled)
+        save_config(self.config)
+        self._apply_image_setting()
+
+    def _apply_image_setting(self) -> None:
+        on = self.config.get("auto_retrieval", False) is True
+        if on:
+            self._image_service.start()
+        else:
+            self._image_service.stop()
+            self._image_status.setText("未啟用")
+        self._image_toggle.setChecked(on)
+        self._image_again.setEnabled(on)
+
+    def _show_image_status(self, text: str, problem: bool) -> None:
+        if not self._image_service.running:
+            return
+        self._image_status.setText(text)
+        if problem:
+            self.tray.showMessage("PACS 自動換病例號", text)
+
+    def _send_search_by_com(self, packet: str):
+        """On the image service's thread."""
+        if not self.config.get("serial_enabled", True):
+            return no_com(packet)
+        return self._serial_mgr.send_search(packet)
+
+    def _clipboard_consumed(self, seq: int) -> bool | None:
+        """On the image service's thread: has _poll_clipboard dealt with this clipboard change?"""
+        if not self.config.get("auto_clipboard", True):
+            return None
+        return seq == self._clip_done_seq
 
     def _toggle_benign(self, enabled: bool) -> None:
         if self._benign_key.set_enabled(enabled):
@@ -558,6 +615,7 @@ class RightPcController:
     def _poll_clipboard(self) -> None:
         if not self.config.get("auto_clipboard", True):
             return
+        seq = -1
         if sys.platform == "win32":
             try:
                 seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
@@ -569,7 +627,15 @@ class RightPcController:
         try:
             txt = get_clipboard_text()
         except Exception:
+            # Held open by another program: look at the same change again next time
+            self._last_clip_seq = -1
             return
+        try:
+            self._take_clipboard_text(txt)
+        finally:
+            self._clip_done_seq = seq
+
+    def _take_clipboard_text(self, txt: str) -> None:
         if not txt or not txt.strip().startswith(PAYLOAD_PREFIX):
             return
         meta = decode_payload_meta(txt)
@@ -717,6 +783,7 @@ class RightPcController:
 
     def quit(self) -> None:
         self._closing = True
+        self._image_service.stop()
         try:
             self._serial_mgr.stop()
         except Exception:
@@ -725,7 +792,10 @@ class RightPcController:
         self.qt_app.quit()
 
     def run(self) -> int:
-        return int(self.qt_app.exec())
+        code = int(self.qt_app.exec())
+        # The windows are gone; this only lets our last clipboard text be removed
+        self._image_service.wait_stopped(1.5)
+        return code
 
 
 def write_ris_row_attributes(out: Path) -> int:

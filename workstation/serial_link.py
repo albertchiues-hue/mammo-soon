@@ -1,10 +1,19 @@
 """Zero-dependency pure-Win32 USB-to-USB serial bridge transport for Mammo Soon.
 
-Protocol (NDJSON lines terminated by '\\n' at 115200 bps, 8N1):
-  Left -> Right ping:    {"mammo_serial": 1, "type": "ping"}
-  Right -> Left pong:    {"mammo_serial": 1, "type": "pong", "app": "MammoSoonRight"}
-  Left -> Right payload: {"mammo_serial": 1, "type": "payload", "id": "<id>", "payload": "MAMMO_HELPER_V1:..."}
-  Right -> Left ack:     {"mammo_serial": 1, "type": "ack", "id": "<id>", "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
+Protocol (NDJSON lines terminated by '\\n' at 115200 bps, 8N1). Reports go left to right and
+search requests right to left over the same cable at the same time:
+
+  Left -> Right ping:       {"mammo_serial": 1, "type": "ping", "listening": true|false}
+  Right -> Left pong:       {"mammo_serial": 1, "type": "pong", "app": "MammoSoonRight"}
+  Left -> Right payload:    {"mammo_serial": 1, "type": "payload", "id": "<id>", "payload": "MAMMO_HELPER_V1:..."}
+  Right -> Left ack:        {"mammo_serial": 1, "type": "ack", "id": "<id>", "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
+  Right -> Left search:     {"mammo_serial": 1, "type": "search", "id": "<request id>", "packet": "MAMMO_SEARCH_V1:..."}
+  Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>",
+                             "status": "accepted|duplicate|busy|paused|disabled|invalid|error"}
+
+"listening" is the workstation's offer to take searches. It is repeated as a heartbeat, so the
+right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
+Either side may be an older version: unknown fields and frame types are ignored.
 """
 
 from __future__ import annotations
@@ -13,17 +22,25 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import json
+import queue
 import re
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
+from workstation.search_packet import request_id_of
 
 DEFAULT_BAUDRATE = 115200
 MAX_LINE_BYTES = 262144
 APP_RIGHT_ID = "MammoSoonRight"
+
+# The workstation repeats its "listening" ping this often; the right PC believes it this long.
+HEARTBEAT_S = 2.0
+LISTENING_TTL_S = 3 * HEARTBEAT_S + 0.5
+# How long an idle reader waits before looking at the port again
+_RX_POLL_S = 0.008
 
 _RE_COM_PORT = re.compile(r"^COM(\d+)$", re.IGNORECASE)
 
@@ -64,6 +81,14 @@ class _COMMTIMEOUTS(ctypes.Structure):
         ("ReadTotalTimeoutConstant", wintypes.DWORD),
         ("WriteTotalTimeoutMultiplier", wintypes.DWORD),
         ("WriteTotalTimeoutConstant", wintypes.DWORD),
+    ]
+
+
+class _COMSTAT(ctypes.Structure):
+    _fields_ = [
+        ("fFlags", wintypes.DWORD),
+        ("cbInQue", wintypes.DWORD),
+        ("cbOutQue", wintypes.DWORD),
     ]
 
 
@@ -162,12 +187,23 @@ def _get_kernel32():
         ctypes.c_void_p,
     ]
     k32.WriteFile.restype = wintypes.BOOL
+    k32.ClearCommError.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(_COMSTAT),
+    ]
+    k32.ClearCommError.restype = wintypes.BOOL
     k32._mammo_serial_init = True
     return k32
 
 
 class Win32SerialPort:
-    """Synchronous Win32 COM port wrapper requiring zero third-party packages."""
+    """Synchronous Win32 COM port wrapper requiring zero third-party packages.
+
+    Safe for one reading thread and any number of writing threads. Windows runs the calls on a
+    synchronous handle one after another, so a ReadFile that waits for data would hold up every
+    writer. The reader therefore only asks for bytes that have already arrived.
+    """
 
     def __init__(self, port: str, baudrate: int = DEFAULT_BAUDRATE) -> None:
         if sys.platform != "win32":
@@ -176,6 +212,7 @@ class Win32SerialPort:
         self.baudrate = int(baudrate)
         self._k32 = _get_kernel32()
         self._rx_buf = bytearray()
+        self._io_lock = threading.Lock()
         dev_path = self.port if self.port.startswith("\\\\.\\") else f"\\\\.\\{self.port}"
         handle = self._k32.CreateFileW(
             dev_path,
@@ -232,27 +269,41 @@ class Win32SerialPort:
             self._k32.PurgeComm(self._handle, _PURGE_RXCLEAR | _PURGE_TXCLEAR | _PURGE_RXABORT)
 
     def write_line(self, text: str) -> None:
-        if self._handle is None:
-            raise OSError("Serial port is closed")
         raw = (text.rstrip("\r\n") + "\n").encode("utf-8")
         written = wintypes.DWORD(0)
         offset = 0
-        while offset < len(raw):
-            chunk = raw[offset:]
-            buf = ctypes.create_string_buffer(chunk, len(chunk))
-            if not self._k32.WriteFile(self._handle, buf, len(chunk), ctypes.byref(written), None):
+        with self._io_lock:
+            while offset < len(raw):
+                if self._handle is None:
+                    raise OSError("Serial port is closed")
+                chunk = raw[offset:]
+                buf = ctypes.create_string_buffer(chunk, len(chunk))
+                if not self._k32.WriteFile(self._handle, buf, len(chunk), ctypes.byref(written), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if written.value == 0:
+                    raise OSError("Serial write timed out")
+                offset += int(written.value)
+
+    def _read_available(self) -> bytes:
+        """Bytes already received, without waiting for more."""
+        errors = wintypes.DWORD(0)
+        stat = _COMSTAT()
+        with self._io_lock:
+            if self._handle is None:
+                raise OSError("Serial port is closed")
+            if not self._k32.ClearCommError(self._handle, ctypes.byref(errors), ctypes.byref(stat)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            if written.value == 0:
-                raise OSError("Serial write timed out")
-            offset += int(written.value)
+            waiting = min(int(stat.cbInQue), 4096)
+            if waiting == 0:
+                return b""
+            buf = ctypes.create_string_buffer(waiting)
+            got = wintypes.DWORD(0)
+            if not self._k32.ReadFile(self._handle, buf, waiting, ctypes.byref(got), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return buf.raw[: int(got.value)]
 
     def read_line(self, timeout_s: float = 0.25) -> str | None:
-        if self._handle is None:
-            raise OSError("Serial port is closed")
         deadline = time.monotonic() + max(0.01, float(timeout_s))
-        chunk_buf = (ctypes.c_char * 4096)()
-        bytes_read = wintypes.DWORD(0)
-
         while True:
             nl_idx = self._rx_buf.find(b"\n")
             if nl_idx >= 0:
@@ -260,27 +311,25 @@ class Win32SerialPort:
                 del self._rx_buf[: nl_idx + 1]
                 return raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
 
-            if time.monotonic() >= deadline:
-                return None
-
-            ok = self._k32.ReadFile(self._handle, chunk_buf, 4096, ctypes.byref(bytes_read), None)
-            if not ok:
-                raise ctypes.WinError(ctypes.get_last_error())
-            n = int(bytes_read.value)
-            if n > 0:
-                self._rx_buf.extend(chunk_buf.raw[:n])
+            data = self._read_available()
+            if data:
+                self._rx_buf.extend(data)
                 if len(self._rx_buf) > MAX_LINE_BYTES:
                     self._rx_buf.clear()
                     raise ValueError("Serial frame exceeded maximum line size")
+                continue
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(_RX_POLL_S)
 
     def close(self) -> None:
-        handle = self._handle
-        self._handle = None
-        if handle is not None:
-            try:
-                self._k32.CloseHandle(handle)
-            except Exception:
-                pass
+        with self._io_lock:
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                try:
+                    self._k32.CloseHandle(handle)
+                except Exception:
+                    pass
 
     def __enter__(self) -> Win32SerialPort:
         return self
@@ -300,8 +349,101 @@ class SerialSendResult:
     fallback_needed: bool = False
 
 
-class SerialSender:
-    """Thread-safe Left-PC serial client with COM auto-discovery and port caching."""
+class _Waiter:
+    def __init__(self, matches: Callable[[dict[str, Any]], bool]) -> None:
+        self.matches = matches
+        self.done = threading.Event()
+        self.reply: dict[str, Any] | None = None
+
+
+class SerialChannel:
+    """One open COM port shared by a process: any thread may send, exactly one thread reads.
+
+    The reading thread iterates over frames() and hands every frame to offer_reply() first, which
+    wakes the thread waiting for it in request(). Traffic in both directions can therefore overlap
+    without anyone opening the port twice or reading somebody else's reply.
+    """
+
+    def __init__(self, port: str, ser: Any) -> None:
+        self.port = port
+        self._ser = ser
+        self._write_lock = threading.Lock()
+        self._waiters_lock = threading.Lock()
+        self._waiters: list[_Waiter] = []
+        self._closed = threading.Event()
+
+    @property
+    def is_open(self) -> bool:
+        return not self._closed.is_set()
+
+    def send(self, frame: dict[str, Any]) -> None:
+        text = encode_frame(frame)
+        with self._write_lock:
+            if self._closed.is_set():
+                raise OSError("Serial port is closed")
+            self._ser.write_line(text)
+
+    def request(
+        self, frame: dict[str, Any], matches: Callable[[dict[str, Any]], bool], timeout_s: float
+    ) -> dict[str, Any] | None:
+        """Send `frame` and wait for the reply that `matches`; None on timeout or a lost port."""
+        waiter = _Waiter(matches)
+        with self._waiters_lock:
+            self._waiters.append(waiter)
+        try:
+            self.send(frame)
+            waiter.done.wait(timeout_s)
+            return waiter.reply
+        finally:
+            with self._waiters_lock:
+                self._waiters.remove(waiter)
+
+    def offer_reply(self, msg: dict[str, Any]) -> bool:
+        with self._waiters_lock:
+            for waiter in self._waiters:
+                if not waiter.done.is_set() and waiter.matches(msg):
+                    waiter.reply = msg
+                    waiter.done.set()
+                    return True
+        return False
+
+    def lines(self) -> Iterator[str]:
+        """Received lines until the port is closed. Call from the one reading thread only."""
+        while not self._closed.is_set():
+            line = self._ser.read_line(0.25)
+            if line is not None:
+                yield line
+
+    def close(self) -> None:
+        self._closed.set()
+        with self._waiters_lock:
+            for waiter in self._waiters:
+                waiter.done.set()
+        try:
+            self._ser.close()
+        except Exception:
+            pass
+
+
+@dataclass(frozen=True)
+class _Listener:
+    """One period of taking searches; a restart or a different port makes a new one."""
+
+    handle: Callable[[str], str]
+    port_setting: str
+    stop: threading.Event
+
+
+class WorkstationComLink:
+    """The workstation's only user of the COM port: sends reports and takes RIS searches.
+
+    While listening, a keeper thread holds the port open, finds the right PC again after a
+    disconnect and repeats the "listening" heartbeat; reports reuse that open port. When not
+    listening, the port is opened for each report and released right after it, as before.
+
+    start_listening(), stop_listening() and close() only signal the keeper thread, so the GUI
+    thread never waits for the cable.
+    """
 
     def __init__(
         self,
@@ -311,187 +453,347 @@ class SerialSender:
         port_lister: Callable[[], list[str]] = list_serial_ports,
         ping_timeout_s: float = 0.16,
         ack_timeout_s: float = 1.2,
+        heartbeat_s: float = HEARTBEAT_S,
+        rescan_s: float = 2.0,
     ) -> None:
         self._baudrate = int(baudrate)
         self._port_factory = port_factory
         self._port_lister = port_lister
         self._ping_timeout_s = float(ping_timeout_s)
         self._ack_timeout_s = float(ack_timeout_s)
-        self._lock = threading.Lock()
+        self._heartbeat_s = float(heartbeat_s)
+        self._rescan_s = float(rescan_s)
+
+        # Held while opening or closing the port and for the whole of a report
+        self._port_lock = threading.Lock()
+        self._channel: SerialChannel | None = None
+        self._reader: threading.Thread | None = None
         self._cached_port: str | None = None
 
+        self._listener_lock = threading.Lock()
+        self._listener: _Listener | None = None
+        self._closed = False
+
+    # --- port handling (callers hold _port_lock) ---
     def _candidate_ports(self, port_setting: str) -> list[str]:
         norm = normalize_port_setting(port_setting)
         if norm != "auto":
             return [norm]
         available = list(self._port_lister())
-        if not available:
-            return []
-        if self._cached_port and self._cached_port in available:
+        if self._cached_port in available:
             return [self._cached_port] + [p for p in available if p != self._cached_port]
         return available
 
-    def _ping_on_open_port(self, ser: Any) -> bool:
+    def _open_channel(self, port: str) -> SerialChannel:
+        current = self._channel
+        if current is not None:
+            if current.is_open and current.port == port:
+                return current
+            self._drop_channel()
+        channel = SerialChannel(port, self._port_factory(port, baudrate=self._baudrate))
+        self._channel = channel
+        self._reader = threading.Thread(
+            target=self._read_loop, args=(channel,), daemon=True, name=f"MammoCom-{port}"
+        )
+        self._reader.start()
+        return channel
+
+    def _drop_channel(self) -> None:
+        channel, self._channel = self._channel, None
+        if channel is not None:
+            channel.close()
+            # Notices within one read poll; there must never be two readers on one port
+            if self._reader is not None and self._reader is not threading.current_thread():
+                self._reader.join(timeout=0.3)
+
+    def _release_if_idle(self) -> None:
+        if self._listener is None:
+            self._drop_channel()
+
+    def _find_peer(self, port: str) -> SerialChannel | None:
+        """Open `port` and return it only if the right PC answers there."""
         try:
-            ser.purge()
+            channel = self._open_channel(port)
+            if self._ping(channel):
+                self._cached_port = port
+                return channel
         except Exception:
             pass
-        ser.write_line(encode_frame({"mammo_serial": 1, "type": "ping"}))
-        deadline = time.monotonic() + self._ping_timeout_s
-        while time.monotonic() < deadline:
-            rem = max(0.02, deadline - time.monotonic())
-            line = ser.read_line(rem)
-            if line is None:
-                break
-            msg = decode_frame(line)
-            if msg and msg.get("type") == "pong" and msg.get("app") == APP_RIGHT_ID:
-                return True
-        return False
-
-    def _await_ack(self, ser: Any, req_id: str) -> dict[str, Any] | None:
-        deadline = time.monotonic() + self._ack_timeout_s
-        while time.monotonic() < deadline:
-            rem = max(0.02, deadline - time.monotonic())
-            line = ser.read_line(rem)
-            if line is None:
-                break
-            msg = decode_frame(line)
-            if not msg or msg.get("type") != "ack":
-                continue
-            msg_id = str(msg.get("id") or "")
-            if req_id and msg_id and msg_id != req_id:
-                continue
-            return msg
+        if port == self._cached_port:
+            self._cached_port = None
+        self._drop_channel()
         return None
 
+    def _ping(self, channel: SerialChannel, listening: bool | None = None) -> bool:
+        offer = self._listener is not None if listening is None else listening
+        reply = channel.request(
+            {"mammo_serial": 1, "type": "ping", "listening": offer},
+            lambda m: m.get("type") == "pong" and m.get("app") == APP_RIGHT_ID,
+            self._ping_timeout_s,
+        )
+        return reply is not None
+
+    # --- the single reader ---
+    def _read_loop(self, channel: SerialChannel) -> None:
+        try:
+            for line in channel.lines():
+                msg = decode_frame(line)
+                if msg is None:
+                    continue
+                if msg.get("type") == "search":
+                    self._answer_search(channel, msg)
+                else:
+                    channel.offer_reply(msg)
+        except Exception:
+            pass
+        finally:
+            channel.close()
+
+    def _answer_search(self, channel: SerialChannel, msg: dict[str, Any]) -> None:
+        listener = self._listener
+        if listener is None:
+            status = "disabled"
+        else:
+            try:
+                status = listener.handle(str(msg.get("packet") or ""))
+            except Exception:
+                status = "error"
+        channel.send({"mammo_serial": 1, "type": "search_ack", "id": str(msg.get("id") or ""), "status": status})
+
+    # --- taking searches ---
+    def start_listening(self, handle: Callable[[str], str], port_setting: str = "auto") -> None:
+        """Take searches from the right PC. `handle(packet)` runs on the reading thread, must not
+        block, and returns the search_ack status."""
+        listener = _Listener(handle, normalize_port_setting(port_setting), threading.Event())
+        with self._listener_lock:
+            if self._closed:
+                return
+            if self._listener is not None:
+                if self._listener.port_setting == listener.port_setting and self._listener.handle == handle:
+                    return
+                self._listener.stop.set()
+            self._listener = listener
+        threading.Thread(target=self._keep_listening, args=(listener,), daemon=True, name="MammoComKeeper").start()
+
+    def stop_listening(self) -> None:
+        with self._listener_lock:
+            listener, self._listener = self._listener, None
+        if listener is not None:
+            listener.stop.set()
+
+    def close(self) -> None:
+        with self._listener_lock:
+            self._closed = True
+        self.stop_listening()
+
+    @property
+    def listening_port(self) -> str:
+        """The port on which the right PC can currently reach us with a search, or ""."""
+        channel = self._channel
+        return channel.port if self._listener is not None and channel is not None and channel.is_open else ""
+
+    def _keep_listening(self, listener: _Listener) -> None:
+        missed = 0
+        rescan_s = self._rescan_s
+        while not listener.stop.is_set():
+            channel = self._channel
+            wanted = listener.port_setting
+            if channel is None or not channel.is_open or wanted not in ("auto", channel.port):
+                missed = 0
+                if not self._discover(listener):
+                    # Opening an unused port can be slow (Bluetooth), so ask less and less often
+                    listener.stop.wait(rescan_s)
+                    rescan_s = min(rescan_s * 2, self._rescan_s * 8)
+                    continue
+                rescan_s = self._rescan_s
+            if listener.stop.wait(self._heartbeat_s):
+                break
+            channel = self._channel
+            if channel is None:
+                continue
+            try:
+                missed = 0 if self._ping(channel) else missed + 1
+            except Exception:
+                missed = 3
+            if missed >= 3:
+                with self._port_lock:
+                    if self._channel is channel:
+                        self._drop_channel()
+        with self._port_lock:
+            if self._listener is None:
+                if self._channel is not None:
+                    try:
+                        # Tell the right PC at once instead of letting the heartbeat run out
+                        self._channel.send({"mammo_serial": 1, "type": "ping", "listening": False})
+                    except Exception:
+                        pass
+                self._drop_channel()
+
+    def _discover(self, listener: _Listener) -> bool:
+        with self._port_lock:
+            try:
+                ports = self._candidate_ports(listener.port_setting)
+            except Exception:
+                ports = []
+        for port in ports:
+            if listener.stop.is_set():
+                return False
+            # Released between ports so that a report never waits for the whole scan
+            with self._port_lock:
+                if self._find_peer(port) is not None:
+                    return True
+        return False
+
+    # --- sending reports ---
     def test_connection(self, port_setting: str = "auto") -> SerialSendResult:
-        with self._lock:
-            norm = normalize_port_setting(port_setting)
-            candidates = self._candidate_ports(norm)
-            if not candidates:
-                self._cached_port = None
+        with self._port_lock:
+            try:
+                candidates = self._candidate_ports(port_setting)
+                if not candidates:
+                    self._cached_port = None
+                    return SerialSendResult(
+                        ok=False,
+                        status="offline",
+                        error="NO_PORTS",
+                        message="未偵測到任何 USB 序列埠 (COM)",
+                        fallback_needed=True,
+                    )
+                for port in candidates:
+                    if self._find_peer(port) is not None:
+                        return SerialSendResult(
+                            ok=True, status="pong", port=port, message=f"序列線連線正常（{port}）"
+                        )
                 return SerialSendResult(
                     ok=False,
                     status="offline",
-                    error="NO_PORTS",
-                    message="未偵測到任何 USB 序列埠 (COM)",
+                    error="NO_PEER",
+                    message="有偵測到 COM 埠但右機未回應",
                     fallback_needed=True,
                 )
-            for port in candidates:
-                try:
-                    with self._port_factory(port, baudrate=self._baudrate) as ser:
-                        if self._ping_on_open_port(ser):
-                            self._cached_port = port
-                            return SerialSendResult(
-                                ok=True,
-                                status="pong",
-                                port=port,
-                                message=f"序列線連線正常（{port}）",
-                            )
-                except Exception:
-                    if port == self._cached_port:
-                        self._cached_port = None
-            return SerialSendResult(
-                ok=False,
-                status="offline",
-                error="NO_PEER",
-                message="有偵測到 COM 埠但右機未回應",
-                fallback_needed=True,
-            )
+            finally:
+                self._release_if_idle()
 
     def send_payload(self, payload: str, *, port_setting: str = "auto") -> SerialSendResult:
         meta = decode_payload_meta(payload) or {}
         req_id = str(meta.get("id") or f"s{int(time.monotonic() * 1000)}")
+        frame = {"mammo_serial": 1, "type": "payload", "id": req_id, "payload": payload}
 
-        with self._lock:
-            norm = normalize_port_setting(port_setting)
-            candidates = self._candidate_ports(norm)
-            if not candidates:
-                self._cached_port = None
+        def is_our_ack(msg: dict[str, Any]) -> bool:
+            return msg.get("type") == "ack" and str(msg.get("id") or req_id) == req_id
+
+        with self._port_lock:
+            try:
+                candidates = self._candidate_ports(port_setting)
+                if not candidates:
+                    self._cached_port = None
+                    return SerialSendResult(
+                        ok=False,
+                        status="offline",
+                        error="NO_PORTS",
+                        message="未偵測到序列線",
+                        fallback_needed=True,
+                    )
+                last_err = "NO_PEER"
+                for port in candidates:
+                    try:
+                        # The port that worked last time is used without asking again
+                        if port == self._cached_port:
+                            channel = self._open_channel(port)
+                        else:
+                            found = self._find_peer(port)
+                            if found is None:
+                                continue
+                            channel = found
+                        ack = channel.request(frame, is_our_ack, self._ack_timeout_s)
+                    except Exception as exc:
+                        ack, last_err = None, str(exc)
+                    else:
+                        if ack is None:
+                            last_err = "ACK_TIMEOUT"
+                    if ack is not None:
+                        self._cached_port = port
+                        return self._payload_result(port, ack)
+                    if port == self._cached_port:
+                        self._cached_port = None
+                    self._drop_channel()
                 return SerialSendResult(
                     ok=False,
                     status="offline",
-                    error="NO_PORTS",
-                    message="未偵測到序列線",
+                    error=last_err,
+                    message="未偵測到右機序列線連線",
                     fallback_needed=True,
                 )
+            finally:
+                self._release_if_idle()
 
-            frame_txt = encode_frame(
-                {
-                    "mammo_serial": 1,
-                    "type": "payload",
-                    "id": req_id,
-                    "payload": payload,
-                }
+    @staticmethod
+    def _payload_result(port: str, ack: dict[str, Any]) -> SerialSendResult:
+        status = str(ack.get("status") or "error")
+        ris_pid = str(ack.get("risPid") or "")
+        message = str(ack.get("message") or "")
+        if status == "applied":
+            return SerialSendResult(
+                ok=True,
+                status="applied",
+                port=port,
+                ris_pid=ris_pid,
+                message=message or f"已透過序列線 ({port}) 傳送",
             )
-            last_err = "NO_PEER"
-
-            for port in candidates:
-                try:
-                    with self._port_factory(port, baudrate=self._baudrate) as ser:
-                        if port != self._cached_port:
-                            if not self._ping_on_open_port(ser):
-                                continue
-                        else:
-                            try:
-                                ser.purge()
-                            except Exception:
-                                pass
-                        ser.write_line(frame_txt)
-                        ack = self._await_ack(ser, req_id)
-                        if ack is None:
-                            if port == self._cached_port:
-                                self._cached_port = None
-                            last_err = "ACK_TIMEOUT"
-                            continue
-
-                        self._cached_port = port
-                        st = str(ack.get("status") or "error")
-                        ris_pid = str(ack.get("risPid") or "")
-                        msg_txt = str(ack.get("message") or "")
-                        if st == "applied":
-                            return SerialSendResult(
-                                ok=True,
-                                status="applied",
-                                port=port,
-                                ris_pid=ris_pid,
-                                message=msg_txt or f"已透過序列線 ({port}) 傳送",
-                            )
-                        if st == "mismatch":
-                            return SerialSendResult(
-                                ok=False,
-                                status="mismatch",
-                                port=port,
-                                ris_pid=ris_pid,
-                                message=msg_txt or f"右機 RIS 病歷號不符（RIS: {ris_pid}）",
-                                error="PATIENT_MISMATCH",
-                                fallback_needed=False,
-                            )
-                        return SerialSendResult(
-                            ok=False,
-                            status="error",
-                            port=port,
-                            ris_pid=ris_pid,
-                            message=msg_txt or "右機套用失敗",
-                            error="REMOTE_ERROR",
-                            fallback_needed=False,
-                        )
-                except Exception as exc:
-                    if port == self._cached_port:
-                        self._cached_port = None
-                    last_err = str(exc)
-
+        if status == "mismatch":
             return SerialSendResult(
                 ok=False,
-                status="offline",
-                error=last_err,
-                message="未偵測到右機序列線連線",
-                fallback_needed=True,
+                status="mismatch",
+                port=port,
+                ris_pid=ris_pid,
+                message=message or f"右機 RIS 病歷號不符（RIS: {ris_pid}）",
+                error="PATIENT_MISMATCH",
             )
+        return SerialSendResult(
+            ok=False,
+            status="error",
+            port=port,
+            ris_pid=ris_pid,
+            message=message or "右機套用失敗",
+            error="REMOTE_ERROR",
+        )
+
+
+# Callers that only send reports keep the old name.
+SerialSender = WorkstationComLink
+
+
+@dataclass(frozen=True)
+class SearchSendResult:
+    """What became of a search sent over COM. Anything not ok should go by clipboard instead."""
+
+    status: str  # a search_ack status, or "no_listener" | "write_failed" | "ack_timeout"
+    port: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("accepted", "duplicate")
+
+
+class _RightPort:
+    """Right-PC state of one open port."""
+
+    def __init__(self, channel: SerialChannel) -> None:
+        self.channel = channel
+        self.listening_until = 0.0
+        self.payloads: queue.Queue[tuple[str, str] | None] = queue.Queue()
+
+    @property
+    def listening(self) -> bool:
+        return self.channel.is_open and time.monotonic() < self.listening_until
 
 
 class SerialReceiverManager:
-    """Background Right-PC COM port supervisor accepting ping & lesion payloads."""
+    """Background Right-PC COM port supervisor accepting ping & lesion payloads, and sending
+    search requests to a workstation that says it is listening.
+
+    Each port has one reading thread. Applying a report waits for the GUI, so it runs on a second
+    thread; pongs and search replies keep flowing meanwhile.
+    """
 
     def __init__(
         self,
@@ -502,8 +804,10 @@ class SerialReceiverManager:
         port_factory: Callable[..., Any] = Win32SerialPort,
         port_lister: Callable[[], list[str]] = list_serial_ports,
         scan_interval_s: float = 1.5,
+        search_ack_timeout_s: float = 0.8,
     ) -> None:
         self._on_payload = on_payload
+        self._search_ack_timeout_s = float(search_ack_timeout_s)
         self._port_setting = normalize_port_setting(port_setting)
         self._baudrate = int(baudrate)
         self._port_factory = port_factory
@@ -516,7 +820,7 @@ class SerialReceiverManager:
         self._stop_ev = threading.Event()
         self._sup_thread: threading.Thread | None = None
         self._active_ports: dict[str, threading.Thread] = {}
-        self._open_serials: dict[str, Any] = {}
+        self._open_ports: dict[str, _RightPort] = {}
 
     def active_ports(self) -> list[str]:
         with self._ctl_lock:
@@ -546,16 +850,13 @@ class SerialReceiverManager:
             self._running = False
             self._epoch += 1
             self._stop_ev.set()
-            serials = list(self._open_serials.values())
+            open_ports = list(self._open_ports.values())
             threads = list(self._active_ports.values())
             sup = self._sup_thread
             self._sup_thread = None
 
-        for ser in serials:
-            try:
-                ser.close()
-            except Exception:
-                pass
+        for rp in open_ports:
+            rp.channel.close()
         if sup is not None and sup.is_alive():
             sup.join(timeout=1.0)
         for th in threads:
@@ -563,7 +864,7 @@ class SerialReceiverManager:
                 th.join(timeout=0.5)
         with self._ctl_lock:
             self._active_ports.clear()
-            self._open_serials.clear()
+            self._open_ports.clear()
 
     def reconfigure(self, enabled: bool, port_setting: str) -> None:
         new_port = normalize_port_setting(port_setting)
@@ -606,83 +907,99 @@ class SerialReceiverManager:
             stop_ev.wait(self._scan_interval_s)
 
     def _reader_loop(self, port: str, epoch: int, stop_ev: threading.Event) -> None:
-        ser = None
+        rp: _RightPort | None = None
         try:
-            ser = self._port_factory(port, baudrate=self._baudrate)
+            rp = _RightPort(SerialChannel(port, self._port_factory(port, baudrate=self._baudrate)))
             with self._ctl_lock:
                 if stop_ev.is_set() or epoch != self._epoch:
                     return
-                self._open_serials[port] = ser
-
-            while not stop_ev.is_set():
-                line = ser.read_line(0.25)
-                if line is None:
-                    continue
-                self._handle_line(port, ser, line)
+                self._open_ports[port] = rp
+            threading.Thread(
+                target=self._payload_loop, args=(rp,), daemon=True, name=f"MammoSerialReports-{port}"
+            ).start()
+            for line in rp.channel.lines():
+                self._handle_line(rp, line)
         except Exception:
             pass
         finally:
-            if ser is not None:
-                try:
-                    ser.close()
-                except Exception:
-                    pass
+            if rp is not None:
+                rp.channel.close()
+                rp.payloads.put(None)
             with self._ctl_lock:
-                self._open_serials.pop(port, None)
+                if self._open_ports.get(port) is rp:
+                    self._open_ports.pop(port, None)
                 if self._active_ports.get(port) is threading.current_thread():
                     self._active_ports.pop(port, None)
 
-    def _handle_line(self, port: str, ser: Any, line: str) -> None:
+    def _handle_line(self, rp: _RightPort, line: str) -> None:
+        """Runs on the port's reading thread and never waits for anything but a write."""
         msg = decode_frame(line)
-        if msg is not None:
-            mtype = msg.get("type")
-            if mtype == "ping":
-                ser.write_line(encode_frame({"mammo_serial": 1, "type": "pong", "app": APP_RIGHT_ID}))
-                return
-            if mtype == "payload":
-                raw_payload = str(msg.get("payload") or "")
-                req_id = str(msg.get("id") or "")
-                if not raw_payload.strip().startswith(PAYLOAD_PREFIX):
-                    ser.write_line(
-                        encode_frame(
-                            {
-                                "mammo_serial": 1,
-                                "type": "ack",
-                                "id": req_id,
-                                "status": "error",
-                                "risPid": "",
-                                "message": "無效的病灶封包",
-                            }
-                        )
-                    )
-                    return
-                res = self._on_payload(port, raw_payload) or {}
-                ser.write_line(
-                    encode_frame(
-                        {
-                            "mammo_serial": 1,
-                            "type": "ack",
-                            "id": req_id,
-                            "status": str(res.get("status") or "error"),
-                            "risPid": str(res.get("risPid") or ""),
-                            "message": str(res.get("message") or ""),
-                        }
-                    )
-                )
-                return
+        if msg is None:
+            if line.strip().startswith(PAYLOAD_PREFIX):
+                meta = decode_payload_meta(line) or {}
+                rp.payloads.put((str(meta.get("id") or ""), line.strip()))
+            return
+        mtype = msg.get("type")
+        if mtype == "ping":
+            rp.listening_until = time.monotonic() + LISTENING_TTL_S if msg.get("listening") is True else 0.0
+            rp.channel.send({"mammo_serial": 1, "type": "pong", "app": APP_RIGHT_ID})
+        elif mtype == "payload":
+            rp.payloads.put((str(msg.get("id") or ""), str(msg.get("payload") or "")))
+        else:
+            rp.channel.offer_reply(msg)
 
-        if line.strip().startswith(PAYLOAD_PREFIX):
-            res = self._on_payload(port, line.strip()) or {}
-            meta = decode_payload_meta(line) or {}
-            ser.write_line(
-                encode_frame(
+    def _payload_loop(self, rp: _RightPort) -> None:
+        while (item := rp.payloads.get()) is not None:
+            req_id, raw_payload = item
+            if raw_payload.strip().startswith(PAYLOAD_PREFIX):
+                try:
+                    res = self._on_payload(rp.channel.port, raw_payload) or {}
+                except Exception:
+                    res = {"status": "error", "message": "右機處理失敗"}
+            else:
+                res = {"status": "error", "message": "無效的病灶封包"}
+            try:
+                rp.channel.send(
                     {
                         "mammo_serial": 1,
                         "type": "ack",
-                        "id": str(meta.get("id") or ""),
+                        "id": req_id,
                         "status": str(res.get("status") or "error"),
                         "risPid": str(res.get("risPid") or ""),
                         "message": str(res.get("message") or ""),
                     }
                 )
-            )
+            except Exception:
+                # Unplugged meanwhile: the workstation times out and falls back by itself
+                pass
+
+    # --- searches, right to left ---
+    def _listening(self) -> list[_RightPort]:
+        with self._ctl_lock:
+            return [rp for _, rp in sorted(self._open_ports.items()) if rp.listening]
+
+    def listening_ports(self) -> list[str]:
+        """Ports with a workstation that currently takes searches."""
+        return [rp.channel.port for rp in self._listening()]
+
+    def send_search(self, packet: str) -> SearchSendResult:
+        """Send a MAMMO_SEARCH_V1 packet to the listening workstation and wait for its answer."""
+        rid = request_id_of(packet)
+        result = SearchSendResult("no_listener")
+        for rp in self._listening():
+            try:
+                reply = rp.channel.request(
+                    {"mammo_serial": 1, "type": "search", "id": rid, "packet": packet},
+                    lambda m: m.get("type") == "search_ack" and str(m.get("id") or "") == rid,
+                    self._search_ack_timeout_s,
+                )
+            except Exception:
+                reply = None
+                result = SearchSendResult("write_failed", rp.channel.port)
+            else:
+                if reply is None:
+                    result = SearchSendResult("ack_timeout", rp.channel.port)
+            if reply is not None:
+                return SearchSendResult(str(reply.get("status") or "error"), rp.channel.port)
+            rp.listening_until = 0.0  # not trusted again until its next heartbeat
+        return result
