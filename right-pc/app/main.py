@@ -494,7 +494,7 @@ class RightPcController:
         if not is_radiologist_allowed(doctor) or not self.config.get("auto_ris_inject", True):
             self._QMessageBox.warning(dialog, APP_TITLE, "請確認醫師權限及 RIS 注入設定。尚未寫入。")
             return False
-        if not self.window._claim_ris(dialog.loader.expected, dialog.loader.exam, dialog):
+        if not self.window._claim_ris(dialog.loader, getattr(dialog, "current_prior_case", None), dialog):
             return False
 
         def write(mode):

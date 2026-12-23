@@ -510,6 +510,19 @@ def test_physician_claim_without_a_draft_blocks_a_later_automatic_write(env):
     assert out.state == "refused" and "醫師" in out.message and port.orders == []
 
 
+def test_physician_claim_keeps_the_draft_version_the_physician_saw(env):
+    v1 = publish(env)
+    handoff_role.set_role("doctor")
+    assert handoff_progress.claim(TARGET.case.key, TARGET.exam, 1) == ""
+    publish(env, FOUND, previous=v1)
+    assert handoff_progress.claim(TARGET.case.key, TARGET.exam, 1) == ""
+    assert store.listing(env).revision("read", TARGET.case.key) == 1  # one record is enough
+    assert "第 2 版" in status.case_state(env, TARGET.case).note
+    publish(env, target=OTHER)  # a draft that came after the case was opened was never shown
+    assert handoff_progress.claim(OTHER.case.key, OTHER.exam) == ""
+    assert "第 1 版" in status.case_state(env, OTHER.case).note
+
+
 def test_physician_claim_that_cannot_be_checked_asks(env, monkeypatch):
     publish(env)
     monkeypatch.setattr(sync, "configured_folder", lambda: env / "gone")

@@ -1665,9 +1665,12 @@ class RightPcMainWindow(QWidget):
             if cb is not None:
                 cb.setText(text)
 
-    def _claim_ris(self, case_key: str, exam: str, parent=None) -> bool:
-        """Freeze the assistant's automatic temp-save before writing; ask when one may be running."""
-        problem = handoff_progress.claim(case_key, exam)
+    def _claim_ris(self, loader, shown, parent=None) -> bool:
+        """Freeze the assistant's automatic temp-save before writing; ask when one may be running.
+
+        `shown` is the (case key, exam day, revision) of the published draft on screen, if any.
+        """
+        problem = handoff_progress.claim(*(shown or (loader.expected, loader.exam, 0)))
         if not problem:
             return True
         buttons = QMessageBox.StandardButton
@@ -1755,7 +1758,7 @@ class RightPcMainWindow(QWidget):
         ris_msg = ""
         ris_tone = "success"
         inject = self._update_ris_gate_ui() and self._auto_ris_chk.isChecked()
-        if inject and not self._claim_ris(self._prior_loader.expected, self._prior_loader.exam):
+        if inject and not self._claim_ris(self._prior_loader, self._current_prior_case):
             ris_msg = "已取消注入 RIS"
             ris_tone = "warning"
         elif inject:

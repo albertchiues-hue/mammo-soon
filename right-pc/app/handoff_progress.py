@@ -32,26 +32,25 @@ def record(case: sync.Case, draft_revision: int, state: str, folder=None) -> sto
     return store.add_progress(folder, case, draft_revision, state, base=known.revision("read", case.key))
 
 
-def _claim(case: sync.Case, folder) -> str:
+def _claim(case: sync.Case, draft_revision: int, folder) -> str:
     known = store.listing(folder)
     case = store.resolve(folder, case, known)
-    for attempt in range(2):
+    if not known.revision("read", case.key):  # any record of the physician freezes the case
         try:
-            record(case, store.listing(folder).revision("draft", case.key), "reading", folder)
-            break
-        except store.Conflict:  # this program's own background record came first
-            if attempt:
-                raise
+            store.add_progress(folder, case, draft_revision, "reading", base=0)
+        except store.Conflict:
+            pass  # this program's own background record came first
     # Read after writing. The assistant writes its intent first and then looks for this record, so
     # at least one side always sees the other.
     return status.unsettled(store.receipts(folder, case))
 
 
-def claim(case_key: str, exam: str, *, timeout: float = 3.0) -> str:
+def claim(case_key: str, exam: str, draft_revision: int = 0, *, timeout: float = 3.0) -> str:
     """Freeze the assistant's automatic temp-save right before the physician's report goes into RIS.
 
-    "" when nothing can be in progress, else what the physician has to check in RIS first. It covers
-    writing through this program; typing in RIS itself is not seen here.
+    `draft_revision` is the draft the physician was shown, 0 for none. "" when nothing can be in
+    progress, else what has to be checked in RIS first. It covers writing through this program;
+    typing in RIS itself is not seen here.
     """
     try:
         if not case_key or handoff_role.role() != "doctor":
@@ -63,7 +62,7 @@ def claim(case_key: str, exam: str, *, timeout: float = 3.0) -> str:
     def job():
         try:
             folder = sync.configured_folder()
-            answer.append(_claim(sync.Case(case_key, exam), folder) if folder else "")
+            answer.append(_claim(sync.Case(case_key, exam), draft_revision, folder) if folder else "")
         except (OSError, ValueError):
             answer.append(UNREADABLE)
 
