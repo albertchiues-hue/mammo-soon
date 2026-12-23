@@ -15,8 +15,9 @@ strict schema 1-4 encoding). Next to them this module keeps:
 * ms-link-<key>.json          the case key of an order's PACS image accession, naming the
                               one of its RIS screen accession, which every record uses.
 * ms-side-<key>-<rev>.json    which breasts PACS holds images of for exactly this examination
-                              (B, R, L, or "" when that is unclear). Apart from the
-                              mastectomy history in the draft, which is not the same thing.
+                              (B, R, L, or "" when that is unclear), written after the prior
+                              or draft revision it names and valid for that one only. Apart
+                              from the mastectomy history in the draft, which is not the same.
 * ms-text-<key>-<rev>.json    fingerprint of the text an automatic temp-save was about to
                               write, next to its "staging" receipt.
 * ms-list-<day>-<rev>.json    the day's worklist index: batch, exam day, order
@@ -36,6 +37,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -114,6 +116,22 @@ def _timestamp(value: str) -> str:
     if not isinstance(value, str) or datetime.fromisoformat(value).isoformat(timespec="seconds") != value:
         raise ValueError("時間格式無效。")
     return value
+
+
+def shared_now(folder: Path) -> float:
+    """The shared folder's own clock: the time it gives a file written right now.
+
+    Every computer sees the same one, whatever its own clock says. Raises OSError without an answer.
+    """
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".ms-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(b"0")
+            out.flush()
+            os.fsync(out.fileno())
+        return os.stat(name).st_mtime
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def new_op() -> str:
@@ -449,6 +467,15 @@ def receipts(folder: Path, case: sync.Case, known: Listing | None = None) -> lis
     return [_with_reason(folder, read_record(folder, "ris", case, rev)) for rev in range(1, newest + 1)]
 
 
+def stored_seconds(folder: Path, receipt: Receipt) -> float:
+    """How long ago this receipt was stored, by the shared folder's clock only."""
+    return shared_now(folder) - _path(folder, "ris", receipt.case.key, receipt.revision).stat().st_mtime
+
+
+# In place of a fingerprint: a temp-save may have left a text in RIS that nobody can recognise.
+UNKNOWN_TEXT = "?"
+
+
 def text_mark(lines) -> str:
     """"<number of lines>:<SHA-256>" of a text, blank lines and extra spaces aside."""
     lines = [line for line in (" ".join(raw.split()) for raw in lines) if line]
@@ -468,7 +495,10 @@ def record_text(folder: Path, intent: Receipt, text: str) -> None:
 
 
 def staged_texts(folder: Path, case: sync.Case) -> tuple[str, ...]:
-    """Fingerprints of every text a temp-save may have left in RIS. Known failures wrote nothing."""
+    """Fingerprints of every text a temp-save may have left in RIS, UNKNOWN_TEXT for a lost one.
+
+    () only when nothing was temp-saved by this program. Known failures wrote nothing.
+    """
     every = receipts(folder, case)
     finals = {r.op: r.state for r in every}
     marks = []
@@ -478,10 +508,12 @@ def staged_texts(folder: Path, case: sync.Case) -> tuple[str, ...]:
         try:
             data = _read_file(_path(folder, "text", case.key, intent.revision), LIMIT)
             mark = json.loads(data)["text"]
-            if _text_doc(intent, mark) == data and mark not in marks:
-                marks.append(mark)
+            if _text_doc(intent, mark) != data:
+                raise ValueError
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
-            continue  # from a build that did not keep it
+            mark = UNKNOWN_TEXT  # damaged, or from a build that did not keep it
+        if mark not in marks:
+            marks.append(mark)
     return tuple(marks)
 
 
@@ -558,41 +590,103 @@ def _read_link(folder: Path, key: str) -> sync.Case:
 
 
 IMAGED = ("B", "R", "L", "")
+BATCH = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?")
+SIDE_SCHEMA = 2  # 1 did not say which published version it belonged to and proves nothing
 
 
-def _side_doc(case: sync.Case, revision: int, side: str) -> bytes:
-    return json.dumps({"schema": SCHEMA, "kind": "side", "case": asdict(case), "revision": revision, "side": side},
+@dataclass(frozen=True)
+class Side:
+    """What PACS showed for exactly this examination when one prior or draft revision was published."""
+    case: sync.Case
+    revision: int
+    side: str        # B, R, L or "" when unclear
+    prior: int       # the prior_sync revision it was published with
+    draft: int       # the draft revision it was published with, 0 for a prior without a draft
+    batch: str = ""  # when the PACS batch ran that counted the images
+
+    def __post_init__(self):
+        if (self.side not in IMAGED or any(type(n) is not int for n in (self.revision, self.prior, self.draft))
+                or self.revision < 1 or self.prior < 1 or self.draft < 0 or not isinstance(self.batch, str)
+                or (self.batch and not BATCH.fullmatch(self.batch))):
+            raise ValueError("攝影側別無效。")
+
+
+def _side_doc(side: Side) -> bytes:
+    return json.dumps({"schema": SIDE_SCHEMA, "kind": "side", **asdict(side)},
                       sort_keys=True, separators=(",", ":")).encode()
 
 
-def imaged_side(folder: Path, case: sync.Case, known: Listing | None = None) -> str:
-    """B, R or L from PACS for exactly this examination. "" when nobody recorded it, or it is unusable."""
-    revision = (known or listing(folder)).sides.get(case.key, 0)
-    if not revision:
-        return ""
+def read_side(folder: Path, case: sync.Case, prior: int, draft: int = 0, known: Listing | None = None) -> Side | None:
+    """The newest evidence stored for exactly this prior and draft revision, never for another one.
+
+    None when there is none, or when a newer record is unusable: it might have been the one.
+    """
+    for revision in range((known or listing(folder)).sides.get(case.key, 0), 0, -1):
+        try:
+            data = _read_file(_path(folder, "side", case.key, revision), LIMIT)
+            doc = json.loads(data)
+            found = Side(case, revision, doc["side"], doc["prior"], doc["draft"], doc["batch"])
+            if _side_doc(found) != data:
+                return None
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return None
+        if (found.prior, found.draft) == (prior, draft):
+            return found
+    return None
+
+
+def bound_draft(folder: Path, case: sync.Case, prior: int, known: Listing | None = None) -> int:
+    """The newest draft when it names exactly this prior revision, else 0."""
+    known = known or listing(folder)
+    revision = known.revision("draft", case.key)
+    return revision if revision and read_record(folder, "draft", case, revision).prior_revision == prior else 0
+
+
+def side_in_use(folder: Path, case: sync.Case, prior: int, known: Listing | None = None) -> Side | None:
+    """The evidence that counts now for this prior revision and the draft on it, if any."""
+    known = known or listing(folder)
     try:
-        data = _read_file(_path(folder, "side", case.key, revision), LIMIT)
-        side = json.loads(data)["side"]
-        return side if side in IMAGED and _side_doc(case, revision, side) == data else ""
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        return ""
+        return read_side(folder, case, prior, bound_draft(folder, case, prior, known), known) if prior else None
+    except ValueError:
+        return None  # a damaged draft is reported where it is read
 
 
-def record_side(folder: Path, case: sync.Case, side: str, attempts: int = 3) -> None:
-    """Store what the images show, when it is not what is stored already. Raises when it cannot."""
-    if side not in IMAGED:
-        raise ValueError("攝影側別無效。")
+def record_side(folder: Path, case: sync.Case, side: str, *, prior: int, draft: int = 0, batch: str = "",
+                attempts: int = 3) -> None:
+    """Store what the images show, for a revision that is already published. Raises when it cannot.
+
+    Never before publishing: a publication that is refused may not change what the physician gets.
+    """
     for _ in range(attempts):
         known = listing(folder)
-        if imaged_side(folder, case, known) == side:
+        old = read_side(folder, case, prior, draft, known)
+        if old is not None and (old.side, old.batch) == (side, batch):
             return
-        revision = known.sides.get(case.key, 0) + 1
+        new = Side(case, known.sides.get(case.key, 0) + 1, side, prior, draft, batch)
         try:
-            sync._publish(_path(folder, "side", case.key, revision), _side_doc(case, revision, side))
+            sync._publish(_path(folder, "side", case.key, new.revision), _side_doc(new))
             return
         except FileExistsError:
             continue
     raise Conflict("影像側別同時被更新，請重新整理並核對。")
+
+
+def publish_side(folder: Path, case: sync.Case, side: str | None, batch: str, *, prior: int, draft: int,
+                 before: Side | None) -> None:
+    """Give a version that was just published its image evidence.
+
+    `before` is what counted for the version it replaces. It goes on when this computer has no
+    PACS query (`side` is None) or only an older batch. A failure is logged only: the version
+    stands, and without evidence of its own nobody gets a side from it.
+    """
+    if before is not None and (side is None or batch < before.batch):
+        side, batch = before.side, before.batch
+    if side is None:
+        return
+    try:
+        record_side(folder, case, side, prior=prior, draft=draft, batch=batch)
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("imaged side (ms-side) not stored", exc_info=True)
 
 
 # ------------------------------------------------------------------ worklist index

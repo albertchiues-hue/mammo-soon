@@ -174,6 +174,9 @@ class AssistantHandoffWindow(QDialog):
         self.btn_discard = QPushButton("放棄修改")
         self.btn_discard.clicked.connect(self._discard)
         action_row.addWidget(self.btn_discard)
+        self.btn_keep = QPushButton("保留我的修改")
+        self.btn_keep.clicked.connect(self._keep_edits)
+        action_row.addWidget(self.btn_keep)
         action_row.addStretch(1)
         self.btn_complete = QPushButton("完成備稿")
         self.btn_complete.clicked.connect(self._complete)
@@ -272,6 +275,20 @@ class AssistantHandoffWindow(QDialog):
 
     def _discard(self) -> None:
         self.session.discard()
+        self.refresh_view()
+
+    def _keep_edits(self) -> None:
+        """Newer data came in next to edits: name the differences and ask before the edits win."""
+        if not self._sync_reference_from_ui() or self.session.work is None or self.session.work.newer is None:
+            return
+        about = self.session.work.newer
+        if self._confirm("保留我的修改", f"{self.session.work.newer_why}\n以下差異將以目前修改為準：\n"
+                         + "\n".join(self.session.difference())
+                         + "\n\n是否已核對，並確定保留目前的修改？"):
+            try:
+                self.session.keep_edits(about)
+            except ValueError as exc:
+                self.session.message = str(exc)
         self.refresh_view()
 
     def _complete(self) -> None:
@@ -405,6 +422,8 @@ class AssistantHandoffWindow(QDialog):
         for btn in (self.btn_add_prior, self.btn_remove_prior, self.btn_first, self.btn_none,
                     self.btn_save_local, self.btn_discard):
             btn.setEnabled(has_work)
+        self.btn_keep.setVisible(work is not None and work.newer is not None)
+        self.btn_keep.setEnabled(has_work and not self.session.pending)
         self.btn_complete.setEnabled(not self.session.blocked())
         has_pub = self.session.published is not None
         self.btn_copy_comp.setEnabled(has_pub and not staging)

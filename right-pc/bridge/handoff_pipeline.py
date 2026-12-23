@@ -25,6 +25,7 @@ from .handoff_status import STAGING_LIMIT, open_operations, running
 from .prior_comparison import comparison_block, comparison_rows, imaged_side
 from .ris_follow import Target, verify
 
+ALIAS_CHANGED = "PACS 單號下的舊片資料已更新，請重新核對。"
 MANUAL = "manual"
 MANUAL_MESSAGE = "RIS 待人工暫存：請在 RIS 貼上比較段並按暫存，再按「標記 RIS 已人工暫存」。"
 
@@ -71,26 +72,39 @@ def prepare(target: Target, result: sync.Result, reference: store.Reference,
 
 def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draft_base: int,
             assistant: str, alias_base: sync.Snapshot | None = None,
-            imaged: str | None = None) -> store.Published:
-    """Step 3: prior version first, then the draft that makes it ready.
+            imaged: str | None = None, batch: str = "") -> store.Published:
+    """Step 3: prior version first, then the draft that makes it ready, then its image evidence.
 
     `alias_base` is the result under the PACS accession that the assistant started from, if any.
-    `imaged` is the side counted in this examination's images, None without a PACS query here.
+    `imaged` is the side counted in this examination's images by the PACS query of `batch`, None
+    without a PACS query here.
     """
     alias = prepared.target.alias
-    store.refuse_alias(prepared.case, store.listing(folder))
+    known = store.listing(folder)
+    store.refuse_alias(prepared.case, known)
+    start = prior_base if prior_base.revision or alias_base is None else alias_base
+    before = store.side_in_use(folder, start.case, start.revision, known)
     if alias is not None:
-        if alias_base is not None and sync.read(folder, alias) != alias_base:
-            raise sync.Conflict("PACS 單號下的舊片資料已更新，請重新核對。")
+        # Once linked, what is stored under the PACS accession is history. So it must be exactly
+        # what the assistant has seen; nothing seen means that nothing may be there.
+        unlinked = store.resolve(folder, alias, known) == alias
+        seen = alias_base or sync.Snapshot(alias)
+        if unlinked and sync.read(folder, alias) != seen:
+            raise sync.Conflict(ALIAS_CHANGED)
+        if unlinked and (known.revision("draft", prepared.case.key) != draft_base
+                         or sync.read(folder, prepared.case) != prior_base):
+            raise sync.Conflict("已有更新的備稿，請重新整理並核對。")
         store.link(folder, alias, prepared.case)
-    if imaged is not None:
-        store.record_side(folder, prepared.case, imaged)
+        if unlinked and sync.read(folder, alias) != seen:
+            raise sync.Conflict(ALIAS_CHANGED)
     published = store.publish_draft(
         folder, prepared.case, prior_base=prior_base, draft_base=draft_base, result=prepared.result,
         reference=prepared.reference, assistant=assistant, source=prepared.source,
         pid=prepared.target.pid, acc=prepared.target.acc)
     if published.draft.fingerprint != prepared.fingerprint:
         raise sync.Conflict("發布內容與核對內容不同，請重新核對。")
+    store.publish_side(folder, prepared.case, imaged, batch, prior=published.prior.revision,
+                       draft=published.draft.revision, before=before)
     return published
 
 
@@ -213,6 +227,11 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         return Outcome(MANUAL, MANUAL_MESSAGE)
     try:
         comparison, side = stage_comparison(published.result), stage_side(published.prior, imaged)
+        shared = store.read_side(folder, published.case, published.prior.revision, published.draft.revision)
+        if shared is not None and shared.side != side:  # a newer batch on another computer
+            raise ValueError("共用資料夾的影像側別與本機不符。")
+    except OSError:
+        return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
     except ValueError as exc:
         return Outcome(MANUAL, f"{exc}{MANUAL_MESSAGE}")
     try:
@@ -222,6 +241,15 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     reading = verify(row)
     if not reading.ok or reading.target != target:
         return Outcome("refused", reading.message or "RIS 目前檢單已改變，已停止。")
+    if target.image and reading.target.image != target.image:
+        # The case was looked up with this pair: its prior result and image counts may come from it.
+        return Outcome("refused", "RIS 已不再提供這張檢單的 PACS 單號對照，未寫入 RIS，請重新核對。")
+    try:
+        other = _unseen_result(folder, published, reading.target) if not target.image else None
+    except (OSError, ValueError):
+        return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
+    if other is not None:
+        return Outcome("refused", "PACS 單號另有一份不同的舊片資料，未寫入 RIS，請重新核對。")
     raw, image = str(row.get("rawAccessNo") or ""), str(row.get("imageAccessNo") or "")
     if not raw and not image:
         return Outcome("refused", "RIS 橋接未提供清單檢單號，無法核對，未寫入 RIS。")
@@ -259,6 +287,14 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     return confirm(folder, published, state, op, source="agent", reason=code)
 
 
+def _unseen_result(folder: Path, published: store.Published, target: Target) -> sync.Result | None:
+    """A different result under a PACS accession that RIS gave only after the case was checked."""
+    if target.alias is None or store.resolve(folder, target.alias) != target.alias:
+        return None
+    result = sync.read(folder, target.alias).result
+    return result if result != published.result else None
+
+
 def confirm(folder: Path, published: store.Published, state: str, op: str | None = None,
             *, source: str = "manual", reason: str = "") -> Outcome:
     """Step 5: record the receipt (or the user's check of the original order)."""
@@ -278,7 +314,8 @@ def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
 
     This is also how an unclear result or a newer draft after an earlier temp-save is settled. Once
     the physician has started, only an unclear result can still be settled. A write that may still
-    be under way on some computer cannot: its own answer has to come first, or enough time has to pass.
+    be under way on some computer cannot: its own answer has to come first, or enough time has to
+    pass on the shared folder's clock.
     """
     case, revision = published.case, published.draft.revision
     try:
@@ -290,9 +327,10 @@ def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
         pending = open_operations(receipts)
         if known.revision("read", case.key) and not pending:
             return Outcome("refused", "醫師已開始判讀，請人工核對。")
+        busy = running(folder, receipts)
     except (OSError, ValueError):
         return Outcome("refused", "無法核對共用紀錄，未標記。")
-    if running(receipts):
+    if busy:
         return Outcome("refused", "另一次自動暫存可能仍在進行，未標記。請等它的結果；"
                                   f"若滿 {STAGING_LIMIT.seconds // 60} 分鐘仍無結果，回查 RIS 原單後再標記。")
     if not pending and any(r.state == "saved" and r.draft_revision == revision for r in receipts):

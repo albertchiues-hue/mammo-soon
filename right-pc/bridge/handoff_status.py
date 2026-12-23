@@ -22,7 +22,7 @@ A terminal state is never rolled back: a newer draft after completion shows
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 from . import handoff_store as store
@@ -87,10 +87,14 @@ def open_operations(receipts: list[store.Receipt]) -> list[store.Receipt]:
         r.state == "unknown" and r.revision > checked)), key=lambda r: r.revision)
 
 
-def running(receipts: list[store.Receipt], now: datetime | None = None) -> bool:
-    """Whether a temp-save may be writing right now. An older one lost its receipt."""
-    now = now or datetime.now()
-    return any(r.state == "staging" and now - datetime.fromisoformat(r.at) < STAGING_LIMIT
+def running(folder: Path, receipts: list[store.Receipt]) -> bool:
+    """Whether a temp-save may be writing right now. An older one lost its receipt.
+
+    The age comes from the shared folder's clock alone: the time inside a receipt is that of the
+    computer that wrote it, and two computers may differ by more than the limit. Raises OSError
+    when that clock cannot be read; then nobody may call the operation over.
+    """
+    return any(r.state == "staging" and store.stored_seconds(folder, r) < STAGING_LIMIT.total_seconds()
                for r in open_operations(receipts))
 
 

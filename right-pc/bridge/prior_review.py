@@ -328,10 +328,18 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
         raise sync.Conflict("核對的個案已改變，請重新載入。")
     if base.result is not None and not overwrite:
         raise Exists(base)
-    # What the images show goes first: the physician may not see a result with outdated evidence.
-    store.record_side(shared, case, counted_side(stored, image_conflicts(load_all(folder))))
+    side, before = counted_side(stored, image_conflicts(load_all(folder))), store.side_in_use(shared, case, base.revision)
     snapshot = sync.publish(shared, replace(base, case=case), result, assistant=assistant)
+    # Only now, and only for this revision: a refused publication leaves the evidence in use alone.
+    # Until it is stored the physician simply gets no side.
+    try:
+        draft = store.bound_draft(shared, case, snapshot.revision)
+    except ValueError:
+        draft = 0
+    store.publish_side(shared, case, side, stored.created, prior=snapshot.revision, draft=draft, before=before)
     snapshot = replace(snapshot, case=record.case)
+    if store.resolve(shared, record.case) != case:
+        raise sync.Conflict("發布期間這筆已對應到 RIS 檢單號，請重新整理、核對後再發布一次。")
     if _load(path) != stored:
         raise sync.Conflict("共用資料已發布。本機紀錄有更新，請重新整理。")
     done = replace(stored, status="published", published=_now())

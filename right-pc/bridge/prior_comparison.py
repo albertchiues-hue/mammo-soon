@@ -30,6 +30,7 @@ class Lookup:
     rows: tuple[tuple[str, str], ...] = ()  # (YYYY/MM/DD, grade label or "")
     ready: bool = False         # a complete published draft
     asked_key: str = ""         # the key looked up, when a link named case_key instead
+    unread: bool = False        # the shared folder gave no answer: nothing is known to have changed
 
     @property
     def token(self) -> tuple[str, int, int]:
@@ -125,6 +126,30 @@ def prefill_side(snapshot: sync.Snapshot, imaged: str) -> tuple[str, str]:
     return side, ""
 
 
+SIDE_CLEARED = "原先自動帶入的攝影側別已無法證實，已清空，請自行選擇"
+SIDE_CHANGED = "攝影側別已依新資料改為"
+SIDE_KEPT = "已保留您選擇的攝影側別，但備稿與影像為"
+SIDE_NAMES = {"B": "雙側", "R": "右側", "L": "左側"}
+
+
+def settle_side(current: str, automatic: bool, found: Lookup, *, declined: bool = False) -> tuple[str, bool, str]:
+    """(side to show, whether it is this program's own choice, what to tell the physician).
+
+    For every reply about the open case, also when its text is not applied: a side this program
+    filled in lasts only as long as the newest evidence says so. The physician's own choice stays.
+    """
+    offered = found.imaged_side
+    if found.unread:
+        return current, automatic, ""
+    if current and not automatic:
+        return current, False, SIDE_KEPT + SIDE_NAMES[offered] if offered and offered != current else ""
+    if declined and offered != current:
+        offered = ""  # it belongs to a draft the physician did not take
+    if current and not offered:
+        return "", False, SIDE_CLEARED
+    return offered, bool(offered), SIDE_CHANGED + SIDE_NAMES[offered] if current and offered != current else ""
+
+
 def lookup(pid, accession, exam, image="", *, screen=False):
     """`accession` is the RIS screen's. `image` is the PACS form the same RIS row gave, if any.
     `screen` says that RIS itself shows `accession` as this order's own.
@@ -138,7 +163,7 @@ def lookup(pid, accession, exam, image="", *, screen=False):
         case = asked = sync.Case.identify(pid, accession, exam)
         alias = sync.Case.identify(pid, image, exam) if image and image != accession else None
     except ValueError:
-        return Lookup("檢查資料不完整，請人工核對舊片")
+        return Lookup("檢查資料不完整或 RIS 檢單號不一致，請重新同步 RIS 並人工核對舊片")
     found = _lookup(store, case, alias, screen)
     return found if found.case_key in ("", asked.key) else replace(found, asked_key=asked.key)
 
@@ -164,9 +189,20 @@ def _lookup(store, case, alias, screen):
                 snapshot = snapshot if snapshot.result else other
         unlinked = alias is not None and alias.key not in known.links
         apart = sync.read(folder, alias).result if published is not None and unlinked else None
-        proof = case if case.key in known.sides or not alias else alias
-        imaged = store.imaged_side(folder, proof, known)
-    except (ValueError, OSError):
+        imaged, conflict = "", False
+        if published is not None:
+            proof = store.read_side(folder, case, snapshot.revision, published.draft.revision, known)
+            newest = known.priors.get(case.key, 0)
+            newer = store.read_side(folder, case, newest, 0, known) if newest > snapshot.revision else None
+            conflict = bool(proof and newer and proof.side != newer.side)
+        else:
+            proof = next(filter(None, (store.read_side(folder, snap.case, snap.revision, 0, known)
+                                       for snap in (snapshot, other) if snap and snap.result)), None)
+        if proof is not None:
+            imaged = proof.side
+    except OSError:
+        return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key, unread=True)
+    except ValueError:
         return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key)
     result = snapshot.result
     if not result:
@@ -184,7 +220,7 @@ def _lookup(store, case, alias, screen):
         message = "已有舊片紀錄（舊片查詢失敗，請人工核對，助理尚未完成備稿）"
     else:
         message = "已有舊片（助理尚未完成備稿），已帶入舊片資料，請人工核對"
-    side, unclear = prefill_side(snapshot, imaged)
+    side, unclear = ("", SIDE_CONFLICT) if conflict else prefill_side(snapshot, imaged)
     if unclear:
         message += "；" + unclear
     return Lookup(message, block, reference_text(result, notes), side, result.mastectomy,
@@ -195,7 +231,8 @@ def _lookup(store, case, alias, screen):
 def decide(applied, result: Lookup, *, doctor_text: bool = False, server_report: bool = False) -> str:
     """What to do with a lookup for the open case: "apply", "skip" or "ask".
 
-    The same published version is never applied twice. A newer version, or a
+    About the text only; settle_side() looks at the side of every reply. The
+    same published version is never applied twice. A newer version, or a
     case where the physician already has text or a server report, is offered
     for the physician to choose.
     """
