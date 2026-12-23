@@ -28,7 +28,14 @@ from typing import NamedTuple
 
 SEARCH_PREFIX = "MAMMO_SEARCH_V1:"
 _TICKS_PER_SECOND = 10_000_000
-MAX_CLOCK_SKEW_TICKS = 10 * 60 * _TICKS_PER_SECOND
+MAX_CLOCK_SKEW_S = 10 * 60
+MAX_CLOCK_SKEW_TICKS = MAX_CLOCK_SKEW_S * _TICKS_PER_SECOND
+# Both computers go by these two. A workstation starts no search for a message it knows to be older than
+# REQUEST_TTL_S. How old one is it knows from its own clock, see SearchReceiver, but not always: a shared
+# clipboard may deliver late. The difference between the clocks then hides up to MAX_CLOCK_SKEW_S, and only
+# this long after the stamp no workstation takes the message any more
+REQUEST_TTL_S = 60.0
+LATEST_START_S = 2.0 * MAX_CLOCK_SKEW_S
 _UNIX_EPOCH_TICKS = 621_355_968_000_000_000  # DateTime(1970, 1, 1).Ticks
 
 _RE_IDENTIFIER = re.compile(r"[A-Za-z0-9-]{1,40}")
@@ -110,6 +117,11 @@ class SearchRequest:
     @classmethod
     def create(cls, patient_id: str, accession: str, study_date: str) -> SearchRequest:
         return cls(new_request_id(), patient_id, accession, study_date)
+
+
+def stamp_seconds(request: SearchRequest) -> float:
+    """When its message was stamped, by the clock of the computer that sent it."""
+    return request.ticks / _TICKS_PER_SECOND
 
 
 def encode_request(request: SearchRequest, ticks: int | None = None) -> str:

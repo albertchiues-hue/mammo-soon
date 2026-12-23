@@ -110,9 +110,10 @@ class Bench:
         self.jobs = []
         self.during = lambda superseded: None
         self.outcome = SearchOutcome("opened", "ok")
+        self.now = 1000.0
         self.receiver = SearchReceiver(
             self._run, self.events.append, read_clipboard=self.clip.read, read_sequence=lambda: self.clip.seq,
-            spawn=self.jobs.append,
+            spawn=self.jobs.append, clock=lambda: self.now,
         )
         self.receiver.start()
 
@@ -453,8 +454,61 @@ def test_a_forgotten_request_is_not_reported_as_never_received(monkeypatch) -> N
     for accession in "123":
         bench.receiver.submit(encode_request(new_request(accession)))
         bench.work()
-    assert bench.receiver.cancel(first.request_id) == "unknown"
-    assert bench.receiver.cancel(new_request("9").request_id) == "unknown"
+    for request in (first, new_request("9")):
+        # P06: being refused from now on does not tell what became of it earlier
+        assert [bench.receiver.cancel(request.request_id) for _ in range(3)] == ["unknown"] * 3
+        assert bench.receiver.submit(encode_request(request)) == "unknown"
+    assert not bench.jobs
+
+
+def test_forgotten_text_that_is_skipped_on_the_clipboard_stays_unknown(monkeypatch) -> None:
+    monkeypatch.setattr(search_receiver, "_REMEMBERED_IDS", 2)
+    bench, first = Bench(), new_request("0")
+    for request in (first, new_request("1"), new_request("2")):
+        bench.receiver.submit(encode_request(request))
+        bench.work()
+    bench.clip.put(encode_request(first))
+    bench.receiver.set_paused(True)
+    bench.receiver.set_paused(False)
+    assert [bench.receiver.cancel(first.request_id) for _ in range(2)] == ["unknown"] * 2
+
+
+# ---------------------------------------------------------------- the age of a request
+
+
+@pytest.mark.parametrize("waited, searched", [(59.0, True), (61.0, False)])
+def test_text_that_waited_too_long_behind_the_report_window_is_not_searched_for(waited, searched) -> None:
+    """P05: the right PC could not take it back; RIS may show another patient by now."""
+    bench, request = Bench(), new_request()
+    bench.receiver.set_blocked(True)
+    bench.clip.put(encode_request(request))
+    bench.receiver.poll_clipboard()
+    bench.now += waited
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs
+    bench.receiver.set_blocked(False)
+    bench.receiver.poll_clipboard()
+    bench.receiver.poll_clipboard()
+    assert len(bench.jobs) == int(searched)
+    rejected = [e.message for e in bench.events if e.kind == "rejected"]
+    assert len(rejected) == int(not searched) and all("逾時" in text for text in rejected)
+    if not searched:
+        assert bench.receiver.submit(encode_request(request)) == "cancelled"  # not by the other route either
+
+
+@pytest.mark.parametrize("clock", [0, -420, 420])
+@pytest.mark.parametrize("late, searched", [(5.0, True), (61.0, False)])
+def test_text_that_a_shared_clipboard_delivers_late_is_recognised_by_its_stamp(clock, late, searched) -> None:
+    """However the clocks differ: COM has shown by how much."""
+    bench, request = Bench(), new_request()
+    bench.receiver.set_blocked(True)
+    text = encode_request(request, search_packet.utc_ticks() + clock * 10_000_000)
+    assert bench.receiver.submit(text) == "busy"
+    bench.receiver.set_blocked(False)
+    bench.now += late
+    bench.clip.put(text)
+    bench.receiver.poll_clipboard()
+    assert len(bench.jobs) == int(searched)
 
 
 def test_opening_forbidden_during_a_search_is_final_for_that_search_only() -> None:
@@ -677,7 +731,7 @@ def test_a_restarted_or_older_workstation_does_not_know_what_was_opened(cable, a
         cable.left.session = session
         assert cable.right.cancel_search(second.request_id) == "unknown"
     # Sent by clipboard only, so nobody knows to which program
-    assert cable.right.cancel_search(new_request("3").request_id) == "unknown"
+    assert cable.right.cancel_search(new_request("3").request_id, by_clipboard=True) == "unknown"
 
 
 class FakePort:
@@ -722,6 +776,43 @@ def test_answer_of_a_second_port_does_not_hide_the_silent_first_one(silence, sec
     assert len(first.asked) == len(second.asked) == 5
     second.cancel_answer = "opening"  # what any of them has opened counts
     assert manager.cancel_search(request.request_id) == "opening"
+
+
+def test_cancel_of_a_search_that_was_on_the_clipboard_needs_everybody_and_proves_nothing() -> None:
+    """P01: COM1 was busy; COM2 was listening too and may have taken the text from the clipboard."""
+    for first_answer, second_answer, expected in (
+        ("not_received", None, "no_listener"), ("not_received", "unknown", "unknown"),
+        ("not_received", "disabled", "disabled"), ("not_received", "opening", "opening"),
+        ("not_received", "finished", "finished"), ("finished", None, "no_listener"),
+        # A third one, not on COM at all, may read the clipboard as well
+        ("not_received", "not_received", "unknown"), ("cancelled", "cancelled", "unknown"),
+    ):
+        manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
+        first = FakePort(manager, "COM1", "1" * 32, "busy")
+        second = FakePort(manager, "COM2", "2" * 32)
+        first.cancel_answer, second.cancel_answer = first_answer, second_answer
+        assert manager.send_search(encode_request(request)).status == "busy"
+        assert manager.cancel_search(request.request_id, by_clipboard=True) == expected
+        assert len(first.asked) == len(second.asked) == 1
+        # Never on the clipboard: only the port it went out on can have it
+        assert manager.cancel_search(request.request_id) == first_answer
+        assert len(second.asked) == 1
+
+
+def test_workstation_that_is_gone_since_the_clipboard_was_used_still_counts() -> None:
+    manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
+    first, second = FakePort(manager, "COM1", "1" * 32, "busy"), FakePort(manager, "COM2", "2" * 32)
+    manager.send_search(encode_request(request))
+    first.cancel_answer = "finished"
+    second.right.listening_until = 0.0  # its heartbeat is late: asked all the same
+    second.cancel_answer = "opening"
+    assert manager.cancel_search(request.request_id, by_clipboard=True) == "opening"
+    second.is_open = False
+    assert manager.cancel_search(request.request_id, by_clipboard=True) == "no_listener"
+    late = FakePort(manager, "COM3", "3" * 32)  # started since: does not know what it did before
+    late.cancel_answer = "not_received"
+    second.is_open, second.cancel_answer = True, "finished"
+    assert manager.cancel_search(request.request_id, by_clipboard=True) == "unknown"
 
 
 def test_uncertain_port_is_settled_only_by_its_own_program() -> None:

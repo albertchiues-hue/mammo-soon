@@ -831,10 +831,11 @@ _CANCEL_ORDER = ("opening", "", "finished", "cancelled", "not_received")
 
 @dataclass
 class _SentSearch:
-    """One search on one port."""
+    """One search and one workstation that was listening when it was sent."""
 
     port: _RightPort
     session: str  # of the program that was there then
+    sent: bool = False  # on this port; otherwise it can only have got it from the clipboard
     uncertain: bool = False
 
 
@@ -1043,8 +1044,12 @@ class SerialReceiverManager:
         search all the same, which the result says, however the next one answers."""
         rid = request_id_of(packet)
         status, port = "no_listener", ""
-        for rp in self._listening():
+        listening = self._listening()
+        for rp in listening:
+            self._note_search(rid, rp)  # any of them may read it, if it goes to the clipboard next
+        for rp in listening:
             sent = self._note_search(rid, rp)  # first: it may arrive although we see no reply
+            sent.sent = True
             before, sent.uncertain = sent.uncertain, True
             port = rp.channel.port
             try:
@@ -1070,7 +1075,7 @@ class SerialReceiverManager:
         return SearchSendResult(status, port, uncertain)
 
     def _note_search(self, rid: str, rp: _RightPort) -> _SentSearch:
-        """The record of this search on this port, for the program that is there now."""
+        """The record of this search for the program that is at this port now."""
         with self._ctl_lock:
             records = self._sent.setdefault(rid, [])
             for sent in records:
@@ -1082,7 +1087,7 @@ class SerialReceiverManager:
                 self._sent.popitem(last=False)
             return sent
 
-    def cancel_search(self, request_id: str) -> str:
+    def cancel_search(self, request_id: str, by_clipboard: bool = False) -> str:
         """Call off a search whose images are not open yet, on every port that may have it.
 
         Returns a cancel_ack status that holds for all of them: "opening" when any has begun, and
@@ -1091,10 +1096,14 @@ class SerialReceiverManager:
         makes it "unknown".
 
         Ports the search went out on are asked also when their reply was lost and they therefore do
-        not count as listening until the next heartbeat. The other listening ones are asked too:
-        the search may have reached them by clipboard."""
+        not count as listening until the next heartbeat.
+
+        `by_clipboard`: the search has been on the shared clipboard too, where any workstation may
+        have taken it. Then all that were listening at that time or are now have to answer, and their
+        answers count alike. Nobody can list who else reads the clipboard, so that all of them deny it
+        is "unknown", never a proof that no images were opened."""
         with self._ctl_lock:
-            records = list(self._sent.get(request_id, ()))
+            records = [sent for sent in self._sent.get(request_id, ()) if sent.sent or by_clipboard]
             open_ports = [rp for rp in self._open_ports.values() if rp.channel.is_open]
         answers: dict[int, tuple[str, str]] = {}  # by port: status and session
 
@@ -1118,22 +1127,20 @@ class SerialReceiverManager:
             if status in ("cancelled", "not_received") and not (session and session == sent.session):
                 status = "unknown"
             results.append(status)
-        for rp in self._listening():
+        for rp in self._listening() if by_clipboard or not records else ():
             if id(rp) in answers:
                 continue
             status, _ = ask(rp)
-            if status in ("opening", "finished"):
-                results.append(status)
-            elif not records:
-                # It may have had the search by clipboard before it was started again
-                results.append("no_listener" if status == "no_listener" else "unknown")
+            # Not known to have been there then: it may have had the search before it was started again
+            results.append(status if status in ("opening", "finished", "no_listener") else "unknown")
         if not results:
             return "no_listener"
 
         def rank(status: str) -> int:
             return _CANCEL_ORDER.index(status if status in _CANCEL_ORDER else "")
 
-        return min(results, key=rank)
+        worst = min(results, key=rank)
+        return "unknown" if by_clipboard and worst in ("cancelled", "not_received") else worst
 
     def _ask_to_cancel(self, rp: _RightPort, request_id: str) -> tuple[str, str]:
         try:

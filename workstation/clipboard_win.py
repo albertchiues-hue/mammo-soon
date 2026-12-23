@@ -46,6 +46,10 @@ class ClipboardChanged(OSError):
     """Something else was copied: the clipboard does not hold what the caller expects."""
 
 
+class ClipboardOverwritten(ClipboardChanged):
+    """Our text was on the clipboard, if only for a moment: somebody may have read it."""
+
+
 class ClipboardCancelled(OSError):
     """The caller changed its mind while waiting for the clipboard; nothing was written."""
 
@@ -124,7 +128,7 @@ def replace_clipboard_text(text: str, expected_seq: int, cancelled: Callable[[],
         return written  # at worst our own text is later taken for somebody else's
     try:
         if _open_text() != text:
-            raise ClipboardChanged("Something else was copied right after writing")
+            raise ClipboardOverwritten("Something else was copied right after writing")
         return clipboard_sequence()
     finally:
         user32.CloseClipboard()
