@@ -114,6 +114,12 @@ class PopupWindow(QWidget):
         self._pid_detected = False
         self._pid_error = False
         self._queue: list[dict[str, Any]] = []
+        # Whose the staged findings are: (chart number, study date), fixed when the next capture
+        # begins, since that one may show another patient. None: the patient in the fields now.
+        self._queue_case: tuple[str, str] | None = None
+        self._case_error = False
+        self._opening = False   # between the hotkey and the window being shown
+        self._snipping = False  # hidden while a ruler is marked; it comes back by itself
         self._last_cursor_phys: tuple[int, int] = (200, 200)
         self._capture_seq: int = 0
         self._dragging = False
@@ -582,6 +588,16 @@ class PopupWindow(QWidget):
             self.apply_config(cfg)
 
     # --- Public Entrypoints ---
+    @property
+    def in_use(self) -> bool:
+        """A finding is being entered, also while the window is hidden for a screen grab."""
+        return self.isVisible() or self._opening or self._snipping
+
+    @property
+    def has_staged_findings(self) -> bool:
+        """Findings of a patient that have not been sent, whether or not the window is open."""
+        return bool(self._queue)
+
     def trigger_at_cursor(self, mx: int, my: int) -> None:
         """Grab the PACS screen under physical (mx, my), then open the popup and run OCR.
 
@@ -589,6 +605,7 @@ class PopupWindow(QWidget):
         text (such as the PID placeholder) and misses the PACS text the popup covers.
         """
         self._last_cursor_phys = (mx, my)
+        self._opening = True
         self._capture_seq += 1
         seq = self._capture_seq
         if self.isVisible():
@@ -612,6 +629,8 @@ class PopupWindow(QWidget):
         mult = compute_scale_multiplier(cfg.get("ui_scale", "auto"), dpr)
         self._apply_theme_and_scale(cfg.get("theme", "dark"), mult)
 
+        if self._queue and self._queue_case is None:
+            self._queue_case = (self._pid_field.text().strip(), self._date_field.text().strip())
         self._reset_current_fields(keep_side=False, relayout=False)
         self._measurements = []
         self._other_pid_menu.clear()
@@ -627,9 +646,11 @@ class PopupWindow(QWidget):
         self._set_footer_status("OCR 辨識中...", "accent")
         self._render_chips(relayout=False)
         self._set_error("", relayout=False)
+        self._render_queue(relayout=False)
 
         self._fit_and_position(preserve_pos=False)
         self.show()
+        self._opening = self._snipping = False
         self.raise_()
         self.activateWindow()
 
@@ -674,6 +695,7 @@ class PopupWindow(QWidget):
             self._update_pid_badge(pid)
         self._render_chips(relayout=False)
         self._auto_fill_measurements()
+        self._show_case_conflict()
         if self.isVisible():
             self._fit_and_position(preserve_pos=True)
 
@@ -911,6 +933,7 @@ class PopupWindow(QWidget):
 
     # --- Manual Snip ---
     def _start_snip(self) -> None:
+        self._snipping = True
         self.hide()
         mx, my = self._last_cursor_phys
         self._snip_overlay = SnipOverlay(self, mx, my, self._on_snip_finished)
@@ -933,6 +956,7 @@ class PopupWindow(QWidget):
 
     def _apply_snip_result(self, payload: Any) -> None:
         self.show()
+        self._snipping = False
         self.raise_()
         self.activateWindow()
         if payload is None:
@@ -1000,12 +1024,78 @@ class PopupWindow(QWidget):
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
 
+    # --- Whose are the staged findings? ---
+    def _case_conflict(self) -> str:
+        """May the staged findings go with the patient in the fields? "" yes, "other" no, they are
+        another patient's, "unsure" when a chart number is missing or the study dates differ."""
+        if not self._queue or self._queue_case is None:
+            return ""
+        staged_pid, staged_date = self._queue_case
+        pid, date = self._pid_field.text().strip(), self._date_field.text().strip()
+        if not staged_pid or not pid:
+            return "unsure"
+        if staged_pid.upper() != pid.upper():
+            return "other"
+        return "unsure" if staged_date and date and staged_date != date else ""
+
+    def _show_case_conflict(self) -> None:
+        if self._case_conflict() == "other":
+            staged_pid = self._queue_case[0] if self._queue_case else ""
+            self._set_error(
+                f"暫存的 {len(self._queue)} 筆病灶屬於病歷號 {staged_pid}，不是目前的 "
+                f"{self._pid_field.text().strip()}。請重新開啟該病人後傳送，或先清空暫存。",
+                relayout=False,
+            )
+            self._case_error = True
+        elif self._case_error:
+            self._set_error("", relayout=False)
+
+    def _staged_case_confirmed(self) -> bool:
+        """Asked before staged findings are joined by another one or sent."""
+        conflict = self._case_conflict()
+        if not conflict:
+            return True
+        if conflict == "other":
+            self._show_case_conflict()
+            self._set_footer_status("暫存病灶屬於其他病人，已攔截", "danger")
+            if self.isVisible():
+                self._fit_and_position(preserve_pos=True)
+            return False
+        pid = self._pid_field.text().strip()
+        if not pid:
+            self._ask_for_pid()
+            return False
+        assert self._queue_case is not None
+        staged_pid, staged_date = self._queue_case
+        now = f"目前是病歷號 {pid}（{self._date_field.text().strip() or '攝影日期未辨識'}）。"
+        seq = self._capture_seq
+        answer = QMessageBox.question(
+            self, "確認暫存病灶的病人",
+            f"暫存的 {len(self._queue)} 筆病灶"
+            + (f"攝影日期是 {staged_date}，" if staged_pid else "加入時沒有讀到病歷號，")
+            + now + "\n\n確定這些病灶都屬於目前的病人與檢查嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes or seq != self._capture_seq:
+            return False
+        self._queue_case = None
+        self._render_queue(relayout=False)
+        return True
+
+    def _ask_for_pid(self) -> None:
+        self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
+        self._pid_error = True
+        self._pid_field.edit.setFocus()
+
     def _add_to_queue(self) -> None:
         f = self._collect_current_finding()
         missing = validate_finding(f)
         if missing:
             self._set_error("尚缺欄位: " + ", ".join(missing))
             self._set_footer_status("請補齊必要欄位", "danger")
+            return
+        if not self._staged_case_confirmed():
             return
         self._queue.append(f)
         self._render_queue(relayout=False)
@@ -1024,13 +1114,14 @@ class PopupWindow(QWidget):
                 self._set_footer_status("傳送未完成", "danger")
                 return
             findings_to_send.append(cur)
+        # The right PC compares only the chart number sent along, which is the current one
+        if not self._staged_case_confirmed():
+            return
 
         typed_pid = self._pid_field.text().strip()
         # A blank PID bypasses the single-tab mismatch check in the extension.
         if not typed_pid and (self._ocr_pending or self._pid_detected):
-            self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
-            self._pid_error = True
-            self._pid_field.edit.setFocus()
+            self._ask_for_pid()
             return
         if not typed_pid:
             seq = self._capture_seq
@@ -1105,7 +1196,13 @@ class PopupWindow(QWidget):
         self._render_queue()
 
     def _render_queue(self, *, relayout: bool = True) -> None:
-        self._queue_title.setText(f"暫存病灶 ({len(self._queue)})")
+        if not self._queue:
+            self._queue_case = None
+        staged_pid = self._queue_case[0] if self._queue_case else ""
+        self._queue_title.setText(
+            f"暫存病灶 ({len(self._queue)})" + (f"　PID {staged_pid}" if staged_pid else "")
+        )
+        self._show_case_conflict()
         self._clear_layout_widgets(self._queue_list_lay)
         if not self._queue:
             self._clear_q_btn.hide()
@@ -1153,7 +1250,7 @@ class PopupWindow(QWidget):
             self._fit_and_position(preserve_pos=True)
 
     def _set_error(self, text: str, *, relayout: bool = True) -> None:
-        self._pid_error = False
+        self._pid_error = self._case_error = False
         self._error_banner.set_message(text)
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
@@ -1171,6 +1268,7 @@ class PopupWindow(QWidget):
         if self._pid_error and self._pid_field.text().strip():
             self._set_error("")
         self._update_pid_badge(self._pid_field.text())
+        self._show_case_conflict()
 
     def _update_pid_badge(self, pid_text: str) -> None:
         clean = pid_text.strip()

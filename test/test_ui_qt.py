@@ -624,3 +624,148 @@ def test_qt_calibrate_dialog_zero_clipping(tmp_path) -> None:
         assert save_br.y() <= dlg.height()
         dlg.close()
         app.processEvents()
+
+
+# ---------------------------------------------------------------- staged findings belong to one patient
+
+
+class _TwoPatients:
+    """A popup whose captures show whichever patient the test puts on the (synthetic) screen."""
+
+    def __init__(self, tmp_path, monkeypatch) -> None:
+        self.sent: list[dict] = []
+        self.questions: list[str] = []
+        self.answer = QMessageBox.StandardButton.No
+        monkeypatch.setattr(
+            "workstation.ui_popup.set_clipboard_text", lambda text: self.sent.append(decode_payload_meta(text))
+        )
+        monkeypatch.setattr("workstation.ui_popup.grab_monitor_at", lambda *_a: None)
+        monkeypatch.setattr(PopupWindow, "_ocr_worker", lambda *_a: None)
+
+        def question(_parent, _title, text, *_a):
+            self.questions.append(text)
+            return self.answer
+
+        monkeypatch.setattr(QMessageBox, "question", question)
+        cfg = {**load_config(tmp_path / "missing.json"), "transport": "clipboard"}
+        self.popup = PopupWindow(config_getter=lambda: cfg, on_open_settings=lambda: None)
+
+    def capture(self, pid: str, date: str = "2026-12-01") -> None:
+        self.popup.hide()
+        self.popup.trigger_at_cursor(10, 10)
+        self.read(pid, date)
+
+    def read(self, pid: str, date: str = "2026-12-01") -> None:
+        self.popup._apply_capture_result(
+            self.popup._capture_seq,
+            CaptureResult(side="Rt", side_source="R-CC", study_date=date, pid_candidates=[pid] if pid else []),
+        )
+
+    def fill(self, distance: str = "2.5") -> None:
+        self.popup.switch_tab("arch")
+        self.popup._groups["side"].set("Rt")
+        self.popup._groups["quadrant"].set(["UOQ"])
+        self.popup._groups["depth"].set("middle third")
+        self.popup._dist_field.setText(distance)
+
+    def stage(self, distance: str = "2.5") -> int:
+        self.fill(distance)
+        self.popup._add_to_queue()
+        return len(self.popup._queue)
+
+
+@pytest.fixture
+def two_patients(tmp_path, monkeypatch):
+    _get_qapp()
+    bench = _TwoPatients(tmp_path, monkeypatch)
+    yield bench
+    bench.popup._queue.clear()
+    bench.popup.close()
+
+
+def test_findings_staged_for_one_patient_are_never_sent_with_another(two_patients) -> None:
+    b = two_patients
+    b.capture("1111111")
+    assert b.stage() == 1
+    b.popup.hide()  # Esc
+    assert b.popup.has_staged_findings and not b.popup.in_use
+
+    b.capture("2222222")
+    assert "1111111" in b.popup._error_banner._text_lbl.text() and "PID 1111111" in b.popup._queue_title.text()
+    b.popup._send_to_clipboard()  # only the staged finding
+    b.fill("3.5")
+    b.popup._send_to_clipboard()  # with a finding of the second patient
+    assert b.stage("3.5") == 1  # nor may one be added to them
+    assert b.sent == [] and b.questions == [] and len(b.popup._queue) == 1
+
+    # Back at the first patient they can be sent, with the first patient's number
+    b.capture("1111111")
+    assert b.popup._error_banner.isHidden()
+    b.popup._send_to_clipboard()
+    assert [m["pidCandidates"] for m in b.sent] == [["1111111"]] and not b.popup.has_staged_findings
+
+
+def test_clearing_the_staged_findings_frees_the_next_patient(two_patients) -> None:
+    b = two_patients
+    b.capture("1111111")
+    b.stage()
+    b.capture("2222222")
+    b.popup._clear_queue()
+    assert b.popup._error_banner.isHidden() and b.popup._queue_case is None
+    assert b.stage("3.5") == 1
+    b.popup._send_to_clipboard()
+    assert b.sent[0]["pidCandidates"] == ["2222222"]
+    assert [f["distance"] for f in b.sent[0]["findings"]] == ["3.5"]
+
+
+def test_correcting_the_chart_number_in_one_capture_keeps_its_findings(two_patients) -> None:
+    b = two_patients
+    b.capture("1111117")
+    b.stage()
+    b.popup._select_pid("1111111")
+    b.popup._send_to_clipboard()
+    assert b.sent[0]["pidCandidates"] == ["1111111"] and not b.questions
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(("", "2026-12-01"), ("2222222", "2026-12-01")), (("1111111", "2026-12-01"), ("1111111", "2025-12-01"))],
+    ids=["chart number was not read", "another study date"],
+)
+def test_unclear_owner_of_staged_findings_has_to_be_confirmed(two_patients, first, second) -> None:
+    b = two_patients
+    b.capture(*first)
+    b.stage()
+    b.capture(*second)
+    b.popup._send_to_clipboard()
+    assert len(b.questions) == 1 and b.sent == [] and len(b.popup._queue) == 1
+    b.answer = QMessageBox.StandardButton.Yes
+    b.popup._send_to_clipboard()
+    assert b.sent[0]["pidCandidates"] == [second[0]]
+
+
+def test_staged_findings_wait_for_the_chart_number_of_the_next_capture(two_patients) -> None:
+    b = two_patients
+    b.capture("1111111")
+    b.stage()
+    b.popup.hide()
+    b.popup.trigger_at_cursor(10, 10)  # not read yet
+    b.popup._send_to_clipboard()
+    assert b.sent == [] and "等待病歷號" in b.popup._error_banner._text_lbl.text()
+    b.read("")  # nothing found: a blank number would bypass the check on the right PC
+    b.popup._send_to_clipboard()
+    assert b.sent == [] and "填入病歷號" in b.popup._error_banner._text_lbl.text() and not b.questions
+
+
+def test_window_counts_as_in_use_while_hidden_for_a_grab(two_patients, monkeypatch) -> None:
+    b = two_patients
+    monkeypatch.setattr("workstation.ui_popup.SnipOverlay", lambda *_a: None)
+    b.capture("1111111")
+    b.popup.trigger_at_cursor(20, 20)  # hidden, grabs the screen a moment later
+    assert not b.popup.isVisible() and b.popup.in_use
+    b.capture("1111111")
+    b.popup._start_snip()
+    assert not b.popup.isVisible() and b.popup.in_use
+    b.popup._apply_snip_result(None)
+    b.popup.hide()
+    assert not b.popup.in_use

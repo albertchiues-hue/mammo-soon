@@ -32,19 +32,24 @@ class AutoRetrieval(QObject):
         busy: Callable[[], bool],
         settings_open: Callable[[], bool],
         notify: Callable[[str, bool], None],
+        unsent: Callable[[], bool] = lambda: False,
         make_desktop: Callable[[], Desktop] = WindowsDesktop,
         make_reader: Callable[[], LineReader] = rapidocr_line_reader,
         load: Callable[[], Calibration | None] = load_calibration,
         receiver: Callable[..., SearchReceiver] = SearchReceiver,
         parent: QObject | None = None,
     ) -> None:
-        """`busy` is true while the report window is open; `notify(text, is_warning)` shows a tray
-        notification, which Windows may keep, so it is only given text without patient data."""
+        """`busy` is true while the report window is open, `unsent` while findings are staged in it,
+        also when it is closed: the next patient must not be opened under the last one's findings.
+        `notify(text, is_warning)` shows a tray notification, which Windows may keep, so it is only
+        given text without patient data."""
         super().__init__(parent)
         self._config = config
         self._save = save
         self._link = link
         self._busy = busy
+        self._unsent = unsent
+        self._held = False  # waiting for staged findings, with the report window closed
         self._settings_open = settings_open
         self._notify = notify
         self._make_desktop = make_desktop
@@ -132,6 +137,7 @@ class AutoRetrieval(QObject):
         self.receiver.stop()
         self._timer.stop()
         self._link.stop_listening()
+        self._held = False
         self._act_enable.setChecked(False)
         self._set_status(status)
 
@@ -154,9 +160,19 @@ class AutoRetrieval(QObject):
 
     # --- running ---
     def _tick(self) -> None:
-        self.receiver.set_blocked(self._busy())
+        busy, unsent = self._busy(), self._unsent()
+        self.receiver.set_blocked(busy or unsent)
+        self._say_held(unsent and not busy)
         self.receiver.set_paused(self._dialog is not None or self._settings_open())
         self.receiver.poll_clipboard()
+
+    def _say_held(self, held: bool) -> None:
+        if held == self._held:
+            return
+        self._held = held
+        self._set_status("暫停：暫存病灶尚未傳送" if held else "等待右機傳送")
+        if held:
+            self._notify("暫存病灶尚未傳送，自動換片暫停。請傳送或清空暫存病灶。", True)
 
     def _search(self, request: SearchRequest, superseded: Callable[[], bool]) -> SearchOutcome:
         """On the receiver's worker thread."""

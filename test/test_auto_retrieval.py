@@ -53,13 +53,14 @@ class Rig:
         self.config = {**DEFAULT_CONFIG, **config}
         self.link, self.desk = Link(), FakeSecurView()
         self.balloons: list[tuple[str, bool]] = []
-        self.popup_open = self.settings_open = False
+        self.popup_open = self.settings_open = self.staged = False
         self.clip = ["", 1]
         self.auto = AutoRetrieval(
             config=lambda: self.config,
             save=self.config.update,
             link=self.link,
             busy=lambda: self.popup_open,
+            unsent=lambda: self.staged,
             settings_open=lambda: self.settings_open,
             notify=lambda text, warning: self.balloons.append((text, warning)),
             make_desktop=lambda: self.desk,
@@ -181,6 +182,24 @@ def test_report_window_answers_busy(rig) -> None:
     assert r.link.handle(packet()) == "busy"
 
 
+def test_next_patient_is_not_opened_while_findings_are_staged(rig, qapp) -> None:
+    """Patient A's findings are staged and the window closed with Esc; RIS moves on to patient B."""
+    r = rig()
+    r.auto.set_enabled(True)
+    r.staged = True
+    for _ in range(3):
+        r.auto._tick()
+    assert r.link.handle(packet()) == "busy"
+    r.clip[:] = [packet(), 2]
+    r.auto._tick()
+    assert not r.auto.receiver.searching and not r.desk.keys and not r.desk.clicks
+    assert "暫存病灶" in r.status and len(r.balloons) == 1 and "0012345" not in r.balloons[0][0]
+    r.staged = False  # sent or cleared: the request still on the clipboard is taken now
+    r.auto._tick()
+    r.settle(qapp)
+    assert len(r.desk.row_clicks) == 2
+
+
 def test_wrong_images_stop_receiving_with_an_alert(rig, qapp) -> None:
     r = rig()
     r.desk.viewed = ("0012346", "2026-12-17")
@@ -234,6 +253,10 @@ def test_application_shares_one_com_link_and_keeps_tray_settings(qapp, monkeypat
     app = ws_main.WorkstationApp()
     try:
         assert not app.auto_retrieval.receiver.enabled
+        app.popup._queue.append({"type": "arch", "side": "Rt"})
+        assert not app.auto_retrieval._busy() and app.auto_retrieval._unsent()
+        app.popup._clear_queue()
+        assert not app.auto_retrieval._unsent()
         assert app.popup._serial_sender is app.com_link and app.auto_retrieval._link is app.com_link
         app._open_settings()
         assert app._calibrate_dlg._serial_sender is app.com_link
