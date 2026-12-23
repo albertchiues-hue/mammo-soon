@@ -13,7 +13,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app import config as rp_config
-from app.report_generator import DENSITIES_2025, density_line, exam_protocol, report_header, screening_report, staged_report
+from app.report_generator import (
+    DENSITIES_2025, density_line, exam_protocol, generate_birads_report, replace_comparison_in_report, report_header,
+    screening_report, staged_report)
 from app.ui_assistant_handoff import AssistantHandoffWindow
 from bridge import (
     assistant_session as session_mod,
@@ -435,12 +437,12 @@ def test_staged_report_needs_every_part():
 
 
 def test_staged_text_shares_the_formal_header():
-    """Same title, technique and comparison as the formal report; only the density line differs."""
+    """Same title, technique, comparison and default density line as the formal report."""
     block = prior.comparison_block(FOUND)
     for order in ("自費", "高風險", ORDER, "Mammography", "other"):
         for side in "BRL":
-            formal = report_header(order, side, block, "c").split("\n")[:-1]
-            assert staged_report(order, side, block).split("\n")[:-3] == formal
+            formal = report_header(order, side, block, "c").split("\n")
+            assert staged_report(order, side, block).split("\n")[:-2] == formal
             assert formal[0].startswith(exam_protocol(order)[0] + " of ")
 
 
@@ -592,6 +594,48 @@ def test_formal_report_without_a_side_leaves_no_second_density():
     assert merged == staged.split("\n")[0] + "\n" + formal
     # A pasted note without a header still removes nothing above the marker lines.
     assert ris.replace_mammo_boilerplate(staged, "> note")[0] == staged.split(MARKERS)[0] + "> note"
+
+
+def _formal(kind, side, density):
+    """What the physician's right PC produces; category 3 to 5 is typed over the generated BI-RADS 0."""
+    if kind in ("1", "2"):
+        benign = "> Coarse calcification in the breast, benign finding is considered." if kind == "2" else ""
+        return screening_report(side, benign, FORMAL_COMPARISON, order_name=ORDER, density=density)
+    body = generate_birads_report([{"type": "arch", "side": "Rt" if side == "R" else "Lt"}], {}, imaged_side=side)
+    return (report_header(ORDER, side, FORMAL_COMPARISON, density) + "\n" + body).replace(
+        "BI-RADS 0 - Incomplete", f"BI-RADS {kind}")
+
+
+@pytest.mark.parametrize("density, both, one", [
+    ("a", "The breasts are almost entirely fatty.", "The breast is almost entirely fatty."),
+    ("b", *["There are scattered areas of fibroglandular density."] * 2),
+    ("c", "The breasts are heterogeneously dense, which may obscure small masses.",
+     "The breast is heterogeneously dense, which may obscure small masses."),
+    ("d", "The breasts are extremely dense, which lowers the sensitivity of mammography.",
+     "The breast is extremely dense, which lowers the sensitivity of mammography."),
+])
+@pytest.mark.parametrize("side", ["B", "L", "R"])
+@pytest.mark.parametrize("kind", ["1", "2", "0", "3", "4A", "5"])
+def test_formal_report_has_one_v2025_density_line(kind, side, density, both, one):
+    line = f"> Breast density: {density.upper()} - {both if side == 'B' else one}"
+    formal = _formal(kind, side, density)
+    assert formal.split("\n").count(line) == 1 and "composition" not in formal
+    old = "> Breast composition categories: c - the breast is heterogeneously dense, which may obscure small masses."
+    staged = staged_report(ORDER, side, pipeline.stage_comparison(FOUND))
+    # The draft as staged now, and the same text with the line used before the v2025 wording.
+    for text in (staged, staged.replace(density_line(side), old)):
+        assert ris.replace_mammo_boilerplate(text, formal)[0] == formal
+        assert ris.replace_from_line1(text, formal) == formal
+
+
+@pytest.mark.parametrize("label", ["> Breast density: C - x.", "> Breast composition categories: c - x."])
+def test_comparison_goes_above_either_density_line(label):
+    assert replace_comparison_in_report(f"opening\n\n> technique: x\n{label}\n> y", FORMAL_COMPARISON) == (
+        f"opening\n\n> technique: x\n{FORMAL_COMPARISON}\n{label}\n> y")
+
+
+def test_density_without_a_chosen_side_uses_the_general_sentence():
+    assert report_header("", "", "", "c") == DENSITY_C
 
 
 # ------------------------------------------------------------------ session and window

@@ -56,8 +56,8 @@ from app.report_generator import (
     comparison_from_report,
     generate_birads_report,
     replace_comparison_in_report,
+    replace_density_in_report,
     report_header,
-    COMPOSITIONS,
     validate_all_findings,
 )
 from app.stats_store import StatsStore
@@ -1101,14 +1101,11 @@ class RightPcMainWindow(QWidget):
         if not self._report_manual_override:
             self._regenerate_report()
             return
-        text = self._report_edit.toPlainText()
-        lines = text.split("\n")
-        for i, line in enumerate(lines):
-            if line.startswith("> Breast composition categories:"):
-                lines[i] = f"> Breast composition categories: {key} - {COMPOSITIONS[key]}"
-                self._report_edit.setPlainText("\n".join(lines))
-                return
-        self._set_status("手動報告沒有密度欄，請核對報告。", "warning")
+        text = replace_density_in_report(self._report_edit.toPlainText(), self._imaged_side, key)
+        if text is None:
+            self._set_status("手動報告沒有密度欄，請核對報告。", "warning")
+        else:
+            self._report_edit.setPlainText(text)
 
     def _confirm_apply_prior(self, result) -> bool:
         reply = QMessageBox.question(

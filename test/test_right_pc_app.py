@@ -40,7 +40,7 @@ from app.report_api_client import (
     load_report_state,
     upload_report_and_state,
 )
-from app.report_generator import build_form_data, generate_birads_report, validate_all_findings
+from app.report_generator import build_form_data, density_line, generate_birads_report, validate_all_findings
 from app.stats_store import StatsStore
 from app.ui_main_window import RightPcMainWindow
 from app.ui_stats_dialog import StatsDialog
@@ -631,7 +631,7 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
     assert dlg.side.currentData() == "B"
     assert dlg.copy_button.isEnabled()
     dlg.side.setCurrentIndex(2)
-    assert "> Comparison with previous study: Yes:\n>    2025/03/10 : BI-RADS category 4A\n>    2023/01/01 : 外院片\n> Breast composition categories: c" in dlg.preview.toPlainText()
+    assert "> Comparison with previous study: Yes:\n>    2025/03/10 : BI-RADS category 4A\n>    2023/01/01 : 外院片\n> Breast density: C - The breast is " in dlg.preview.toPlainText()
     assert "right breast." in dlg.preview.toPlainText() and "BI-RADS Category 1" in dlg.preview.toPlainText()
     assert "手術" in dlg.prior_status.text() and "手術" not in dlg.preview.toPlainText()
     assert not dlg.rows[0][1].isEnabled()
@@ -730,7 +730,7 @@ def test_benign_three_phrases_preview_and_submit():
         "Mammography of bilateral breasts on both craniocaudal and mediolateral oblique views was performed smoothly. It reveals:\n\n"
         "> technique: Full-Field Digital Mammography + digital breast tomosynthesis (3D)\n"
         "> Comparison:\n>   2024-05-16  BI-RADS 2\n"
-        "> Breast composition categories: c - the breast is heterogeneously dense, which may obscure small masses.\n"
+        "> Breast density: C - The breasts are heterogeneously dense, which may obscure small masses.\n"
         "> Tissue loss, architectural distortion in the right breast, compatible with postoperative change.\n"
         "> Diffuse punctate microcalcification in the bilateral breasts, benign finding is considered.\n"
         "> Coarse calcification in the left breast, benign finding is considered.\n"
@@ -792,7 +792,7 @@ def test_shared_protocol(order, opening, technique, tmp_path):
         else:
             assert "technique:" not in text.lower()
         assert "> S/p right mastectomy, which is not included in the current study." in text
-        assert f"> Breast composition categories: {density} - " in text
+        assert "\n" + density_line("L", density) + "\n" in text
         header = text.split("\n> No suspicious")[0]
         assert win._report_edit.toPlainText().startswith(header + "\n> Left breast:")
         dlg.rows[0][1].click()
@@ -802,4 +802,38 @@ def test_shared_protocol(order, opening, technique, tmp_path):
     assert win._density.current() == "c"
     win.close()
     dlg.close()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("side, chosen, verb", [
+    ("B", "B", "breasts are"), ("L", "L", "breast is"), ("R", "R", "breast is"),
+    ("L", "", "breast is"),  # a restored report keeps its sentence, not the side on screen
+])
+def test_density_can_be_changed_in_an_edited_report(side, chosen, verb, tmp_path):
+    from app.report_generator import screening_report
+    app = _get_qapp()
+    win = RightPcMainWindow(config_getter=lambda: dict(rp_config.DEFAULT_CONFIG),
+                            stats_store=StatsStore(tmp_path / "stats.db"))
+    win._exam_side.setCurrentIndex(win._exam_side.findData(chosen))
+    win._imaged_side = chosen
+    comparison = "> Comparison with previous study: No 第一次篩檢"
+    new = screening_report(side, "", comparison, order_name="乳房攝影").replace("Suggest", "Edited. Suggest")
+    old = new.replace(density_line(side), "> Breast composition categories: c - the breast is heterogeneously "
+                                          "dense, which may obscure small masses.")
+    sentences = {
+        "a": f"> Breast density: A - The {verb} almost entirely fatty.",
+        "b": "> Breast density: B - There are scattered areas of fibroglandular density.",
+        "c": f"> Breast density: C - The {verb} heterogeneously dense, which may obscure small masses.",
+        "d": f"> Breast density: D - The {verb} extremely dense, which lowers the sensitivity of mammography.",
+    }
+    for start in (new, old):
+        win._report_edit.setPlainText(start)
+        assert win._report_manual_override
+        for key in "dabc":
+            win._density._buttons[key].click()
+            assert win._report_edit.toPlainText() == new.replace(density_line(side), sentences[key])
+    win._report_edit.setPlainText("> free text")
+    win._density._buttons["a"].click()
+    assert win._report_edit.toPlainText() == "> free text" and "沒有密度欄" in win._status_banner._text_lbl.text()
+    win.close()
     app.processEvents()

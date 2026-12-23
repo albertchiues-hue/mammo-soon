@@ -162,7 +162,7 @@ def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
     opening = r"(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?) on both craniocaudal and mediolateral oblique views was performed smoothly\. it reveals:"
     # Without a chosen side the report has no opening sentence but still its own density line.
     full = bool(re.match(opening, report, re.I))
-    if not full and not re.search(r"^> breast composition categories: [a-d] - ", report, re.I | re.M):
+    if not full and not re.search(r"^> breast (?:density|composition categories): [a-d] - ", report, re.I | re.M):
         return prefix
     technique = full or bool(re.search(r"^> technique: ", report, re.I | re.M))
     kept = []
@@ -175,8 +175,9 @@ def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
             r"comparison with previous study(?::\s*(?:yes:?|no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片|第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:)))?", line)))
         if (comparison or (full and re.fullmatch(opening, line))
                 or (technique and re.fullmatch(r"technique: (?:conventional 2d \+ digital breast tomosynthesis \(3d\) \+ synthesized 2d \(s2d\)|full-field digital mammography(?: \+ digital breast tomosynthesis \(3d\))?)", line))
+                # The RIS template and reports from before the v2025 wording.
                 or re.fullmatch(r"breast composition categories: [a-d] - [^.]+\.", line)
-                # The assistant's temp-saved draft (report_generator.density_line), any BI-RADS v2025 wording.
+                # report_generator.density_line, in the assistant's temp-saved draft or a formal report.
                 or re.fullmatch(r"breast density: [a-d] - (?:there are scattered areas of fibroglandular density"
                                 r"|the breasts? (?:is|are) (?:almost entirely fatty"
                                 r"|heterogeneously dense, which may obscure small masses"

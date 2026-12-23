@@ -8,19 +8,15 @@ from typing import Any
 from workstation.schema import FINDING_TYPE_LABELS, validate_finding
 
 IMAGED_BREASTS = {"B": "bilateral breasts", "R": "right breast", "L": "left breast"}
-COMPOSITIONS = {
-    "a": "the breast is almost entirely fatty.",
-    "b": "there are scattered areas of fibroglandular density.",
-    "c": "the breast is heterogeneously dense, which may obscure small masses.",
-    "d": "the breast is extremely dense, which lowers the sensitivity of mammography.",
-}
-# BI-RADS v2025 wording, both breasts imaged. density_line() gives the one-breast form.
+# BI-RADS v2025 wording. density_line() gives the one-breast form.
 DENSITIES_2025 = {
     "A": "The breasts are almost entirely fatty.",
     "B": "There are scattered areas of fibroglandular density.",
     "C": "The breasts are heterogeneously dense, which may obscure small masses.",
     "D": "The breasts are extremely dense, which lowers the sensitivity of mammography.",
 }
+# Reports written before the v2025 wording carry the second label.
+DENSITY_LABELS = ("> Breast density:", "> Breast composition categories:")
 # RIS injection later replaces everything from these two lines down with the formal report.
 BENIGN_LINES = (
     "> No evident mass lesion, suspicious calcification, architectural distortion are identified.",
@@ -62,15 +58,34 @@ def report_header(order_name, side, comparison, density, mastectomy=()):
     if (side, mastectomy) in (("L", ("R",)), ("R", ("L",))):
         removed = "right" if side == "L" else "left"
         lines.append(f"> S/p {removed} mastectomy, which is not included in the current study.")
-    lines.append(f"> Breast composition categories: {density} - {COMPOSITIONS[density]}")
+    lines.append(density_line(side, density))
     return "\n".join(lines)
 
 
 def density_line(side: str, density: str = "C") -> str:
+    """Plural unless exactly one breast was imaged; the UI selectors pass a lower-case letter."""
+    density = density.upper()
     text = DENSITIES_2025[density]
-    if side != "B":
+    if side in ("L", "R"):
         text = text.replace("The breasts are", "The breast is")
     return f"> Breast density: {density} - {text}"
+
+
+def replace_density_in_report(text: str, side: str, density: str) -> str | None:
+    """Rewrite only the density line of an edited report; None when it has no such line.
+
+    The report's own opening sentence decides between one and both breasts, because a restored or
+    edited report may not match the side chosen on screen.
+    """
+    opening = re.search(r"\bof (?:the )?(bilateral|right|left) breasts? on both craniocaudal", text, re.I)
+    if opening:
+        side = opening.group(1)[0].upper()
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith(DENSITY_LABELS):
+            lines[i] = density_line(side, density)
+            return "\n".join(lines)
+    return None
 
 
 def staged_report(order_name: str, side: str, comparison: str) -> str:
@@ -113,7 +128,7 @@ def replace_comparison_in_report(text: str, comparison: str) -> str:
     if not new_lines:
         return text
     for i, line in enumerate(lines):
-        if line.startswith("> Breast composition categories:"):
+        if line.startswith(DENSITY_LABELS):
             lines[i:i] = new_lines
             return "\n".join(lines)
     for i, line in enumerate(lines):
