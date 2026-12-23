@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import threading
 import time
 
 import pytest
@@ -327,6 +328,85 @@ def test_unticking_open_images_reaches_the_running_search(rig, qapp) -> None:
     r.auto._set_status("搜尋中…")
     r.settle(qapp)
     assert not r.desk.row_clicks
+
+
+@pytest.mark.parametrize("seconds", [0.1, 0.9], ids=["typing", "reading the row"])
+def test_ticking_open_images_again_does_not_give_it_back_to_the_running_search(rig, qapp, seconds) -> None:
+    """M03: unticked and ticked again before the search asks the next time."""
+    r = rig()
+    r.auto.set_enabled(True)
+    r.desk.after(seconds, lambda: (r.auto._set_open(False), r.auto._set_open(True)))
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.desk.row_clicks and r.config["auto_open_images"] is True and r.auto.receiver.enabled
+    r.desk = r.auto._desktop = FakeSecurView()
+    r.link.handle(packet())  # the next search may
+    r.auto._set_status("搜尋中…")
+    r.settle(qapp)
+    assert len(r.desk.row_clicks) == 2
+
+
+def test_ticking_open_images_during_a_search_counts_from_the_next_one(rig, qapp) -> None:
+    r = rig(auto_open_images=False)
+    r.auto.set_enabled(True)
+    r.desk.after(0.9, lambda: r.auto._set_open(True))
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.desk.row_clicks and r.config["auto_open_images"] is True
+
+
+def test_switching_off_and_on_while_the_images_are_checked_keeps_the_safety_record(rig, qapp) -> None:
+    """M04: the program ends before that check is over; the settings say "on"."""
+    r, seen = rig(), []
+    r.auto.set_enabled(True)
+    click, checking, go_on = r.desk.click, threading.Event(), threading.Event()
+
+    def off_and_on() -> None:
+        r.auto.set_enabled(False)
+        r.auto.set_enabled(True)
+        crashed = rig(**{key: r.config[key] for key in ("auto_retrieval", "auto_open_images")})
+        seen.append((r.config["auto_retrieval"], r.guard.armed, crashed.guard.armed))
+        crashed.auto.restore()
+        seen.append((crashed.auto.receiver.enabled, crashed.config["auto_retrieval"], crashed.config["auto_open_images"]))
+
+    def after_the_second_click() -> None:
+        click()
+        if len(r.desk.row_clicks) == 2:
+            r.desk.after(0.2, lambda: (checking.set(), go_on.wait(5)))
+
+    r.desk.click = after_the_second_click
+    r.link.handle(packet())
+    assert checking.wait(10)
+    off_and_on()
+    go_on.set()
+    deadline = time.monotonic() + 10
+    while r.auto.receiver.searching and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert seen == [(True, True, True), (False, False, False)]
+    assert not r.guard.armed  # that check ended well after all
+
+
+def test_record_of_an_unsafe_end_is_lifted_only_by_the_user(rig, qapp) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+    r.auto._make_reader = lambda: 1 / 0  # the search itself crashes
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert r.guard.armed and not r.auto.receiver.enabled
+    r.auto.set_enabled(True)
+    assert not r.guard.armed
+
+
+def test_leftover_record_is_looked_at_also_when_receiving_was_already_off(rig) -> None:
+    r = rig(auto_retrieval=False, auto_open_images=True)
+    r.guard.arm()
+    r.auto.restore()
+    assert r.config["auto_open_images"] is False and not r.auto._act_open.isChecked()
+    assert not r.auto.receiver.enabled and len(r.balloons) == 1 and "SecurView" in r.balloons[0][0]
+    again = rig(auto_retrieval=False, auto_open_images=False)  # and is not repeated at every start
+    again.auto.restore()
+    assert not again.balloons and "上次未完成核對" in again.status and again.guard.armed
 
 
 def test_leaving_the_order_while_the_images_are_being_checked_is_too_late(rig, qapp) -> None:

@@ -3,6 +3,9 @@
 It is written before a search touches SecurView and removed when the search ended in a known, safe
 state. After an unsafe stop, a crash or a power cut it is therefore still there, also when the
 settings could not be saved, and receiving does not start again by itself. It holds no patient data.
+
+Two things keep it there, and one never removes it for the other: a search that is not over yet, and
+an end that somebody has to look at first.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ class OpenGuard:
         self._path = path
         self._lock = threading.Lock()
         self._held = False  # by hold(): the end of a search must not remove it
+        self._searching = False  # from arm() to the end of that search: release() must not remove it
 
     @property
     def armed(self) -> bool:
@@ -43,13 +47,20 @@ class OpenGuard:
     def arm(self) -> bool:
         """Before a search. False: it is not on the disk, so nothing may be opened."""
         with self._lock:
-            return self._write()
+            self._searching = self._write()
+            return self._searching
 
     def disarm(self) -> None:
         """After a search that ended safely."""
         with self._lock:
+            self._searching = False
             if not self._held:
                 self._remove()
+
+    def keep(self) -> None:
+        """After a search that did not: the file stays until release()."""
+        with self._lock:
+            self._searching = False
 
     def hold(self) -> bool:
         """Stay off after a restart until release(), whatever a search still running does."""
@@ -58,10 +69,12 @@ class OpenGuard:
             return self._write()
 
     def release(self) -> None:
-        """The user switched receiving on, having looked at SecurView."""
+        """The user switched receiving on, having looked at SecurView. An earlier search may still be
+        checking the images it opened; its record is only lifted by its own end."""
         with self._lock:
             self._held = False
-            self._remove()
+            if not self._searching:
+                self._remove()
 
     def _write(self) -> bool:
         try:

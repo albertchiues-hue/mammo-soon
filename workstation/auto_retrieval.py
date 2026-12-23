@@ -92,16 +92,18 @@ class AutoRetrieval(QObject):
     def restore(self) -> None:
         """At start-up: receive again if it was on when the program was last closed, unless the
         last search was not finished safely."""
-        if self._config().get("auto_retrieval", False) is not True:
-            return
+        was_on = self._config().get("auto_retrieval", False) is True
         if self._guard.armed:
-            # Opening too: it may have been switched off without being saved. Back to search only
-            self._save({"auto_retrieval": False, "auto_open_images": False})
-            self._act_open.setChecked(False)
             self._stop("已停止：上次未完成核對")
-            self._notify("上次自動換片未正常結束，接收與自動開片已關閉。請確認 SecurView 目前的病人，再重新勾選。", True)
-            return
-        self._start()
+            if was_on or self._opens_images():
+                # Opening too: it may have been switched off without being saved. Back to search only
+                self._save({"auto_retrieval": False, "auto_open_images": False})
+                self._act_open.setChecked(False)
+                self._notify(
+                    "上次自動換片未正常結束，接收與自動開片已關閉。請確認 SecurView 目前的病人，再重新勾選。", True
+                )
+        elif was_on:
+            self._start()
 
     def set_enabled(self, on: bool) -> None:
         if on:
@@ -118,11 +120,14 @@ class AutoRetrieval(QObject):
             self._guard.hold()
 
     def _set_open(self, on: bool) -> None:
-        # A running search asks _opens_images() again before each click, so this reaches it too
+        # A running search asks again before each click. Whatever is chosen after it began only counts
+        # for the next one, so ticking this again right away does not give it back the permission
         if on:
+            self.receiver.forbid_opening()
             self._save({"auto_open_images": True})
         else:
             self._save_off("auto_open_images")
+            self.receiver.forbid_opening()
         if self.receiver.enabled and not self._ready():
             self._stop(self._act_status.text())
 
@@ -207,23 +212,33 @@ class AutoRetrieval(QObject):
         """On the receiver's worker thread."""
         if not self._guard.arm():
             return SearchOutcome("failed", "無法寫入安全紀錄，未搜尋也未開片。請確認磁碟空間與資料夾權限。")
-        outcome = self._search_guarded(request, control)
-        if outcome.safe_to_continue:
-            self._guard.disarm()
-        return outcome
+        safe = False
+        try:
+            outcome = self._search_guarded(request, control)
+            safe = outcome.safe_to_continue
+            return outcome
+        finally:
+            if safe:
+                self._guard.disarm()
+            else:
+                self._guard.keep()
 
     def _search_guarded(self, request: SearchRequest, control: SearchControl) -> SearchOutcome:
         assert self._calibration is not None and self._desktop is not None
         if self._read_line is None:
             self._read_line = self._make_reader()
         desktop = self._desktop
+
+        def may_open() -> bool:
+            return not control.only_find and self._opens_images()
+
         try:
             return LocalSearch(desktop, self._read_line).run(
                 self._calibration,
                 request,
-                open_images=self._opens_images(),
+                open_images=may_open(),
                 superseded=control,
-                may_open=self._opens_images,
+                may_open=may_open,
                 begin_opening=control.begin_opening,
             )
         finally:
