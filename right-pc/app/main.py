@@ -389,7 +389,9 @@ class RightPcController:
 
         self._ui_bridge.imageStatus.connect(self._show_image_status)
         self._image_service = ImageRequestService(
-            ImageRequester(self._send_search_by_com, self._clipboard_consumed),
+            ImageRequester(
+                self._send_search_by_com, self._clipboard_consumed, cancel_com=self._cancel_search_by_com
+            ),
             self._ui_bridge.imageStatus.emit,
         )
         self._image_again.triggered.connect(self._image_service.send_again)
@@ -413,8 +415,11 @@ class RightPcController:
     # --- automatic image retrieval on the workstation ---
     def _toggle_images(self, enabled: bool) -> None:
         self.config["auto_retrieval"] = bool(enabled)
-        save_config(self.config)
-        self._apply_image_setting()
+        self._apply_image_setting()  # first: switching off must work also when saving does not
+        try:
+            save_config(self.config)
+        except OSError:
+            self.tray.showMessage("PACS 自動換病例號", "設定無法存檔，重新啟動後會恢復原設定。")
 
     def _apply_image_setting(self) -> None:
         on = self.config.get("auto_retrieval", False) is True
@@ -438,6 +443,12 @@ class RightPcController:
         if not self.config.get("serial_enabled", True):
             return no_com(packet)
         return self._serial_mgr.send_search(packet)
+
+    def _cancel_search_by_com(self, request_id: str) -> str:
+        """On the image service's thread."""
+        if not self.config.get("serial_enabled", True):
+            return "no_listener"
+        return self._serial_mgr.cancel_search(request_id)
 
     def _clipboard_consumed(self, seq: int) -> bool | None:
         """On the image service's thread: has _poll_clipboard dealt with this clipboard change?"""

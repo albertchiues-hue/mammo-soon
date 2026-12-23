@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from app.config import BLANK_HOSPITAL_EXAM_CODES
 from bridge.mammo_ris_inject import normalize_ris_date, same_accession
 from workstation.search_packet import valid_identifier, valid_study_date
 
@@ -28,22 +29,25 @@ _PROCEDURE = re.compile(
 )
 _CROSS_SECTIONAL = re.compile(r"磁振|核磁|電腦斷層|(?<![a-z])(?:mri?|ct|ldct)(?![a-z])")
 _OTHER_EXAM = re.compile(r"超音波|ultraso|sono|echo|肺|胸|骨密|bmd|大腸|子宮|口腔|胃|肝|心電")
-_MAMMOGRAPHY_CODE = "MAMM"
+# Only codes confirmed by the hospital. They decide when the name is missing or says nothing known
+_MAMMOGRAPHY_CODES = frozenset(BLANK_HOSPITAL_EXAM_CODES)
 
 
 def is_mammography_order(order_name: str, exam_code: str = "") -> bool:
     """True when the order has a mammography study to open. Unknown names are not mammography."""
     text = unicodedata.normalize("NFKC", str(order_name or "")).casefold()
     items = [item for item in _ITEM_SEPARATORS.split(text) if item.strip()]
-    procedure = False
+    named_otherwise = False
     for item in items:
-        if _PROCEDURE.search(item):
-            procedure = True
-        elif _CROSS_SECTIONAL.search(item):
-            continue
-        elif _MAMMOGRAPHY.search(item) or (_SCREENING.search(item) and not _OTHER_EXAM.search(item)):
+        if _PROCEDURE.search(item) or _CROSS_SECTIONAL.search(item):
+            named_otherwise = True
+        elif _MAMMOGRAPHY.search(item):
             return True
-    return not procedure and _MAMMOGRAPHY_CODE in str(exam_code or "").upper()
+        elif _OTHER_EXAM.search(item):
+            named_otherwise = True
+        elif _SCREENING.search(item):
+            return True
+    return not named_otherwise and str(exam_code or "").strip().upper() in _MAMMOGRAPHY_CODES
 
 
 # ---------------------------------------------------------------- one reading
@@ -97,6 +101,16 @@ def confirm_row(row: Mapping[str, Any], session: str = "") -> RisOrder | None:
     return RisOrder(patient, accession, study_date, text("orderName"), text("examCode"), session)
 
 
+def nothing_open(row: Mapping[str, Any]) -> bool:
+    """RIS answered and shows no order: neither a worklist row nor numbers on a report."""
+    return (
+        row.get("ok") is True
+        and row.get("rowFound") is False
+        and not row.get("reflectError")
+        and not any(str(row.get(name) or "").strip() for name in ("visiblePatientId", "visibleAccessionNo"))
+    )
+
+
 # ---------------------------------------------------------------- changes
 
 
@@ -124,19 +138,28 @@ class OrderWatcher:
         """A different reading is being confirmed; read again soon."""
         return self._candidate is not None and self._candidate != self.current
 
-    def observe(self, order: RisOrder | None, now: float) -> RisOrder | None:
-        """Take one reading (None: nothing usable). Returns the order whose images should open."""
-        first, self._first_reading = self._first_reading, False
+    def observe(
+        self, order: RisOrder | None, asked: float, answered: float | None = None, *, known: bool = True
+    ) -> RisOrder | None:
+        """Take one reading, asked for and answered at these times. Returns the order to open.
+
+        None is a reading without an order. With known=False nobody can tell (RIS did not answer or
+        is changing orders), so the next order may have been open all along. Two readings count as
+        far apart as the answer to the first and the question for the second, however slow RIS is.
+        """
         if order is None:
             self._candidate = None
+            if known:
+                self._first_reading = False
             return None
-        if first:
+        if self._first_reading:
             # Already open before anyone asked for automatic retrieval
             self._on_screen_at_start = order.key
+            self._first_reading = False
         if order != self._candidate:
-            self._candidate, self._since = order, now
+            self._candidate, self._since = order, asked if answered is None else answered
             return None
-        if now - self._since < self._needed(order):
+        if asked - self._since < self._needed(order):
             return None
 
         if self.current is None or self.current.key != order.key:

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import app.config as rp_config
 import pytest
 from app.image_request import ImageRequester, ImageRequestService, no_com
-from app.ris_orders import OrderWatcher, confirm_row, is_mammography_order
+from app.ris_orders import OrderWatcher, confirm_row, is_mammography_order, nothing_open
 from bridge import mammo_ris_inject
 
 from workstation import clipboard_win
@@ -49,6 +49,16 @@ def test_exam_code_helps_only_when_the_name_does_not_say_otherwise() -> None:
     assert not is_mammography_order("", "XR001")
 
 
+@pytest.mark.parametrize("name", ["乳房磁振造影", "MR Mammography", "乳房超音波", "胸部X光", "乳房標本攝影", "超音波、乳房磁振"])
+def test_exam_code_never_overrules_a_name_that_says_another_examination(name) -> None:
+    assert not is_mammography_order(name, "HMAMM041A21001")
+
+
+@pytest.mark.parametrize("code", ["HMAMM999", "MAMMO-MRI", "XMAMMX", "HMAMM041A210011"])
+def test_only_confirmed_exam_codes_count(code) -> None:
+    assert not is_mammography_order("", code) and not is_mammography_order("新項目", code)
+
+
 # ---------------------------------------------------------------- one reading
 
 
@@ -84,16 +94,16 @@ def test_half_loaded_or_inconsistent_rows_are_not_orders(changes) -> None:
 class Screen:
     """Feeds an OrderWatcher every 0.1 s and collects what it wants opened."""
 
-    def __init__(self, first=None) -> None:
+    def __init__(self, first=None, known: bool = True) -> None:
         self.watcher, self.now, self.sent = OrderWatcher(), 0.0, []
-        self.show(first, 0.5)
+        self.show(first, 0.5, known)
 
-    def show(self, reading, seconds: float = 2.0) -> list[str]:
+    def show(self, reading, seconds: float = 2.0, known: bool = True) -> list[str]:
         order = confirm_row(reading, "s1") if reading else None
         before = len(self.sent)
         for _ in range(round(seconds / 0.1)):
             self.now += 0.1
-            ready = self.watcher.observe(order, self.now)
+            ready = self.watcher.observe(order, self.now, known=known)
             if ready is not None:
                 self.sent.append(ready.accession)
         return self.sent[before:]
@@ -113,6 +123,36 @@ def test_order_already_open_at_the_start_is_not_sent_until_asked() -> None:
     screen.watcher.send_again()
     assert screen.show(row("1")) == ["1001"]
     assert screen.show(row("2")) == ["2001"] and screen.show(row("1")) == ["1001"]
+
+
+def test_order_open_behind_an_unusable_first_reading_counts_as_open_at_the_start() -> None:
+    screen = Screen(None, known=False)  # RIS not answering yet, or half loaded
+    assert screen.show(row("1")) == []
+    assert screen.show(row("2")) == ["2001"]
+
+
+def test_slow_answers_do_not_shorten_the_confirmation() -> None:
+    watcher = OrderWatcher()
+    watcher.observe(None, 0.0)
+    order = confirm_row(row("1"), "s1")
+    assert watcher.observe(order, 1.0, 3.0) is None
+    assert watcher.observe(order, 3.1, 5.0) is None  # asked only 0.1 s after the first answer
+    assert watcher.observe(order, 5.1, 5.2) is order
+
+
+@pytest.mark.parametrize(
+    "reading, certain",
+    [
+        ({"ok": True, "rowFound": False}, True),
+        ({"ok": True, "rowFound": False, "visiblePatientId": " ", "visibleAccessionNo": None}, True),
+        ({"ok": False, "rowFound": False}, False), ({"ok": True}, False),
+        ({"ok": True, "rowFound": False, "reflectError": "x"}, False),
+        ({"ok": True, "rowFound": False, "visibleAccessionNo": "123456789"}, False),
+        (row(rowMatchesVisible=False), False),
+    ],
+)
+def test_when_it_is_certain_that_no_order_is_open(reading, certain) -> None:
+    assert nothing_open(reading) is certain
 
 
 def test_non_mammography_never_triggers_and_returning_does_not_resend() -> None:
@@ -201,7 +241,12 @@ class Clip:
 class Post:
     def __init__(self, *statuses: str, consumed=lambda seq: True) -> None:
         self.statuses, self.packets, self.clip = list(statuses), [], Clip()
-        self.requester = ImageRequester(self._com, consumed, self.clip)
+        self.cancelled, self.cancel_answer = [], "no_listener"
+        self.requester = ImageRequester(self._com, consumed, self.clip, cancel_com=self._cancel)
+
+    def _cancel(self, request_id: str) -> str:
+        self.cancelled.append(request_id)
+        return self.cancel_answer
 
     def _com(self, packet: str) -> SearchSendResult:
         self.packets.append(packet)
@@ -296,20 +341,73 @@ def test_next_order_may_replace_our_own_unread_text_and_gets_a_new_id() -> None:
     assert request_id_of(first) != request_id_of(second) and decode_request(second).accession == "2001"
 
 
+def test_com_success_takes_back_our_older_text() -> None:
+    post = Post("no_listener", "accepted")
+    post.requester.request(confirm_row(row("1")))
+    assert post.requester.step(0.0).status == "clipboard" and post.clip.text
+    post.requester.request(confirm_row(row("2")))
+    assert post.requester.step(1.0).status == "com" and post.clip.text == ""
+
+
+def test_stale_answer_is_retried_with_a_later_stamp_and_not_by_clipboard() -> None:
+    post = Post("stale", "accepted")
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0).status == "waiting" and not post.clip.writes
+    assert post.requester.step(1.0).status == "com"
+    first, second = map(decode_request, post.packets)
+    assert first.request_id == second.request_id and first.ticks < second.ticks
+
+
+def test_request_waits_while_ris_does_not_show_its_order_and_is_then_given_up() -> None:
+    post = Post("accepted")
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0, on_screen=False) is None and post.requester.pending
+    assert post.requester.step(14.9, on_screen=False) is None
+    assert post.requester.step(15.0, on_screen=False).status == "failed"
+    assert not post.requester.pending and not post.packets and not post.clip.writes
+
+
+def test_nothing_goes_to_the_clipboard_when_switched_off_during_the_com_attempt() -> None:
+    post, off = Post("ack_timeout"), []
+    send = post.requester._send_com
+    post.requester._send_com = lambda packet: off.append(True) or send(packet)
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0, stopped=lambda: bool(off)) is None
+    assert len(post.packets) == 1 and not post.clip.writes
+    assert post.requester.step(1.0, stopped=lambda: bool(off)) is None and len(post.packets) == 1
+
+
+@pytest.mark.parametrize(
+    "answer, undelivered", [("cancelled", True), ("unknown", True), ("finished", False), ("no_listener", False)]
+)
+def test_cancel_calls_off_the_last_search_once(answer, undelivered) -> None:
+    post = Post("accepted")
+    post.cancel_answer = answer
+    post.requester.request(confirm_row(row()))
+    post.requester.step(0.0)
+    assert post.requester.cancel() is undelivered
+    assert post.cancelled == [request_id_of(post.packets[0])]
+    assert post.requester.cancel() is False and len(post.cancelled) == 1
+
+
 # ---------------------------------------------------------------- service
+
+NOTHING = {"ok": True, "rowFound": False}
 
 
 class Station:
     def __init__(self, *statuses: str) -> None:
         self.post = Post(*(statuses or ("accepted",)))
-        self.row, self.token, self.now = None, "t1", 0.0
+        self.row, self.token, self.now = NOTHING, "t1", 0.0  # row None: RIS does not answer
+        self.answer_s = 0.0
         self.said: list[tuple[str, bool]] = []
         self.service = ImageRequestService(
             self.post.requester, lambda text, problem: self.said.append((text, problem)),
-            read_row=self._read, read_session=lambda: self.token,
+            read_row=self._read, read_session=lambda: self.token, clock=lambda: self.now,
         )
 
     def _read(self):
+        self.now += self.answer_s
         if self.row is None:
             raise OSError("RIS closed")
         return self.row
@@ -317,7 +415,7 @@ class Station:
     def run(self, seconds: float = 2.0) -> int:
         before, end = len(self.post.packets), self.now + seconds
         while self.now < end:
-            self.now += self.service.poll(self.now)
+            self.now += self.service.poll()
         return len(self.post.packets) - before
 
 
@@ -339,6 +437,113 @@ def test_service_ignores_a_reading_during_a_ris_restart() -> None:
     s.service._read_session = lambda: next(tokens)
     s.row = row("1")
     assert s.run() == 0
+
+
+@pytest.mark.parametrize("beginning", [None, row("1", rowMatchesVisible=False)], ids=["offline", "half loaded"])
+def test_order_found_open_after_a_failed_first_reading_is_not_sent(beginning) -> None:
+    s = Station()
+    s.row = beginning
+    s.run()
+    s.row = row("1")
+    assert s.run() == 0
+    s.row = row("2")
+    assert s.run() == 1
+
+
+def test_waiting_request_is_not_sent_once_ris_shows_something_else() -> None:
+    """A waits for the clipboard; RIS is already changing to B when the clipboard becomes free."""
+    s = Station("no_listener")
+    s.run()
+    s.post.requester._consumed = lambda seq: False
+    s.row = row("1")
+    assert s.run() > 1 and s.post.requester.pending
+    sent = len(s.post.packets)
+    s.post.requester._consumed = lambda seq: True
+    for reading in (row("2", rowMatchesVisible=False), None, NOTHING):
+        s.row = reading
+        s.run(1.0)
+        assert len(s.post.packets) == sent and not s.post.clip.writes
+    s.row = row("2")
+    s.run()
+    assert [decode_request(t).accession for t in s.post.clip.writes] == ["2001"]
+
+
+def test_waiting_request_follows_a_ris_restart_and_a_corrected_date() -> None:
+    s = Station("no_listener")
+    s.run()
+    s.post.requester._consumed = lambda seq: False
+    s.row = row("1")
+    s.run()
+    s.token = "t2"
+    assert s.run(1.0) > 1
+    s.row = row("1", examDate="2026.12.18 09:00")
+    s.post.requester._consumed = lambda seq: True
+    s.run()
+    assert [decode_request(t).study_date for t in s.post.clip.writes] == ["2026-12-18"]
+
+
+def test_unconfirmed_request_is_given_up_and_sent_when_opened_again() -> None:
+    s = Station("no_listener")
+    s.run()
+    s.post.requester._consumed = lambda seq: False
+    s.row = row("1")
+    s.run()
+    s.row = None
+    s.run(30.0)
+    assert not s.post.requester.pending and any(problem for _, problem in s.said)
+    s.post.requester._consumed = lambda seq: True
+    s.row = row("5", name="乳房超音波", code="U1")
+    s.run()
+    s.row = row("1")
+    s.run()
+    assert len(s.post.clip.writes) == 1
+
+
+def test_slow_ris_still_needs_two_readings_apart() -> None:
+    s = Station()
+    s.run()
+    s.answer_s, s.service._busy_poll_s = 1.0, 0.0
+    s.row = row("1")
+    s.service.poll()
+    s.service.poll()
+    assert not s.post.packets
+    s.now += 0.3
+    s.service.poll()
+    assert len(s.post.packets) == 1
+
+
+def test_leaving_for_another_kind_of_order_calls_off_the_search() -> None:
+    s = Station()
+    s.post.cancel_answer = "cancelled"
+    s.run()
+    s.row = row("1")
+    assert s.run() == 1
+    s.row = row("2", name="乳房超音波", code="U1")
+    s.run()
+    assert s.post.cancelled == [request_id_of(s.post.packets[0])]
+    s.row = row("1")  # its images were never opened
+    assert s.run() == 1
+
+
+def test_status_says_whether_the_workstation_answered() -> None:
+    for answer, expected in (("accepted", "左機已接受"), ("no_listener", "左機尚未確認")):
+        s = Station(answer)
+        s.run()
+        s.row = row("1")
+        s.run()
+        assert expected in s.said[-1][0] and not s.said[-1][1]
+
+
+def test_switching_off_while_ris_answers_sends_nothing_more() -> None:
+    for switch_off in (False, True):
+        s, off = Station(), []
+        s.run()
+        s.row = row("1")
+        s.service.poll()
+        s.now += 1.0  # the next reading confirms the order
+        s.service._read_row = lambda: (off.append(True) if switch_off else None) or row("1")
+        s.service.poll(lambda: bool(off))
+        assert len(s.post.packets) == (0 if switch_off else 1) and not s.post.requester.pending
 
 
 def test_leaving_an_undelivered_order_drops_it() -> None:
@@ -371,6 +576,7 @@ def test_send_again_and_its_answer_for_other_orders() -> None:
 
 def test_service_thread_starts_stops_without_waiting_and_clears_the_clipboard() -> None:
     s = Station("disabled")
+    s.service._clock = time.monotonic
     s.service._poll_s = s.service._busy_poll_s = s.service._offline_poll_s = 0.01
     s.service.start()
     time.sleep(0.05)
@@ -412,7 +618,8 @@ def test_controller_wiring(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(rp_main, "SerialReceiverManager", lambda *a, **k: SimpleNamespace(
         start=lambda: None, stop=lambda: None, reconfigure=lambda *a: None,
-        send_search=lambda packet: SearchSendResult("accepted", "COM5")))
+        send_search=lambda packet: SearchSendResult("accepted", "COM5"),
+        cancel_search=lambda request_id: "cancelled"))
     monkeypatch.setattr(rp_main.ris_bridge_setup, "ris_agent_auto_install_enabled", lambda *_a: False)
     monkeypatch.setattr(rp_main.RightPcController, "_refresh_priors", lambda self: None)
     monkeypatch.setattr(mammo_ris_inject, "STATE_FILE", str(tmp_path / "missing.json"))
@@ -424,9 +631,10 @@ def test_controller_wiring(monkeypatch, tmp_path) -> None:
         ctrl._on_config_saved({**rp_config.DEFAULT_CONFIG, "theme": "dark"})  # older copy from the settings window
         assert ctrl._image_service.running and ctrl.config["auto_retrieval"] is True
 
-        assert ctrl._send_search_by_com("x").ok
+        assert ctrl._send_search_by_com("x").ok and ctrl._cancel_search_by_com("x") == "cancelled"
+        assert ctrl._image_service._requester._cancel_com("x") == "cancelled"
         ctrl.config["serial_enabled"] = False
-        assert not ctrl._send_search_by_com("x").ok
+        assert not ctrl._send_search_by_com("x").ok and ctrl._cancel_search_by_com("x") == "no_listener"
 
         reads = iter([OSError("busy"), "copied text"])
 
@@ -447,6 +655,17 @@ def test_controller_wiring(monkeypatch, tmp_path) -> None:
         assert ctrl._clipboard_consumed(7) is None
         ctrl._toggle_images(False)
         assert not ctrl._image_service.running and ctrl._image_status.text() == "未啟用"
+
+        def full_disk(_config) -> None:
+            raise OSError("disk full")
+
+        warned = []
+        monkeypatch.setattr(ctrl.tray, "showMessage", lambda *a: warned.append(a))
+        ctrl._toggle_images(True)
+        with monkeypatch.context() as broken:
+            broken.setattr(rp_main, "save_config", full_disk)
+            ctrl._toggle_images(False)
+        assert not ctrl._image_service.running and len(warned) == 1
     finally:
         for timer in (ctrl._clip_timer, ctrl._ris_timer):
             timer.stop()

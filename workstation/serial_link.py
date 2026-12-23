@@ -9,7 +9,10 @@ search requests right to left over the same cable at the same time:
   Right -> Left ack:        {"mammo_serial": 1, "type": "ack", "id": "<id>", "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
   Right -> Left search:     {"mammo_serial": 1, "type": "search", "id": "<request id>", "packet": "MAMMO_SEARCH_V1:..."}
   Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>",
-                             "status": "accepted|duplicate|busy|paused|disabled|invalid|error"}
+                             "status": "accepted|duplicate|stale|busy|paused|disabled|invalid|error"}
+  Right -> Left cancel:     {"mammo_serial": 1, "type": "search_cancel", "id": "<request id>"}
+  Left -> Right cancel_ack: {"mammo_serial": 1, "type": "cancel_ack", "id": "<request id>",
+                             "status": "cancelled|finished|unknown"}
 
 "listening" is the workstation's offer to take searches. It is repeated as a heartbeat, so the
 right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
@@ -432,6 +435,7 @@ class _Listener:
     handle: Callable[[str], str]
     port_setting: str
     stop: threading.Event
+    cancel: Callable[[str], str] | None = None
 
 
 class WorkstationComLink:
@@ -542,6 +546,8 @@ class WorkstationComLink:
                     continue
                 if msg.get("type") == "search":
                     self._answer_search(channel, msg)
+                elif msg.get("type") == "search_cancel":
+                    self._answer_cancel(channel, msg)
                 else:
                     channel.offer_reply(msg)
         except Exception:
@@ -560,11 +566,24 @@ class WorkstationComLink:
                 status = "error"
         channel.send({"mammo_serial": 1, "type": "search_ack", "id": str(msg.get("id") or ""), "status": status})
 
+    def _answer_cancel(self, channel: SerialChannel, msg: dict[str, Any]) -> None:
+        listener, rid = self._listener, str(msg.get("id") or "")
+        try:
+            status = listener.cancel(rid) if listener is not None and listener.cancel is not None else "unknown"
+        except Exception:
+            status = "unknown"
+        channel.send({"mammo_serial": 1, "type": "cancel_ack", "id": rid, "status": status})
+
     # --- taking searches ---
-    def start_listening(self, handle: Callable[[str], str], port_setting: str = "auto") -> None:
+    def start_listening(
+        self,
+        handle: Callable[[str], str],
+        port_setting: str = "auto",
+        cancel: Callable[[str], str] | None = None,
+    ) -> None:
         """Take searches from the right PC. `handle(packet)` runs on the reading thread, must not
-        block, and returns the search_ack status."""
-        listener = _Listener(handle, normalize_port_setting(port_setting), threading.Event())
+        block, and returns the search_ack status; so does `cancel(request_id)` for the cancel_ack."""
+        listener = _Listener(handle, normalize_port_setting(port_setting), threading.Event(), cancel)
         with self._listener_lock:
             if self._closed:
                 return
@@ -1003,3 +1022,19 @@ class SerialReceiverManager:
                 return SearchSendResult(str(reply.get("status") or "error"), rp.channel.port)
             rp.listening_until = 0.0  # not trusted again until its next heartbeat
         return result
+
+    def cancel_search(self, request_id: str) -> str:
+        """Call off an accepted search whose images are not open yet. Returns the cancel_ack status,
+        or "no_listener" when no workstation answered (an older one does not know the message)."""
+        for rp in self._listening():
+            try:
+                reply = rp.channel.request(
+                    {"mammo_serial": 1, "type": "search_cancel", "id": request_id},
+                    lambda m: m.get("type") == "cancel_ack" and str(m.get("id") or "") == request_id,
+                    self._search_ack_timeout_s,
+                )
+            except Exception:
+                reply = None
+            if reply is not None:
+                return str(reply.get("status") or "unknown")
+        return "no_listener"

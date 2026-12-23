@@ -39,8 +39,8 @@ class Link:
         self.port = ""
         self.closed = False
 
-    def start_listening(self, handle, port_setting="auto") -> None:
-        self.handle, self.port = handle, port_setting
+    def start_listening(self, handle, port_setting="auto", cancel=None) -> None:
+        self.handle, self.port, self.cancel = handle, port_setting, cancel
 
     def stop_listening(self) -> None:
         self.handle = None
@@ -127,6 +127,7 @@ def test_enable_listens_on_com_and_saves_the_choice(rig) -> None:
     r.auto.set_enabled(True)
     assert r.config["auto_retrieval"] is True
     assert r.link.handle == r.auto.receiver.submit and r.link.port == "COM7"
+    assert r.link.cancel == r.auto.receiver.cancel
     r.auto.set_enabled(False)
     assert r.config["auto_retrieval"] is False and r.link.handle is None and not r.auto.receiver.enabled
 

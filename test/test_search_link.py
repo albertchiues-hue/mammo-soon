@@ -320,6 +320,44 @@ def test_interrupted_search_stays_cancelled_when_receiving_is_on_again(interrupt
     assert seen == [False, True, False]
 
 
+def test_cancel_stops_the_running_or_waiting_search_and_a_late_copy() -> None:
+    bench, seen = Bench(), []
+    first, second, third = (new_request(a) for a in "123")
+
+    def during(superseded) -> None:
+        if len(bench.ran) == 1:
+            assert bench.receiver.cancel(first.request_id) == "cancelled"
+            seen.append(superseded())
+            assert bench.receiver.submit(encode_request(second)) == "accepted"
+            assert bench.receiver.cancel(second.request_id) == "cancelled"
+
+    bench.during = during
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+    assert seen == [True] and [r.accession for r in bench.ran] == ["1"]
+    # Never arrived by COM; its copy is still on the clipboard
+    assert bench.receiver.cancel(third.request_id) == "unknown"
+    bench.clip.put(encode_request(third))
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs
+
+
+def test_cancel_after_the_search_is_too_late_and_leaves_other_searches_alone() -> None:
+    bench, seen = Bench(), []
+    first, second = new_request("1"), new_request("2")
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+
+    def during(superseded) -> None:
+        assert bench.receiver.cancel(first.request_id) == "finished"
+        seen.append(superseded())
+
+    bench.during = during
+    bench.receiver.submit(encode_request(second))
+    bench.work()
+    assert seen == [False]
+
+
 def test_unsafe_outcome_stops_receiving() -> None:
     bench = Bench()
     bench.outcome = SearchOutcome("failed", "wrong images", double_clicked=True, safe_to_continue=False)
@@ -408,6 +446,19 @@ def test_search_is_accepted_over_com_and_the_ack_is_the_receivers_answer(cable) 
     assert [r.status for r in results] == ["accepted", "duplicate", "paused", "busy", "disabled", "invalid"]
     assert [r.ok for r in results] == [True, True, False, False, False, False]
     assert got == [packet] * 6
+
+
+def test_cancel_over_com_and_to_a_workstation_that_does_not_know_it(cable) -> None:
+    asked = []
+    cable.left.start_listening(lambda _packet: "accepted", "auto", lambda rid: asked.append(rid) or "cancelled")
+    assert wait_for(cable.right.listening_ports)
+    assert cable.right.cancel_search("a" * 32) == "cancelled" and asked == ["a" * 32]
+    cable.left._answer_cancel = lambda *_a: None  # an older version ignores the message
+    assert cable.right.cancel_search("b" * 32) == "no_listener"
+    assert cable.right.send_search(encode_request(new_request())).ok  # and still counts as listening
+    cable.left.stop_listening()
+    assert wait_for(lambda: not cable.right.listening_ports())
+    assert cable.right.cancel_search("c" * 32) == "no_listener"
 
 
 def test_no_listener_is_known_without_waiting(cable) -> None:

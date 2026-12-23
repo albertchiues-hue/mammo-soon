@@ -4,6 +4,9 @@ COM is tried first and leaves the clipboard alone. If no workstation listens the
 not answer "accepted", the same request (same id) goes through the shared clipboard, as
 tools/RisSearchSender.ps1 did. The workstation ignores an id it already has, so a lost COM
 reply does not search twice.
+
+A request is only sent while RIS shows its order. Text on the clipboard is not a receipt: nobody
+answers there, so the status then says that the workstation has not confirmed anything.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
-from app.ris_orders import OrderWatcher, RisOrder, confirm_row
+from app.ris_orders import OrderWatcher, RisOrder, confirm_row, nothing_open
 from bridge import mammo_ris_inject
 from workstation import clipboard_win
 from workstation.search_packet import SearchRequest, encode_request
@@ -61,6 +64,7 @@ class ImageRequester:
         consumed: Callable[[int], bool | None],
         clipboard: Clipboard | None = None,
         *,
+        cancel_com: Callable[[str], str] = lambda _request_id: "no_listener",
         give_up_s: float = 15.0,
         clear_after_s: float = 30.0,
         settle_s: float = 2.0,
@@ -68,12 +72,15 @@ class ImageRequester:
     ) -> None:
         self._send_com = send_com
         self._consumed = consumed
+        self._cancel_com = cancel_com
         self._clipboard = clipboard if clipboard is not None else WindowsClipboard()
         self._give_up_s = give_up_s
         self._clear_after_s = clear_after_s
         self._settle_s = settle_s
         self._retry_s = retry_s
         self._request: SearchRequest | None = None
+        self._order: RisOrder | None = None  # what the pending request is for
+        self._sent_id = ""  # the last request handed over, until RIS leaves that order
         self._deadline: float | None = None
         self._next_try = 0.0
         self._own: tuple[str, int, float] | None = None  # our clipboard text, its sequence, when to clear
@@ -83,37 +90,75 @@ class ImageRequester:
     def pending(self) -> bool:
         return self._request is not None
 
+    @property
+    def pending_key(self) -> tuple[str, str] | None:
+        return self._order.key if self._order is not None else None
+
+    def is_for(self, order: RisOrder) -> bool:
+        """Is the pending request for `order`? RIS may have been restarted or completed the name."""
+        mine = self._order
+        return mine is not None and (mine.key, mine.study_date) == (order.key, order.study_date)
+
     def request(self, order: RisOrder) -> None:
         """Start delivering `order`; an older undelivered request is dropped."""
         self._request = SearchRequest.create(order.patient_id, order.accession, order.study_date)
+        self._order = order
         self._deadline = None
         self._next_try = 0.0
 
     def cancel(self) -> bool:
-        """RIS moved on to something without images to open. True when the workstation may not
-        have received the last request: it was still waiting, or still on the clipboard."""
-        undelivered = self._request is not None or self._own is not None
-        self._request = None
+        """RIS moved on to something without images to open, or requests were switched off. A search
+        that has not opened the images yet is called off.
+
+        True when the last request is known not to have led to a search: it was still waiting here,
+        or the workstation says so. Text left on the clipboard proves nothing either way; that
+        order is not sent again by itself.
+        """
+        undelivered = self._request is not None
+        sent_id, self._sent_id = self._sent_id, ""
+        self._request = self._order = None
         self.clear_own()
+        if sent_id and self._cancel_com(sent_id) in ("cancelled", "unknown"):
+            undelivered = True
         return undelivered
 
-    def step(self, now: float) -> Delivery | None:
-        """Deliver or retry what is pending and take back an old clipboard text. None: nothing to say."""
+    def step(
+        self, now: float, *, on_screen: bool = True, stopped: Callable[[], bool] = lambda: False
+    ) -> Delivery | None:
+        """Deliver or retry what is pending and take back an old clipboard text. None: nothing to say.
+
+        Nothing is sent unless RIS shows the order right now (`on_screen`), or once `stopped()`.
+        """
         if self._own is not None and now >= self._own[2]:
             self.clear_own()
         request = self._request
-        if request is None or now < self._next_try:
+        if request is None or now < self._next_try or stopped():
             return None
         if self._deadline is None:
             self._deadline = now + self._give_up_s
+        if not on_screen:
+            if now < self._deadline:
+                return None
+            self._request = self._order = None
+            return Delivery("failed", "無法確認 RIS 仍是同一筆檢單")
         # Same id on every attempt and both routes, stamped with the current time
         packet = encode_request(request)
         com = self._send_com(packet)
-        delivery = Delivery("com") if com.ok else self._by_clipboard(packet, now, com.status)
+        if com.ok:
+            delivery = Delivery("com")
+            self.clear_own()  # an earlier order that nobody has read
+        elif stopped():
+            return None
+        elif com.status == "stale":
+            # Only after the clock was set back; the next attempt is stamped later
+            delivery = Delivery("waiting", "左機已收到較新的叫片")
+        else:
+            delivery = self._by_clipboard(packet, now, com.status)
         if delivery.sent:
-            self._request = None
+            self._request = self._order = None
+            self._sent_id = request.request_id
         elif now >= self._deadline:
-            self._request = None
+            self._request = self._order = None
             return Delivery("failed", delivery.reason)
         else:
             self._next_try = now + self._retry_s
@@ -170,6 +215,7 @@ class ImageRequestService:
         poll_s: float = 0.6,
         busy_poll_s: float = 0.15,
         offline_poll_s: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """`on_status(text, is_problem)` is called on the service thread, without patient data."""
         self._requester = requester
@@ -180,6 +226,7 @@ class ImageRequestService:
         self._poll_s = poll_s
         self._busy_poll_s = busy_poll_s
         self._offline_poll_s = offline_poll_s
+        self._clock = clock
         self._watcher = watcher()
         self._again = threading.Event()
         self._stop: threading.Event | None = None
@@ -202,7 +249,7 @@ class ImageRequestService:
             self._thread.start()
 
     def stop(self) -> None:
-        """Only signals the thread, which takes back our clipboard text on its way out."""
+        """Only signals the thread, which sends nothing more and takes back what it can."""
         stop, self._stop = self._stop, None
         if stop is not None:
             stop.set()
@@ -223,21 +270,25 @@ class ImageRequestService:
             wait = 0.0
             while not stop.wait(wait):
                 try:
-                    wait = self.poll(time.monotonic())
+                    wait = self.poll(stop.is_set)
                 except Exception as exc:
                     self._say(f"自動換片暫停（{type(exc).__name__}）", True)
                     wait = self._offline_poll_s
             self._requester.cancel()
 
-    def poll(self, now: float) -> float:
+    def poll(self, stopped: Callable[[], bool] = lambda: False) -> float:
         """One round; returns how long to wait before the next."""
         watcher, requester = self._watcher, self._requester
-        order, online = self._read()
+        asked = self._clock()
+        order, online, known = self._read()
+        now = self._clock()
+        if stopped():
+            return 0.0  # switched off while RIS was answering
         again = self._again.is_set()
         if again:
             watcher.send_again()
         before = watcher.current
-        ready = watcher.observe(order, now)
+        ready = watcher.observe(order, asked, now, known=known)
         current = watcher.current
         settled = current is not None and order == current
         if ready is not None:
@@ -248,8 +299,11 @@ class ImageRequestService:
             if requester.cancel():
                 watcher.not_delivered()
             self._say("目前檢單不是乳攝，未換片", False)
+        elif settled and requester.pending_key == current.key and not requester.is_for(current):
+            requester.request(current)  # RIS corrected the examination date meanwhile
 
-        delivery = requester.step(now)
+        on_screen = settled and requester.is_for(current)
+        delivery = requester.step(now, on_screen=on_screen, stopped=stopped)
         if delivery is not None:
             self._report(delivery)
             if delivery.status == "failed":
@@ -262,21 +316,23 @@ class ImageRequestService:
             return self._busy_poll_s
         return self._poll_s if online else self._offline_poll_s
 
-    def _read(self) -> tuple[RisOrder | None, bool]:
+    def _read(self) -> tuple[RisOrder | None, bool, bool]:
+        """The order, whether RIS answered, and whether "no order" is certain."""
         try:
             session = self._read_session()
             row = self._read_row()
             if not session or self._read_session() != session:
-                return None, True
-            return confirm_row(row, session), True
+                return None, True, False
+            order = confirm_row(row, session)
+            return order, True, order is not None or nothing_open(row)
         except Exception:
-            return None, False
+            return None, False, False
 
     def _report(self, delivery: Delivery) -> None:
         if delivery.status == "com":
-            self._say("已透過序列線通知左機換片", False)
+            self._say("左機已接受叫片（序列線）", False)
         elif delivery.status == "clipboard":
-            self._say("已透過剪貼簿通知左機換片", False)
+            self._say("叫片已放上剪貼簿，左機尚未確認", False)
         elif delivery.status == "failed":
             self._say(f"未能通知左機換片：{delivery.reason}", True)
         else:

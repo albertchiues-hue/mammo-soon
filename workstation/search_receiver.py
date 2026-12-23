@@ -70,7 +70,7 @@ class SearchReceiver:
         self._waiting: SearchRequest | None = None
         self._cancelled = threading.Event()  # of the running search; every search has its own
         self._newest_ticks = 0
-        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._seen: OrderedDict[str, bool] = OrderedDict()  # was it, or will it be, searched?
         self._last_bad = ""
         self._clip_seq = 0
 
@@ -126,6 +126,22 @@ class SearchReceiver:
         """A request from COM. Never blocks; returns the search_ack status."""
         return self._take(packet)
 
+    def cancel(self, request_id: str) -> str:
+        """RIS left this order without a new one to open. Never blocks; returns the cancel_ack status:
+        "cancelled", "finished" (too late) or "unknown" (it never led to a search)."""
+        with self._lock:
+            searched = self._seen.get(request_id, False)
+            if self._waiting is not None and self._waiting.request_id == request_id:
+                self._waiting = None
+            elif self._running is not None and self._running.request_id == request_id:
+                self._cancelled.set()
+            else:
+                if not searched:
+                    self._remember(request_id, False)  # a late copy from the clipboard is not wanted
+                return "finished" if searched else "unknown"
+            self._remember(request_id, False)
+            return "cancelled"
+
     def poll_clipboard(self) -> None:
         """Call regularly from one thread while enabled."""
         if not self._enabled or self._paused or self._blocked:
@@ -168,7 +184,7 @@ class SearchReceiver:
                 return "paused"
             if self._blocked:
                 return "busy"
-            self._remember(request.request_id)
+            self._remember(request.request_id, True)
             if self._running is not None:
                 self._waiting = request
                 self._cancelled.set()
@@ -182,8 +198,8 @@ class SearchReceiver:
         self._running, self._cancelled = request, threading.Event()
         return self._cancelled
 
-    def _remember(self, rid: str) -> None:
-        self._seen[rid] = None
+    def _remember(self, rid: str, searched: bool) -> None:
+        self._seen[rid] = searched
         self._seen.move_to_end(rid)
         while len(self._seen) > _REMEMBERED_IDS:
             self._seen.popitem(last=False)
@@ -197,8 +213,8 @@ class SearchReceiver:
             rid = ""
         with self._lock:
             self._clip_seq = sequence
-            if rid:
-                self._remember(rid)
+            if rid and rid not in self._seen:
+                self._remember(rid, False)
 
     # --- worker ---
     def _work(self, request: SearchRequest, cancelled: threading.Event) -> None:

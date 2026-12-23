@@ -145,7 +145,9 @@ class AutoRetrieval(QObject):
         """COM is used unless reports are set to clipboard only; the clipboard is always watched."""
         cfg = self._config()
         if self.receiver.enabled and str(cfg.get("transport")) != "clipboard":
-            self._link.start_listening(self.receiver.submit, str(cfg.get("serial_port") or "auto"))
+            self._link.start_listening(
+                self.receiver.submit, str(cfg.get("serial_port") or "auto"), self.receiver.cancel
+            )
         else:
             self._link.stop_listening()
 
