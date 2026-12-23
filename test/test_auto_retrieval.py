@@ -15,8 +15,9 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from workstation import search_calibration, ui_search_calibrate
 from workstation.auto_retrieval import AutoRetrieval
-from workstation.config import DEFAULT_CONFIG, load_config
+from workstation.config import DEFAULT_CONFIG, load_config, save_config
 from workstation.local_search import SearchOutcome
+from workstation.open_guard import OpenGuard
 from workstation.search_calibration import Rect
 from workstation.search_packet import SearchRequest, encode_request
 from workstation.search_receiver import SearchReceiver
@@ -50,8 +51,9 @@ class Link:
 
 
 class Rig:
-    def __init__(self, cal, **config) -> None:
+    def __init__(self, cal, folder, **config) -> None:
         self.config = {**DEFAULT_CONFIG, "auto_open_images": True, **config}
+        self.guard = OpenGuard(lambda: folder / "guard" / "unverified.txt")
         self.link, self.desk = Link(), FakeSecurView()
         self.balloons: list[tuple[str, bool]] = []
         self.popup_open = self.settings_open = self.staged = False
@@ -70,6 +72,7 @@ class Rig:
             receiver=lambda run, notify: SearchReceiver(
                 run, notify, read_clipboard=lambda: self.clip[0], read_sequence=lambda: self.clip[1]
             ),
+            guard=self.guard,
         )
 
     def settle(self, app) -> None:
@@ -88,11 +91,11 @@ def packet(pid: str = "0012345") -> str:
 
 
 @pytest.fixture
-def rig(qapp):
+def rig(qapp, tmp_path):
     made = []
 
     def make(cal=calibration(), **config) -> Rig:
-        made.append(Rig(cal, **config))
+        made.append(Rig(cal, tmp_path, **config))
         return made[-1]
 
     # A collection that starts on the searching thread would destroy Qt objects left over from
@@ -243,6 +246,106 @@ def test_wrong_images_stop_receiving_with_an_alert(rig, qapp) -> None:
     assert r.auto.receiver.enabled and r.config["auto_retrieval"] is True
 
 
+def test_unsafe_stop_survives_a_restart_when_the_settings_cannot_be_saved(rig, qapp, tmp_path) -> None:
+    path = tmp_path / "config.json"
+    save_config({**DEFAULT_CONFIG, "auto_retrieval": True, "auto_open_images": True}, path)
+    r = rig(auto_retrieval=True)
+
+    def disk_full(changes) -> bool:
+        r.config.update(changes)
+        return False  # what WorkstationApp._save_config_keys answers after an OSError
+
+    r.auto._save = disk_full
+    r.desk.viewed = ("0012346", "2026-12-17")
+    r.auto.restore()
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.auto.receiver.enabled and r.guard.armed
+
+    saved = load_config(path)
+    assert saved["auto_retrieval"] is True and saved["auto_open_images"] is True  # the file still says on
+    again = rig(**{key: saved[key] for key in ("auto_retrieval", "auto_open_images")})
+    again.auto.restore()
+    assert not again.auto.receiver.enabled and again.link.handle is None and not again.auto._act_enable.isChecked()
+    assert again.balloons and again.balloons[0][1] and "SecurView" in again.balloons[0][0]
+    again.auto.set_enabled(True)  # someone has looked
+    assert again.auto.receiver.enabled and not again.guard.armed
+
+
+def test_program_ended_during_a_search_is_not_started_again_by_itself(rig, qapp) -> None:
+    r = rig(auto_retrieval=True)
+    armed = []
+    r.desk.after(0.9, lambda: armed.append(r.guard.armed))
+    r.auto.restore()
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert armed == [True] and len(r.desk.row_clicks) == 2 and not r.guard.armed  # finished: nothing left behind
+    r.guard.arm()  # as after a crash or a power cut
+    again = rig(auto_retrieval=True)
+    again.auto.restore()
+    assert not again.auto.receiver.enabled and again.config["auto_retrieval"] is False
+
+
+def test_nothing_is_searched_or_opened_when_the_safety_record_cannot_be_written(rig, qapp, tmp_path) -> None:
+    r = rig()
+    (tmp_path / "guard").write_text("a file where the folder should be")
+    r.auto.set_enabled(True)
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.desk.keys and not r.desk.clicks and "安全紀錄" in r.status
+    assert r.auto.receiver.enabled and r.balloons and r.balloons[0][1]
+
+
+@pytest.mark.parametrize("key", ["auto_retrieval", "auto_open_images"])
+def test_switching_off_stays_off_when_it_cannot_be_saved(rig, qapp, key) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+    r.auto._save = lambda changes: r.config.update(changes) or False
+    r.link.handle(packet())  # a search that ends safely afterwards must not lift it
+    (r.auto.set_enabled if key == "auto_retrieval" else r.auto._set_open)(False)
+    deadline = time.monotonic() + 10
+    while r.auto.receiver.searching and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert r.guard.armed
+    again = rig(auto_retrieval=True)
+    again.auto.restore()
+    assert not again.auto.receiver.enabled
+    # The file still says "open"; receiving again must not bring that back by itself
+    assert again.config["auto_open_images"] is False and not again.auto._act_open.isChecked()
+
+
+def test_unticking_open_images_reaches_the_running_search(rig, qapp) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+    r.desk.after(0.9, lambda: r.auto._set_open(False))  # typed and searched, not opened yet
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.desk.row_clicks and r.config["auto_open_images"] is False
+    assert r.auto.receiver.enabled and "相符" in r.status  # goes on, only without opening
+    r.link.handle(packet())
+    r.auto._set_status("搜尋中…")
+    r.settle(qapp)
+    assert not r.desk.row_clicks
+
+
+def test_leaving_the_order_while_the_images_are_being_checked_is_too_late(rig, qapp) -> None:
+    r, request, answers = rig(), SearchRequest.create("0012345", "123456789001", "2026-12-17"), []
+    r.auto.set_enabled(True)
+    click = r.desk.click
+
+    def after_the_second_click() -> None:
+        click()
+        if len(r.desk.row_clicks) == 2:
+            r.desk.after(0.2, lambda: answers.append(r.link.cancel(request.request_id)))
+
+    r.desk.click = after_the_second_click
+    r.link.handle(encode_request(request))
+    r.settle(qapp)
+    assert answers == ["opening"] and "影像病歷號與攝影日期相符" in r.status
+    assert r.link.cancel(request.request_id) == "finished"
+
+
 def test_every_search_frees_its_screen_grabber(rig, qapp) -> None:
     from types import SimpleNamespace
 
@@ -335,6 +438,13 @@ def test_application_shares_one_com_link_and_keeps_tray_settings(qapp, monkeypat
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert app.config["auto_open_images"] is True and app.config["hotkey"] == "F4"
         assert saved["auto_open_images"] is True and saved["hotkey"] == "F4"
+
+        def full_disk(_config) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(ws_main, "save_config", full_disk)
+        assert app._save_config_keys({"auto_open_images": False}) is False
+        assert app.config["auto_open_images"] is False  # in effect at once all the same
     finally:
         if app._calibrate_dlg is not None:
             app._calibrate_dlg.close()

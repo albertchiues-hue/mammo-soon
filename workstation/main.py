@@ -381,12 +381,14 @@ class WorkstationApp:
         icon = QSystemTrayIcon.MessageIcon.Warning if warning else QSystemTrayIcon.MessageIcon.Information
         self._tray.showMessage("PACS 自動換病例號", text, icon, 4000)
 
-    def _save_config_keys(self, changes: dict[str, Any]) -> None:
+    def _save_config_keys(self, changes: dict[str, Any]) -> bool:
         self.config = {**self.config, **changes}
         try:
             save_config(self.config)
         except OSError:
-            self._show_notification("設定無法存檔，重新啟動後會恢復原設定。", True)
+            self._show_notification("設定無法存檔，重新啟動後請再確認自動換片設定。", True)
+            return False
+        return True
 
     def _on_config_saved(self, new_cfg: dict[str, Any]) -> None:
         from workstation.auto_retrieval import CONFIG_KEYS

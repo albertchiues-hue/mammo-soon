@@ -9,9 +9,10 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMenu, QMessageBox
 
 from workstation.local_search import LineReader, LocalSearch, SearchOutcome, rapidocr_line_reader
+from workstation.open_guard import OpenGuard
 from workstation.search_calibration import Calibration, load_calibration
 from workstation.search_packet import SearchRequest
-from workstation.search_receiver import ReceiverEvent, SearchReceiver
+from workstation.search_receiver import ReceiverEvent, SearchControl, SearchReceiver
 from workstation.serial_link import WorkstationComLink
 from workstation.win_desktop import Desktop, WindowsDesktop
 
@@ -27,7 +28,7 @@ class AutoRetrieval(QObject):
         self,
         *,
         config: Callable[[], dict[str, Any]],
-        save: Callable[[dict[str, Any]], None],
+        save: Callable[[dict[str, Any]], bool | None],
         link: WorkstationComLink,
         busy: Callable[[], bool],
         settings_open: Callable[[], bool],
@@ -37,9 +38,11 @@ class AutoRetrieval(QObject):
         make_reader: Callable[[], LineReader] = rapidocr_line_reader,
         load: Callable[[], Calibration | None] = load_calibration,
         receiver: Callable[..., SearchReceiver] = SearchReceiver,
+        guard: OpenGuard | None = None,
         parent: QObject | None = None,
     ) -> None:
-        """`busy` is true while the report window is open, `unsent` while findings are staged in it,
+        """`save` takes effect at once and returns False when it could not be written to the disk.
+        `busy` is true while the report window is open, `unsent` while findings are staged in it,
         also when it is closed: the next patient must not be opened under the last one's findings.
         `notify(text, is_warning)` shows a tray notification, which Windows may keep, so it is only
         given text without patient data."""
@@ -55,6 +58,7 @@ class AutoRetrieval(QObject):
         self._make_desktop = make_desktop
         self._make_reader = make_reader
         self._load = load
+        self._guard = guard if guard is not None else OpenGuard()
         self._calibration: Calibration | None = None
         self._desktop: Desktop | None = None
         self._read_line: LineReader | None = None
@@ -86,19 +90,39 @@ class AutoRetrieval(QObject):
 
     # --- on and off ---
     def restore(self) -> None:
-        """At start-up: receive again if it was on when the program was last closed."""
-        if self._config().get("auto_retrieval", False) is True:
-            self._start()
+        """At start-up: receive again if it was on when the program was last closed, unless the
+        last search was not finished safely."""
+        if self._config().get("auto_retrieval", False) is not True:
+            return
+        if self._guard.armed:
+            # Opening too: it may have been switched off without being saved. Back to search only
+            self._save({"auto_retrieval": False, "auto_open_images": False})
+            self._act_open.setChecked(False)
+            self._stop("已停止：上次未完成核對")
+            self._notify("上次自動換片未正常結束，接收與自動開片已關閉。請確認 SecurView 目前的病人，再重新勾選。", True)
+            return
+        self._start()
 
     def set_enabled(self, on: bool) -> None:
-        self._save({"auto_retrieval": bool(on)})
         if on:
+            self._guard.release()
+            self._save({"auto_retrieval": True})
             self._start()
         else:
             self._stop("未啟用")
+            self._save_off("auto_retrieval")
+
+    def _save_off(self, key: str) -> None:
+        """Switched off stays off after a restart, also when the settings cannot be written."""
+        if self._save({key: False}) is False:
+            self._guard.hold()
 
     def _set_open(self, on: bool) -> None:
-        self._save({"auto_open_images": bool(on)})
+        # A running search asks _opens_images() again before each click, so this reaches it too
+        if on:
+            self._save({"auto_open_images": True})
+        else:
+            self._save_off("auto_open_images")
         if self.receiver.enabled and not self._ready():
             self._stop(self._act_status.text())
 
@@ -179,8 +203,16 @@ class AutoRetrieval(QObject):
         if held:
             self._notify("暫存病灶尚未傳送，自動換片暫停。請傳送或清空暫存病灶。", True)
 
-    def _search(self, request: SearchRequest, superseded: Callable[[], bool]) -> SearchOutcome:
+    def _search(self, request: SearchRequest, control: SearchControl) -> SearchOutcome:
         """On the receiver's worker thread."""
+        if not self._guard.arm():
+            return SearchOutcome("failed", "無法寫入安全紀錄，未搜尋也未開片。請確認磁碟空間與資料夾權限。")
+        outcome = self._search_guarded(request, control)
+        if outcome.safe_to_continue:
+            self._guard.disarm()
+        return outcome
+
+    def _search_guarded(self, request: SearchRequest, control: SearchControl) -> SearchOutcome:
         assert self._calibration is not None and self._desktop is not None
         if self._read_line is None:
             self._read_line = self._make_reader()
@@ -190,7 +222,9 @@ class AutoRetrieval(QObject):
                 self._calibration,
                 request,
                 open_images=self._opens_images(),
-                superseded=superseded,
+                superseded=control,
+                may_open=self._opens_images,
+                begin_opening=control.begin_opening,
             )
         finally:
             try:
@@ -210,8 +244,9 @@ class AutoRetrieval(QObject):
     def _finished(self, outcome: SearchOutcome) -> None:
         if not outcome.safe_to_continue:
             self._stop("已停止：" + outcome.summary)
-            # Restarting the program must not start it again before someone has looked
-            self._save({"auto_retrieval": False})
+            # Restarting the program must not start it again before someone has looked. If this
+            # cannot be saved, the guard file written before the search still says so
+            self._save_off("auto_retrieval")
             self._show_alert(outcome)
             return
         if not self.receiver.enabled:
