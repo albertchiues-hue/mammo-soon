@@ -17,7 +17,7 @@ class ComparisonLoader(QObject):
     def __init__(self, parent, apply, lookup=None):
         super().__init__(parent)
         self.apply = apply
-        self.lookup = lookup or (lambda *ids: prior_comparison.lookup(*ids))
+        self.lookup = lookup or prior_comparison.lookup
         self.generation = 0
         self.expected = ""
         self.exam = ""  # the exam day the current load asked for
@@ -28,8 +28,9 @@ class ComparisonLoader(QObject):
         self.expected = ""
         self.exam = ""
 
-    def load(self, pid, acc, exam, image=""):
-        """`acc` as shown on the RIS screen; `image` only when the RIS row gave its PACS form."""
+    def load(self, pid, acc, exam, image="", screen=False):
+        """`acc` is this order's; `image` only when the RIS row gave its PACS form. `screen` when
+        RIS shows `acc` itself, so that it cannot be another order's PACS form as well."""
         self.cancel()
         generation = self.generation
         try:
@@ -40,7 +41,7 @@ class ComparisonLoader(QObject):
             self.expected = expected = ""
 
         def read():
-            result = self.lookup(pid, acc, exam, *([image] if image else []))
+            result = self.lookup(pid, acc, exam, *([image] if image else []), **({"screen": True} if screen else {}))
             try:
                 self.finished.emit(generation, expected, result)
             except RuntimeError:  # Window closed while the share was offline.

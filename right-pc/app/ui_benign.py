@@ -192,6 +192,13 @@ class ScreeningDialog(BenignDialog):
         )
         return reply == QMessageBox.StandardButton.Yes
 
+    def _mark_reading(self, result, used):
+        """Record the case under the draft version that is really in the report, 0 for none."""
+        if result.ready and result.case_key and self.exam_date:
+            revision = used[1] if used and used[0] == result.case_key else 0
+            self.current_prior_case = (result.case_key, self.exam_date, revision)
+            self._handoff_recorder.mark(*self.current_prior_case, "reading")
+
     def apply_prior(self, result):
         self.preview.setPlaceholderText("請確認本次攝影側別及良性發現。")
         self.edit_prior.setEnabled(True)
@@ -203,13 +210,11 @@ class ScreeningDialog(BenignDialog):
         else:
             self.prior_reference.setText("")
             self.prior_reference.hide()
-        if result.ready and result.case_key and self.exam_date:
-            self.current_prior_case = (result.case_key, self.exam_date, result.draft_revision)
-            self._handoff_recorder.mark(*self.current_prior_case, "reading")
         # Applying the draft replaces only the comparison paragraph; benign phrases and the
         # extra line are kept. Ask only when the physician already edited the comparison,
         # otherwise a declined first prompt would leave no preview and block sending.
         action = prior_comparison.decide(self.applied_prior, result, doctor_text=self.comparison_edited)
+        self._mark_reading(result, result.token if action == "apply" else self.applied_prior)
         if action == "skip":
             self.prior_status.setText("　".join(filter(None, [result.message, ref_line])))
             return
@@ -224,6 +229,7 @@ class ScreeningDialog(BenignDialog):
         self.comparison_state = result.state
         self.comparison_rows = tuple(result.rows)
         self.applied_prior = result.token
+        self._mark_reading(result, result.token)
         self.refresh_preview()
 
     def edit_comparison(self):

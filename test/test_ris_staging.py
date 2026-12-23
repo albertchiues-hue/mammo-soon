@@ -528,8 +528,15 @@ def test_physician_claim_that_cannot_be_checked_asks(env, monkeypatch):
     publish(env)
     monkeypatch.setattr(sync, "configured_folder", lambda: env / "gone")
     assert "無法讀取" in _doctor(env)
+    # N06: a missing folder or a case that cannot be named is no proof that nothing is running.
     monkeypatch.setattr(sync, "configured_folder", lambda: None)
-    assert _doctor(env) == ""
+    assert "未設定共用資料夾" in _doctor(env)
+    monkeypatch.setattr(sync, "configured_folder", lambda: env)
+    handoff_role.set_role("doctor")
+    for ids in (("", ""), ("", TARGET.exam), (TARGET.case.key, ""), (TARGET.case.key, "19-12"), (None, None)):
+        assert handoff_progress.claim(*ids) == handoff_progress.UNIDENTIFIED
+    handoff_role.set_role("assistant")
+    assert handoff_progress.claim("", "") == ""
     assert handoff_progress.claim(TARGET.case.key, TARGET.exam) == ""  # not a physician PC
     assert store.latest(env, "read", TARGET.case) is None
 
@@ -1000,11 +1007,14 @@ def test_formal_report_replaces_the_staged_draft_completely(result, order, side,
 
 
 @pytest.mark.parametrize("density", list(DENSITIES_2025))
-def test_every_v2025_density_line_is_replaced(density):
+def test_every_v2025_density_line_is_recognised(density):
     formal = screening_report("B", "", FORMAL_COMPARISON, order_name=ORDER)
     for side in "BRL":
         staged = f"{density_line(side, density)}\n{MARKERS}"
-        assert ris.replace_mammo_boilerplate(staged, formal)[0] == formal
+        # N05: the assistant only ever stages C. Another one was chosen by a person in RIS.
+        merged, status = ris.replace_mammo_boilerplate(staged, formal)[:2]
+        assert (merged, status) == ((formal, "replaced_boilerplate") if density == "C" else (None, "STAGED_TEXT_EDITED"))
+        assert ris.replace_from_line1(staged, formal) == formal
     # Words a person added are never dropped, but two density lines are never written silently either.
     note = density_line("B", density)[:-1] + "; implant."
     assert ris.replace_mammo_boilerplate(f"{note}\n{MARKERS}", formal)[:2] == (None, "STAGED_TEXT_EDITED")
@@ -1026,7 +1036,6 @@ def _staged(comparison="> Comparison with previous study: No 第一次篩檢", o
     _staged(), _staged("> Comparison with previous study: No 無法取得舊片"), _staged(order="自費"), _staged(order="Mammography"),
     _staged(pipeline.stage_comparison(FOUND), side="L"),
     _staged("> Comparison with previous study: Yes:\n>    2023/03/01 : 外院片\n>    2021/02/03", side="R"),
-    _staged().replace(density_line("B"), density_line("B", "d")),
     _staged().replace("\n", "  \r\n"),
 ])
 def test_untouched_staged_draft_is_replaced_completely(staged, formal):
@@ -1078,7 +1087,7 @@ def test_density_typed_as_v2025_without_an_opening_stays_single(density):
     assert ris.replace_mammo_boilerplate(native, formal)[0] == "Clinical history: synthetic\n" + formal
 
 
-def test_edited_staged_draft_is_a_choice_and_nothing_is_written(monkeypatch):
+def test_edited_staged_draft_is_a_choice_and_nothing_is_written(monkeypatch, endpoint):
     staged = "Clinical history: synthetic\n" + _staged()
     commands = []
 

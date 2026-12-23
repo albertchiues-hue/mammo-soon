@@ -456,6 +456,7 @@ class RightPcMainWindow(QWidget):
         self._applied_prior = None
         self._server_report_loaded = False
         self._current_prior_case: tuple[str, str, int] | None = None
+        self._claimed_case: tuple[str, str, int] | None = None  # what the last RIS write was for
         self._handoff_recorder = handoff_progress.Recorder()
         self._imaged_side = ""
         self._mastectomy = ()
@@ -1136,24 +1137,31 @@ class RightPcMainWindow(QWidget):
             self._comparison = dlg.block()
             self._apply_comparison_to_editor()
 
+    def _mark_reading(self, result, used) -> None:
+        """Record the case under the draft version that is really in the report, 0 for none."""
+        if not result.ready or not result.case_key:
+            return
+        # Progress belongs to the exam day the draft was looked up and published under
+        # (RIS), not whatever date the field shows now.
+        exam_day = self._prior_loader.exam.strip() or self._exam_date_field.text().strip()
+        if exam_day:
+            revision = used[1] if used and used[0] == result.case_key else 0
+            self._current_prior_case = (result.case_key, exam_day, revision)
+            self._handoff_recorder.mark(*self._current_prior_case, "reading")
+
     def _apply_prior(self, result):
         self._prior_loading = False
         self._edit_prior_btn.setEnabled(True)
         # Screen-only reference (OP site, surgery, mass, note); never mixed into formal output.
         ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
-        if result.ready and result.case_key:
-            # Progress belongs to the exam day the draft was looked up and published under
-            # (RIS), not whatever date the field shows now.
-            exam_day = self._prior_loader.exam.strip() or self._exam_date_field.text().strip()
-            if exam_day:
-                self._current_prior_case = (result.case_key, exam_day, result.draft_revision)
-                self._handoff_recorder.mark(*self._current_prior_case, "reading")
         action = prior_comparison.decide(
             self._applied_prior,
             result,
             doctor_text=self._report_manual_override,
             server_report=self._server_report_loaded,
         )
+        # Before a question may stay open: the physician has the case, with the version in use so far.
+        self._mark_reading(result, result.token if action == "apply" else self._applied_prior)
         if action == "skip":
             self._prior_note.setText("　".join(filter(None, [result.message, ref_line])))
             self._prior_note.show()
@@ -1168,6 +1176,7 @@ class RightPcMainWindow(QWidget):
         self._comparison_state = result.state
         self._comparison_rows = tuple(result.rows)
         self._applied_prior = result.token
+        self._mark_reading(result, result.token)
         self._mastectomy = result.mastectomy
         self._imaged_side = result.imaged_side or self._exam_side.currentData()
         self._exam_side.setCurrentIndex(self._exam_side.findData(self._imaged_side))
@@ -1422,7 +1431,7 @@ class RightPcMainWindow(QWidget):
         self._check_order(demo)
         self._prior_loading = True
         self._prior_loader.load(ris_pid, str(demo.get("orderAccession") or ris_acc), str(demo.get("examDate") or ""),
-                                str(demo.get("imageAccession") or ""))
+                                str(demo.get("imageAccession") or ""), bool(demo.get("screenAccession")))
 
         self._update_ris_gate_ui()
         self._refresh_ris_badge_match()
@@ -1665,12 +1674,23 @@ class RightPcMainWindow(QWidget):
             if cb is not None:
                 cb.setText(text)
 
-    def _claim_ris(self, loader, shown, parent=None) -> bool:
+    def _claim_ris(self, loader, shown, demo, parent=None) -> bool:
         """Freeze the assistant's automatic temp-save before writing; ask when one may be running.
 
-        `shown` is the (case key, exam day, revision) of the published draft on screen, if any.
+        `shown` is the (case key, exam day, revision) of the published draft in use, if any. `demo`
+        is what RIS shows right now: that is the case being written, whatever was loaded before.
         """
-        problem = handoff_progress.claim(*(shown or (loader.expected, loader.exam, 0)))
+        case, screen = handoff_progress.ris_case(demo)
+        self._claimed_case = None
+        if case is None:
+            problem = handoff_progress.claim("", "")
+        else:
+            loaded = [ids for ids in ((loader.expected, loader.exam), shown[:2] if shown else ("", "")) if ids[0]]
+            same = (case.key, case.exam) in loaded
+            self._claimed_case = shown if shown and same else (case.key, case.exam, 0)
+            problem = handoff_progress.claim(case.key, case.exam, self._claimed_case[2], screen=screen)
+            if loaded and not same and handoff_progress.is_physician():
+                problem = handoff_progress.MOVED + problem
         if not problem:
             return True
         buttons = QMessageBox.StandardButton
@@ -1686,8 +1706,9 @@ class RightPcMainWindow(QWidget):
         has_line1 = bool(res_dict.get("hasLine1"))
         existing_len = int(res_dict.get("existingLen") or 0)
         box.setText(
-            (f"RIS 的 Exam 欄（{existing_len} 字）是助理暫存的內容，但已被修改，其中的比較、乳房密度、技術或開頭句"
-             "與本次正式報告重複或不在正式報告內。\n「從第一句往下替換」會保留這些文字，請先核對。\n"
+            (f"RIS 的 Exam 欄（{existing_len} 字）是助理暫存的內容，但已有人在 RIS 修改過，不會自動取代。\n"
+             "請先在 RIS 核對改過的文字。「從第一句往下替換」會移除「No evident mass lesion…」起以下的全部文字，"
+             "以及上方仍符合範本格式的開頭句、技術、比較與密度行；其他文字會保留。\n"
              if res_dict.get("stagedEdited") else
              f"RIS 的 Exam 欄已有 {existing_len} 字內容，且未偵測到完整的預設兩句陰性範本。\n")
             + "請選擇如何寫入本次結構化報告："
@@ -1758,12 +1779,15 @@ class RightPcMainWindow(QWidget):
         ris_msg = ""
         ris_tone = "success"
         inject = self._update_ris_gate_ui() and self._auto_ris_chk.isChecked()
-        if inject and not self._claim_ris(self._prior_loader, self._current_prior_case):
+        if inject and not self._claim_ris(self._prior_loader, self._current_prior_case,
+                                          self._read_ris_demographics()):
             ris_msg = "已取消注入 RIS"
             ris_tone = "warning"
         elif inject:
+            staged = handoff_progress.staged_texts(self._claimed_case)
             inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace",
-                                   expected_accession=pinfo["accessionNumber"] or None)
+                                   expected_accession=pinfo["accessionNumber"] or None,
+                                   **({"staged": staged} if staged else {}))
             if not inj.ok and inj.error in mammo_ris_inject.CHOICE_ERRORS:
                 d = inj.to_dict()
                 next_mode = self._prompt_anchor_not_found(d)
@@ -1792,10 +1816,10 @@ class RightPcMainWindow(QWidget):
             ris_msg = "未勾選自動注入 RIS"
 
         injected = ris_msg == "已注入 RIS Exam 欄"
-        if self._current_prior_case and ((upload_res and upload_res.get("ok")) or injected):
-            self._handoff_recorder.mark(*self._current_prior_case, "sent")
-        elif injected and self._prior_loader.expected:  # claimed above, without a published draft
-            self._handoff_recorder.mark(self._prior_loader.expected, self._prior_loader.exam, 0, "sent")
+        uploaded = bool(upload_res and upload_res.get("ok"))
+        sent = self._claimed_case if injected else self._current_prior_case if uploaded else None
+        if sent:
+            self._handoff_recorder.mark(*sent, "sent")
 
         if not send_odt:
             reason = ("無可疑病灶" if not findings else

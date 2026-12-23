@@ -15,6 +15,9 @@ from bridge import handoff_store as store
 from bridge import prior_sync as sync
 
 UNREADABLE = "無法讀取協作紀錄，不能確認助理端是否正在暫存這張檢單。"
+UNIDENTIFIED = "RIS 目前檢單缺少病歷號、檢單號或攝影日，不能確認助理端是否正在暫存這張檢單。"
+NO_FOLDER = "這台電腦未設定共用資料夾，不能確認助理端是否正在暫存這張檢單。"
+MOVED = "RIS 目前檢單與這份報告載入時的檢單不同。"
 ORDER = {"reading": 0, "sent": 1, "done_ris": 2, "done_manual": 2}
 
 
@@ -32,8 +35,29 @@ def record(case: sync.Case, draft_revision: int, state: str, folder=None) -> sto
     return store.add_progress(folder, case, draft_revision, state, base=known.revision("read", case.key))
 
 
-def _claim(case: sync.Case, draft_revision: int, folder) -> str:
+def is_physician() -> bool:
+    try:
+        return handoff_role.role() == "doctor"
+    except KeyError:  # no LOCALAPPDATA: this PC never chose a role
+        return False
+
+
+def ris_case(demo: dict) -> tuple[sync.Case | None, bool]:
+    """(the case RIS shows in this reading or None, whether its accession is the screen's own)."""
+    try:
+        if not demo.get("ok"):
+            return None, False
+        return sync.Case.identify(str(demo.get("patientId") or ""),
+                                  str(demo.get("orderAccession") or demo.get("accessionNo") or ""),
+                                  str(demo.get("examDate") or "")), bool(demo.get("screenAccession"))
+    except ValueError:
+        return None, False
+
+
+def _claim(case: sync.Case, draft_revision: int, folder, screen: bool) -> str:
     known = store.listing(folder)
+    if screen and case.key in known.links:
+        return store.LINK_CLASH
     case = store.resolve(folder, case, known)
     if not known.revision("read", case.key):  # any record of the physician freezes the case
         try:
@@ -45,24 +69,26 @@ def _claim(case: sync.Case, draft_revision: int, folder) -> str:
     return status.unsettled(store.receipts(folder, case))
 
 
-def claim(case_key: str, exam: str, draft_revision: int = 0, *, timeout: float = 3.0) -> str:
+def claim(case_key: str, exam: str, draft_revision: int = 0, *, screen: bool = False,
+          timeout: float = 3.0) -> str:
     """Freeze the assistant's automatic temp-save right before the physician's report goes into RIS.
 
     `draft_revision` is the draft the physician was shown, 0 for none. "" when nothing can be in
-    progress, else what has to be checked in RIS first. It covers writing through this program;
-    typing in RIS itself is not seen here.
+    progress, else what has to be checked in RIS first; not being able to tell is such a reason
+    too. It covers writing through this program; typing in RIS itself is not seen here.
     """
-    try:
-        if not case_key or handoff_role.role() != "doctor":
-            return ""
-    except KeyError:  # no LOCALAPPDATA: this PC never chose a role
+    if not is_physician():
         return ""
+    try:
+        case = sync.Case(case_key, exam)
+    except (TypeError, ValueError):
+        return UNIDENTIFIED
     answer: list[str] = []
 
     def job():
         try:
             folder = sync.configured_folder()
-            answer.append(_claim(sync.Case(case_key, exam), draft_revision, folder) if folder else "")
+            answer.append(_claim(case, draft_revision, folder, screen) if folder else NO_FOLDER)
         except (OSError, ValueError):
             answer.append(UNREADABLE)
 
@@ -70,6 +96,31 @@ def claim(case_key: str, exam: str, draft_revision: int = 0, *, timeout: float =
     worker.start()
     worker.join(timeout)
     return answer[0] if answer else UNREADABLE
+
+
+def staged_texts(claimed, *, timeout: float = 3.0) -> tuple[str, ...]:
+    """Fingerprints of what this program temp-saved for the case about to be written, if any.
+
+    `claimed` is (case key, exam day, revision) or None. () also when they cannot be read: then only
+    text that nobody can have edited is still replaced without a question.
+    """
+    if not claimed:
+        return ()
+    answer: list[tuple[str, ...]] = []
+
+    def job():
+        try:
+            folder = sync.configured_folder()
+            if folder:
+                case = store.resolve(folder, sync.Case(*claimed[:2]))
+                answer.append(store.staged_texts(folder, case))
+        except (OSError, ValueError, KeyError):
+            pass
+
+    worker = threading.Thread(target=job, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return answer[0] if answer else ()
 
 
 class Recorder:

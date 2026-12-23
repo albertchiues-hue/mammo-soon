@@ -19,6 +19,12 @@ from bridge import mammo_ris_inject, ris_bridge_setup
 from installer import installer as right_pc_installer
 
 
+@pytest.fixture(autouse=True)
+def _one_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests fake the replies; the agent behind them stays the same one."""
+    monkeypatch.setattr(mammo_ris_inject, "read_endpoint", lambda: (4001, "t"))
+
+
 def _make_jar(path: Path, version: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as zf:

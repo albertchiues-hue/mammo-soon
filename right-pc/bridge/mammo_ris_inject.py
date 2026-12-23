@@ -17,8 +17,10 @@ Safety & replacement rules:
     written automatically; the caller gets ANCHOR_NOT_FOUND (with hasLine1 and
     existingLen) so the user can choose replace_from_line1 / replace_all / append.
   * The assistant's temp-saved draft (report_generator.staged_report) is replaced as a
-    whole. If it was edited and a comparison, density, technique or opening of its own
-    would stay above the formal report, the caller gets STAGED_TEXT_EDITED and asks the same.
+    whole while it is what the assistant staged. The caller passes the fingerprints kept at the
+    temp-save (handoff_store.staged_texts). Text that somebody changed in RIS since, or without a
+    fingerprint text that the assistant cannot have written, gives STAGED_TEXT_EDITED: the
+    physician decides, nothing is dropped silently.
 """
 
 from __future__ import annotations
@@ -67,7 +69,8 @@ ERROR_MESSAGES: Dict[str, str] = {
     "REPORT_EDITOR_NOT_FOUND": "找不到 RIS 的 Exam 輸入欄，請先在 RIS 開啟該筆報告",
     "REPORT_EDITOR_NOT_EDITABLE": "RIS 的 Exam 欄目前無法編輯",
     "ANCHOR_NOT_FOUND": "RIS Exam 欄已有內容，且未偵測到預設兩句陰性範本",
-    "STAGED_TEXT_EDITED": "RIS Exam 欄的助理暫存內容已被修改，無法自動合併",
+    "STAGED_TEXT_EDITED": "RIS Exam 欄的助理暫存內容已被修改，未自動取代",
+    "RIS_INSTANCE_CHANGED": "RIS 在核對期間重新啟動或換了視窗程式，已取消注入，請重新操作",
     "READ_ONLY_MODE": "RIS 外掛為唯讀模式",
     "EDT_TIMEOUT": "RIS 忙碌中沒有回應，未寫入，請再試一次",
     "EDT_OUTCOME_UNKNOWN": "RIS 回應逾時，可能已寫入：請先在 RIS 確認 Exam 欄內容，勿直接重試",
@@ -179,10 +182,13 @@ _OLD_DENSITY = r"breast composition categories: [a-d] - [^.]+\."
 _DENSITY = (r"breast density: [a-d] - (?:there are scattered areas of fibroglandular density"
             r"|the breasts? (?:is|are) (?:almost entirely fatty|heterogeneously dense, which may obscure small masses"
             r"|extremely dense, which lowers the sensitivity of mammography))\.")
+# What the assistant stages is always density C, plural unless one breast was imaged.
+_STAGED_DENSITY = r"breast density: c - the breasts? (?:is|are) heterogeneously dense, which may obscure small masses\."
+_ONE_BREAST = re.compile(r"mammography of (?:the )?(?:left|right) breast ")
 # report_generator.staged_report above its two benign lines, exactly and in order.
 _STAGED = re.compile("\n".join((
     _OPENING, "", rf"(?:{_TECHNIQUE}\n)?comparison with previous study: (?:no (?:第一次篩檢|無法取得舊片)|yes:"
-    r"(?:\n20\d\d/\d\d/\d\d(?: : (?:bi-rads category (?:[0-6]|4[abc])|外院片))?)+)", _DENSITY)) + r"\n*")
+    r"(?:\n20\d\d/\d\d/\d\d(?: : (?:bi-rads category (?:[0-6]|4[abc])|外院片))?)+)", _STAGED_DENSITY)) + r"\n*")
 # What must not survive above a formal report unless the physician says so.
 _REPORT_PART = re.compile(r"(?:breast density|breast composition categories|technique|comparison)\b"
                           r"|\d{2,4}/\d{0,2}/\d{0,2}|.*\bon both craniocaudal and mediolateral oblique views\b")
@@ -196,6 +202,39 @@ def _is_staged(prefix: list[str]) -> bool:
     return any(_norm_boilerplate_line(line).startswith("breast density:") for line in prefix)
 
 
+def _staged_remains(prefix: list[str]) -> bool:
+    """Generated lines of a staged draft whose density line is gone. RIS itself has no technique line."""
+    lines = [_norm_boilerplate_line(line) for line in prefix]
+    if any(line.startswith("breast composition categories:") for line in lines):
+        return False  # the RIS template, or a draft from before the v2025 wording
+    return any(re.fullmatch(_TECHNIQUE, line) for line in lines) or (
+        any(re.fullmatch(_OPENING, line) for line in lines) and any(re.fullmatch(_COMPARISON, line) for line in lines))
+
+
+def _untouched(prefix: list[str]) -> bool:
+    lines = [_norm_boilerplate_line(line) for line in prefix]
+    one = any(_ONE_BREAST.search(line) for line in lines)
+    return bool(_STAGED.fullmatch("\n".join(lines))) and all(
+        ("the breast is" in line) == one for line in lines if line.startswith("breast density:"))
+
+
+def _above_staged(lines: list[str], marks) -> Optional[list[str]]:
+    """The lines above the text the assistant staged, when it still stands there unchanged up to the end."""
+    from .handoff_store import text_mark
+
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    for mark in marks:
+        count = int(mark.split(":", 1)[0])
+        if 0 < count <= len(filled) and text_mark(lines[filled[-count]:]) == mark:
+            return lines[:filled[-count]]
+    return None
+
+
+def _below_anchor(lines: list[str], idx: int) -> list[str]:
+    """Filled lines after the two benign ones."""
+    return [line for line in lines[idx + 1:] if line.strip()][1:]
+
+
 def _preserve_clinical_lines(prefix: list[str], report: str) -> tuple[list[str], bool]:
     """(lines to keep above the new report, True when the physician must decide about them).
 
@@ -203,12 +242,16 @@ def _preserve_clinical_lines(prefix: list[str], report: str) -> tuple[list[str],
     temp-saved draft goes completely. In an edited one the generated lines still go, but a report
     part that somebody typed, or a comparison the report does not have, is never merged silently.
     """
-    staged = _is_staged(prefix)
-    if staged and _STAGED.fullmatch("\n".join(_norm_boilerplate_line(line) for line in prefix)):
+    if _untouched(prefix):
         return [], False
+    staged = _is_staged(prefix)
+    remains = staged or _staged_remains(prefix)
+    changed = staged and any(
+        line.startswith("breast density:") and not re.fullmatch(_STAGED_DENSITY, line)
+        for line in map(_norm_boilerplate_line, prefix))
     # Without a chosen side the report has no opening sentence but still its own density line.
     full = bool(re.match(_OPENING, report, re.I))
-    if not staged and not full and not re.search(
+    if not remains and not full and not re.search(
             r"^> breast (?:density|composition categories): [a-d] - ", report, re.I | re.M):
         return prefix, False
     technique = staged or full or bool(re.search(r"^> technique: ", report, re.I | re.M))
@@ -228,16 +271,17 @@ def _preserve_clinical_lines(prefix: list[str], report: str) -> tuple[list[str],
         kept.append(raw)
     while kept and not kept[-1].strip():
         kept.pop()
-    while staged and kept and not kept[0].strip():
+    while remains and kept and not kept[0].strip():
         kept.pop(0)
-    return kept, staged and any(_REPORT_PART.match(_norm_boilerplate_line(line)) for line in kept)
+    return kept, changed or (remains and any(_REPORT_PART.match(_norm_boilerplate_line(line)) for line in kept))
 
 
 def replace_mammo_boilerplate(
-    existing_text: str, new_report: str
+    existing_text: str, new_report: str, staged=()
 ) -> Tuple[Optional[str], str, int, bool]:
     """Replace the two boilerplate lines and everything below them with new_report.
 
+    `staged` holds the fingerprints of what the assistant temp-saved for this case, if known.
     Returns (merged_text_or_None, status_or_action, anchor_idx, has_line1).
     """
     clean_new = (new_report or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
@@ -251,7 +295,16 @@ def replace_mammo_boilerplate(
     idx, has_both = find_boilerplate_anchor(norm_existing)
     if has_both:
         lines = norm_existing.split("\n")
-        prefix, unclear = _preserve_clinical_lines(lines[:idx], clean_new)
+        prefix = _above_staged(lines, staged)
+        if prefix is not None:  # exactly as staged; whatever stands above it was typed by somebody
+            while prefix and not prefix[-1].strip():
+                prefix.pop()
+            unclear = any(_REPORT_PART.match(_norm_boilerplate_line(line)) for line in prefix)
+        else:
+            above = lines[:idx]
+            prefix, unclear = _preserve_clinical_lines(above, clean_new)
+            if _is_staged(above) or _staged_remains(above):
+                unclear = unclear or bool(staged) or bool(_below_anchor(lines, idx))
         if unclear:
             return None, "STAGED_TEXT_EDITED", idx, True
         merged = ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
@@ -355,10 +408,10 @@ def _fail(code: str, raw: Optional[Dict[str, Any]] = None, extra: str = "") -> I
     return InjectResult(ok=False, error=code, message=msg, raw=raw or {})
 
 
-def _find_exam_path_via_inspect(exam_caption: str) -> Optional[str]:
+def _find_exam_path_via_inspect(exam_caption: str, endpoint: Optional[Tuple[int, str]] = None) -> Optional[str]:
     """Fallback to inspect(mask=False) to locate an editable multiline component by caption."""
     try:
-        insp = _request("inspect", timeout=3.0, mask=False)
+        insp = _request("inspect", timeout=3.0, endpoint=endpoint, mask=False)
     except Exception:
         return None
     if not insp.get("ok"):
@@ -386,23 +439,25 @@ def _find_exam_path_via_inspect(exam_caption: str) -> Optional[str]:
     return fallback_path
 
 
-def _read_exam_state(sel: Dict[str, str]) -> Tuple[Dict[str, Any], str]:
+def _read_exam_state(sel: Dict[str, str], endpoint: Optional[Tuple[int, str]] = None) -> Tuple[Dict[str, Any], str]:
     """Read current RIS patient ID, accession, and Exam editor text."""
     report_path = sel.get("reportPath") or ""
     resp = _request(
         "read_report",
         timeout=3.0,
+        endpoint=endpoint,
         patientPath=sel.get("patientPath"),
         accessionPath=sel.get("accessionPath"),
         reportPath=report_path,
     )
     if resp.get("ok") and not resp.get("reportFound"):
-        discovered = _find_exam_path_via_inspect(sel.get("examCaption") or TARGET_CAPTION)
+        discovered = _find_exam_path_via_inspect(sel.get("examCaption") or TARGET_CAPTION, endpoint)
         if discovered:
             report_path = discovered
             resp = _request(
                 "read_report",
                 timeout=3.0,
+                endpoint=endpoint,
                 patientPath=sel.get("patientPath"),
                 accessionPath=sel.get("accessionPath"),
                 reportPath=report_path,
@@ -592,6 +647,7 @@ def _empty_demographics(
         "patientId": "",
         "accessionNo": "",
         "orderAccession": "",
+        "screenAccession": "",
         "imageAccession": "",
         "patientName": "",
         "nationalId": "",
@@ -672,6 +728,8 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
                 "accessionNo": row_acc or vis_acc,
                 # Shared drafts are kept under the RIS screen's accession; PACS uploads use the above.
                 "orderAccession": vis_acc if same_accession(row_acc, vis_acc) else row_acc or vis_acc,
+                # Only when the row agrees that the screen shows the order's own accession.
+                "screenAccession": vis_acc if row_acc in (vis_acc, vis_acc + PACS_ACCESSION_SUFFIX) else "",
                 "imageAccession": row_acc if vis_acc and row_acc == vis_acc + PACS_ACCESSION_SUFFIX else "",
                 "orderName": str(row_resp.get("orderName") or "").strip() if same_order else "",
                 "patientName": str(row_resp.get("patientName") or "").strip(),
@@ -750,6 +808,7 @@ def inject_mammo_report(
     mode: str = "mammo_replace",
     expected_accession: Optional[str] = None,
     expected_existing_hash: Optional[str] = None,
+    staged=(),
 ) -> InjectResult:
     """Inject structured mammo report into RIS Exam box after verifying Patient ID.
 
@@ -757,7 +816,9 @@ def inject_mammo_report(
     immediately before mutating, that the same editor still holds exactly the text read
     here and that the accession is unchanged. ``expected_accession`` and
     ``expected_existing_hash`` (from an earlier ``ANCHOR_NOT_FOUND`` reply) bind a user's
-    overwrite/append approval to the exam and contents they were shown.
+    overwrite/append approval to the exam and contents they were shown. ``staged`` holds the
+    fingerprints of what the assistant temp-saved for this case, see replace_mammo_boilerplate.
+    Every command goes to one and the same agent; a RIS that restarted meanwhile stops the write.
 
     Modes:
       - ``mammo_replace`` (default): replace the 2 boilerplate lines and all text below them,
@@ -778,20 +839,21 @@ def inject_mammo_report(
         mode = "mammo_replace"
 
     try:
-        ping = _request("ping", timeout=2.0)
+        endpoint = read_endpoint()
+        ping = _request("ping", timeout=2.0, endpoint=endpoint)
     except Exception:
         return _fail("BRIDGE_NOT_RUNNING")
     if not ping.get("ok"):
         return _fail(str(ping.get("error") or "BRIDGE_NOT_RUNNING"), ping)
     if int(ping.get("agentVersion") or 0) < MIN_AGENT_VERSION:
         return _fail("AGENT_TOO_OLD", ping)
-    problem = agent_process_problem()
+    problem = agent_process_problem(endpoint[0])
     if problem:
         return _fail("RIS_PROCESS_UNCERTAIN", extra=problem)
 
     sel = load_selectors()
     try:
-        state, resolved_report_path = _read_exam_state(sel)
+        state, resolved_report_path = _read_exam_state(sel, endpoint)
     except Exception as exc:
         return _fail("BRIDGE_NOT_RUNNING", extra=str(exc))
 
@@ -833,7 +895,7 @@ def inject_mammo_report(
     final_text = clean_new
 
     if mode == "mammo_replace":
-        merged, status, _idx, has_line1 = replace_mammo_boilerplate(existing_text, clean_new)
+        merged, status, _idx, has_line1 = replace_mammo_boilerplate(existing_text, clean_new, staged)
         if merged is None:
             return _fail(
                 status,
@@ -878,8 +940,11 @@ def inject_mammo_report(
         ris_mode = "append"
 
     try:
+        if read_endpoint() != endpoint:
+            return _fail("RIS_INSTANCE_CHANGED")
         resp = _request(
             "insert_text",
+            endpoint=endpoint,
             text=final_text,
             mode=ris_mode,
             confirmReplaceAll=(ris_mode == "replace_all"),

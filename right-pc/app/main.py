@@ -20,7 +20,7 @@ if __package__ in (None, ""):
         if _p not in sys.path:
             sys.path.insert(0, _p)
 
-from app import __version__
+from app import __version__, handoff_progress
 from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, is_radiologist_allowed, load_config, save_config
 from app.odt_exporter import generate_odt_bytes
 from app.report_generator import build_form_data, generate_birads_report
@@ -447,7 +447,8 @@ class RightPcController:
                 exam_date=demo.get("examDate", ""),
             )
             self._benign_dialog.loader.load(demo["patientId"], demo.get("orderAccession") or demo["accessionNo"],
-                                            demo.get("examDate", ""), demo.get("imageAccession", ""))
+                                            demo.get("examDate", ""), demo.get("imageAccession", ""),
+                                            bool(demo.get("screenAccession")))
         self._benign_dialog.showNormal()
         self._benign_dialog.raise_()
         self._benign_dialog.activateWindow()
@@ -494,8 +495,10 @@ class RightPcController:
         if not is_radiologist_allowed(doctor) or not self.config.get("auto_ris_inject", True):
             self._QMessageBox.warning(dialog, APP_TITLE, "請確認醫師權限及 RIS 注入設定。尚未寫入。")
             return False
-        if not self.window._claim_ris(dialog.loader, getattr(dialog, "current_prior_case", None), dialog):
+        if not self.window._claim_ris(dialog.loader, getattr(dialog, "current_prior_case", None), current, dialog):
             return False
+
+        staged = handoff_progress.staged_texts(self.window._claimed_case)
 
         def write(mode):
             self._poll_clipboard()
@@ -503,7 +506,7 @@ class RightPcController:
                 return None
             return mammo_ris_inject.inject_mammo_report(
                 text, original["patientId"], mode=mode, expected_accession=original["accessionNo"],
-                expected_existing_hash=original["existingHash"],
+                expected_existing_hash=original["existingHash"], **({"staged": staged} if staged else {}),
             )
 
         result = write("mammo_replace")
@@ -519,10 +522,8 @@ class RightPcController:
         if not result.ok:
             self._QMessageBox.warning(dialog, APP_TITLE, result.message or result.error)
             return False
-        if getattr(dialog, "current_prior_case", None):
-            dialog._handoff_recorder.mark(*dialog.current_prior_case, "sent")
-        elif dialog.loader.expected:  # claimed above, without a published draft
-            dialog._handoff_recorder.mark(dialog.loader.expected, dialog.loader.exam, 0, "sent")
+        if self.window._claimed_case:
+            dialog._handoff_recorder.mark(*self.window._claimed_case, "sent")
         self.tray.showMessage(APP_TITLE, "已寫入 RIS，請確認後自行存檔。")
         return True
 
