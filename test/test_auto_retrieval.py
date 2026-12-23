@@ -51,7 +51,7 @@ class Link:
 
 class Rig:
     def __init__(self, cal, **config) -> None:
-        self.config = {**DEFAULT_CONFIG, **config}
+        self.config = {**DEFAULT_CONFIG, "auto_open_images": True, **config}
         self.link, self.desk = Link(), FakeSecurView()
         self.balloons: list[tuple[str, bool]] = []
         self.popup_open = self.settings_open = self.staged = False
@@ -122,6 +122,25 @@ def test_off_by_default_and_only_true_turns_it_on(rig, tmp_path) -> None:
     assert not odd.auto.receiver.enabled
 
 
+def test_images_are_only_opened_after_choosing_so(rig, qapp, tmp_path) -> None:
+    path = tmp_path / "config.json"
+    path.write_text('{"auto_retrieval": true, "auto_retrieval_open": true}', encoding="utf-8")  # saved by 1.4.22
+    assert DEFAULT_CONFIG["auto_open_images"] is False and load_config(path)["auto_open_images"] is False
+    for value in (load_config(path)["auto_open_images"], "false", 1):
+        r = rig(auto_open_images=value)
+        r.auto.set_enabled(True)
+        r.link.handle(packet())
+        r.settle(qapp)
+        assert not r.desk.row_clicks and not r.auto._act_open.isChecked() and "相符" in r.status
+    chosen = rig(auto_open_images=False)
+    chosen.auto._act_open.trigger()
+    assert chosen.config["auto_open_images"] is True
+    chosen.auto.set_enabled(True)
+    chosen.link.handle(packet())
+    chosen.settle(qapp)
+    assert len(chosen.desk.row_clicks) == 2
+
+
 def test_enable_listens_on_com_and_saves_the_choice(rig) -> None:
     r = rig(serial_port="COM7")
     r.auto.set_enabled(True)
@@ -150,7 +169,7 @@ def test_missing_calibration_or_other_screen_keeps_it_off(rig) -> None:
         r.auto.set_enabled(True)
         assert not r.auto.receiver.enabled and not r.auto._act_enable.isChecked()
         assert r.balloons and r.balloons[0][1]
-    finds_only = rig(replace(cal, viewer_pid=None), auto_retrieval_open=False)
+    finds_only = rig(replace(cal, viewer_pid=None), auto_open_images=False)
     finds_only.auto.set_enabled(True)
     assert finds_only.auto.receiver.enabled
 
@@ -217,7 +236,11 @@ def test_wrong_images_stop_receiving_with_an_alert(rig, qapp) -> None:
     r.settle(qapp)
     assert not r.auto.receiver.enabled and r.link.handle is None and not r.auto._act_enable.isChecked()
     assert isinstance(r.auto._alert, QMessageBox) and "人工確認" in r.auto._alert.text()
-    assert r.config["auto_retrieval"] is True  # the user's choice for the next start
+    assert r.config["auto_retrieval"] is False
+    r.auto.restore()  # the next start
+    assert not r.auto.receiver.enabled
+    r.auto.set_enabled(True)  # someone has looked and switches it on again
+    assert r.auto.receiver.enabled and r.config["auto_retrieval"] is True
 
 
 def test_every_search_frees_its_screen_grabber(rig, qapp) -> None:
@@ -307,11 +330,11 @@ def test_application_shares_one_com_link_and_keeps_tray_settings(qapp, monkeypat
         app._open_settings()
         assert app._calibrate_dlg._serial_sender is app.com_link
         stale = dict(app.config)
-        app._save_config_keys({"auto_retrieval_open": False})
+        app._save_config_keys({"auto_open_images": True})
         app._on_config_saved({**stale, "hotkey": "F4"})
         saved = json.loads(path.read_text(encoding="utf-8"))
-        assert app.config["auto_retrieval_open"] is False and app.config["hotkey"] == "F4"
-        assert saved["auto_retrieval_open"] is False and saved["hotkey"] == "F4"
+        assert app.config["auto_open_images"] is True and app.config["hotkey"] == "F4"
+        assert saved["auto_open_images"] is True and saved["hotkey"] == "F4"
     finally:
         if app._calibrate_dlg is not None:
             app._calibrate_dlg.close()

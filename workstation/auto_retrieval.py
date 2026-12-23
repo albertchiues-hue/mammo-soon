@@ -16,7 +16,7 @@ from workstation.serial_link import WorkstationComLink
 from workstation.win_desktop import Desktop, WindowsDesktop
 
 # Set from the tray menu, so the settings window must not write back its older copy
-CONFIG_KEYS = ("auto_retrieval", "auto_retrieval_open")
+CONFIG_KEYS = ("auto_retrieval", "auto_open_images")
 _POLL_MS = 100
 
 
@@ -74,7 +74,7 @@ class AutoRetrieval(QObject):
         self._act_enable.triggered.connect(self.set_enabled)
         self._act_open = QAction("核對相符後自動開啟影像", self.menu)
         self._act_open.setCheckable(True)
-        self._act_open.setChecked(bool(self._config().get("auto_retrieval_open", True)))
+        self._act_open.setChecked(self._opens_images())
         self._act_open.triggered.connect(self._set_open)
         act_calibrate = QAction("校正 SecurView 位置…", self.menu)
         act_calibrate.triggered.connect(self.open_calibration)
@@ -98,9 +98,12 @@ class AutoRetrieval(QObject):
             self._stop("未啟用")
 
     def _set_open(self, on: bool) -> None:
-        self._save({"auto_retrieval_open": bool(on)})
+        self._save({"auto_open_images": bool(on)})
         if self.receiver.enabled and not self._ready():
             self._stop(self._act_status.text())
+
+    def _opens_images(self) -> bool:
+        return self._config().get("auto_open_images", False) is True
 
     def _ready(self) -> bool:
         """Load the calibration; say what is missing."""
@@ -110,7 +113,7 @@ class AutoRetrieval(QObject):
             self._calibration = self._load()
             cal = self._calibration
             missing = "SecurView 位置" if cal is None else cal.missing()
-            if missing == "初始影像版面" and not self._config().get("auto_retrieval_open", True):
+            if missing == "初始影像版面" and not self._opens_images():
                 missing = ""
             if missing:
                 problem = f"尚未校正{missing}"
@@ -186,7 +189,7 @@ class AutoRetrieval(QObject):
             return LocalSearch(desktop, self._read_line).run(
                 self._calibration,
                 request,
-                open_images=bool(self._config().get("auto_retrieval_open", True)),
+                open_images=self._opens_images(),
                 superseded=superseded,
             )
         finally:
@@ -207,6 +210,8 @@ class AutoRetrieval(QObject):
     def _finished(self, outcome: SearchOutcome) -> None:
         if not outcome.safe_to_continue:
             self._stop("已停止：" + outcome.summary)
+            # Restarting the program must not start it again before someone has looked
+            self._save({"auto_retrieval": False})
             self._show_alert(outcome)
             return
         if not self.receiver.enabled:
