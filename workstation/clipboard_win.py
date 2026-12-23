@@ -130,13 +130,20 @@ def replace_clipboard_text(text: str, expected_seq: int, cancelled: Callable[[],
         user32.CloseClipboard()
 
 
-def clear_clipboard_if(text: str, expected_seq: int) -> bool:
-    """Empty the clipboard only if it still holds exactly the `text` written at `expected_seq`."""
+def clear_clipboard_if(text: str, expected_seq: int) -> int:
+    """Empty the clipboard only if it still holds exactly the `text` written at `expected_seq`.
+
+    Returns the sequence number of the empty clipboard, read before anybody else could write, or 0
+    when it holds something else and was left alone. Raises OSError while it cannot be emptied."""
     if clipboard_sequence() != expected_seq or get_clipboard_text() != text:
-        return False
+        return 0
     _open_clipboard_with_retry()
     try:
-        return clipboard_sequence() == expected_seq and bool(user32.EmptyClipboard())
+        if clipboard_sequence() != expected_seq:
+            return 0
+        if not user32.EmptyClipboard():
+            raise OSError("EmptyClipboard failed")
+        return clipboard_sequence()
     finally:
         user32.CloseClipboard()
 

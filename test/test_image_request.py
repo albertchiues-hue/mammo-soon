@@ -231,11 +231,11 @@ class Clip:
         self.writes.append(text)
         return self.seq
 
-    def clear_if(self, text: str, expected_seq: int) -> bool:
+    def clear_if(self, text: str, expected_seq: int) -> int:
         if (self.text, self.seq) != (text, expected_seq):
-            return False
+            return 0
         self.copy("")
-        return True
+        return self.seq
 
 
 class Post:
@@ -459,7 +459,8 @@ def test_nothing_goes_to_the_clipboard_when_switched_off_during_the_com_attempt(
 
 
 @pytest.mark.parametrize(
-    "answer, undelivered", [("cancelled", True), ("unknown", True), ("finished", False), ("no_listener", False)]
+    "answer, undelivered",
+    [("cancelled", True), ("not_received", True), ("unknown", False), ("finished", False), ("no_listener", False)],
 )
 def test_cancel_calls_off_the_last_search_once(answer, undelivered) -> None:
     post = Post("accepted")
@@ -496,8 +497,8 @@ def test_nothing_is_sent_after_the_time_to_give_up_even_if_ris_shows_the_order_a
 def test_request_with_a_lost_reply_is_called_off_while_the_clipboard_is_busy() -> None:
     """The workstation accepted it; only its answer did not get through."""
     for answer, undelivered, warned in (
-        ("cancelled", True, False), ("unknown", True, False), ("finished", False, False), ("opening", False, True),
-        ("no_listener", False, True),
+        ("cancelled", True, False), ("not_received", True, False), ("finished", False, False),
+        ("opening", False, True), ("no_listener", False, True), ("unknown", False, True), ("disabled", False, True),
     ):
         post = Post("ack_timeout", consumed=lambda seq: False)
         post.cancel_answer = answer
@@ -515,12 +516,47 @@ def test_every_request_the_workstation_may_still_have_is_called_off() -> None:
         post.requester.request(confirm_row(row(accession)))
         post.requester.step(0.0)
         ids.append(request_id_of(post.packets[-1]))
+    assert post.cancelled == ids[:1]  # M01: as soon as RIS shows the second one
+    assert post.requester.cancel_warning
     assert post.requester.cancel(1.0) is True  # the second never left this computer
-    assert post.cancelled == ids[:1]
+    assert post.cancelled == ids[:1] and not post.requester.cancel_warning
     post.requester.request(confirm_row(row("3")))
     assert post.requester.step(2.0).status == "com"
     post.requester.cancel(3.0)
     assert post.cancelled == [ids[0], request_id_of(post.packets[-1])]
+
+
+def test_sending_the_same_order_again_does_not_call_it_off_but_leaving_calls_off_both() -> None:
+    post = Post("accepted")
+    post.cancel_answer = "cancelled"
+    for now in (0.0, 1.0):
+        post.requester.request(confirm_row(row(), f"session {now}"), now)
+        post.requester.step(now)
+    assert not post.cancelled
+    assert post.requester.cancel(2.0) is True
+    assert sorted(post.cancelled) == sorted(map(request_id_of, post.packets)) and len(post.cancelled) == 2
+
+
+def test_request_that_the_workstation_gave_up_is_sent_under_a_new_id_not_shown_as_accepted() -> None:
+    """M06: accepted with a lost reply, then dropped because the report window was opened."""
+    post = Post("ack_timeout", "cancelled", "busy", consumed=lambda seq: False)
+    post.requester.request(confirm_row(row()))
+    results = [post.requester.step(t) for t in (0.0, 1.0, 2.0)]
+    assert [r.status for r in results] == ["waiting"] * 3 and "重新傳送" in results[1].reason
+    first, second, third = map(request_id_of, post.packets)
+    assert first == second != third and not post.clip.writes
+    failed = post.requester.step(15.0)
+    assert failed.status == "failed" and not failed.uncertain  # every answer said that nothing was taken
+
+
+def test_uncertain_port_is_remembered_whatever_the_other_port_answers() -> None:
+    """M02: port 1 may have taken it, port 2 says busy."""
+    post = Post("busy", consumed=lambda seq: False)
+    post.requester._send_com = lambda packet: post.packets.append(packet) or SearchSendResult("busy", "COM2", True)
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0).status == "waiting"
+    assert post.requester.cancel(1.0) is False
+    assert post.cancelled == [request_id_of(post.packets[0])] and post.requester.cancel_warning
 
 
 def test_unconfirmed_cancel_long_after_the_search_is_no_reason_to_warn() -> None:
@@ -689,6 +725,80 @@ def test_closing_the_order_in_ris_calls_off_its_search(answer) -> None:
     assert s.run() == (1 if answer == "cancelled" else 0)
 
 
+@pytest.mark.parametrize("answer, warned", [("cancelled", False), ("finished", False), ("opening", True),
+                                           ("no_listener", True), ("unknown", True)])
+def test_next_mammography_order_calls_off_the_last_one_even_if_it_cannot_be_delivered(answer, warned) -> None:
+    """M01: A was accepted. RIS changes to B, which neither COM nor the clipboard can deliver."""
+    s = Station()
+    s.post.cancel_answer = answer
+    s.run()
+    s.row = row("1")
+    assert s.run() == 1
+    s.post.statuses, s.post.clip.error = ["no_listener"], OSError("busy")
+    s.said.clear()
+    sent_before_cancel = []
+    cancel = s.post.requester._cancel_com
+    s.post.requester._cancel_com = lambda rid: sent_before_cancel.append(len(s.post.packets)) or cancel(rid)
+    s.row = row("2")
+    s.run(1.0)
+    assert s.post.cancelled == [request_id_of(s.post.packets[0])] and sent_before_cancel == [1]
+    assert s.post.requester.pending  # B is still being tried
+    assert any(problem and "核對左機病人" in text for text, problem in s.said) is warned
+    s.run(5.0)
+    assert len(s.post.cancelled) == 1
+
+
+def test_next_mammography_order_takes_the_last_text_back_from_the_clipboard_at_once() -> None:
+    s = Station("no_listener")
+    s.run()
+    s.row = row("1")
+    s.run(1.0)
+    assert s.post.clip.text
+    s.post.clip.error = OSError("busy")  # B cannot be written
+    s.row = row("2")
+    s.run(1.0)
+    assert s.post.clip.text == "" and s.post.requester.pending
+    s.post.clip.error = None  # nobody has read the clipboard we emptied, and nobody has to
+    s.post.requester._consumed = lambda seq: False
+    s.run(1.0)
+    assert decode_request(s.post.clip.text).accession == "2001"
+
+
+def test_ris_is_read_again_after_a_cancel_that_nobody_answered_for_a_while() -> None:
+    s = Station()
+    s.run()
+    s.row = row("1")
+    assert s.run() == 1
+
+    def slow(_rid: str) -> str:
+        s.now += 0.8
+        s.row = row("3", name="乳房超音波", code="U1")  # RIS moves on meanwhile
+        return "no_listener"
+
+    s.post.requester._cancel_com = slow
+    s.row = row("2")
+    assert s.run() == 0 and not s.post.requester.pending
+
+
+def test_own_text_is_taken_back_as_soon_as_the_clipboard_is_free() -> None:
+    post, busy = Post("no_listener"), [True]
+    clear_if = post.clip.clear_if
+
+    def clear(text, seq) -> int:
+        if busy:
+            raise OSError("busy")
+        return clear_if(text, seq)
+
+    post.clip.clear_if = clear
+    post.requester.request(confirm_row(row()))
+    post.requester.step(0.0)
+    post.requester.cancel(1.0)
+    assert post.requester.holds_clipboard
+    busy.clear()
+    post.requester.step(1.5)
+    assert post.clip.text == "" and not post.requester.holds_clipboard
+
+
 def test_closing_the_order_takes_its_request_back_from_the_clipboard() -> None:
     s = Station("no_listener")
     s.run()
@@ -828,11 +938,11 @@ def test_switching_off_calls_off_the_last_search_and_says_when_nobody_confirms()
     s.post.requester._own = ("old", 1, float("inf"))
     tries = []
 
-    def clear_if(_text, _seq) -> bool:
+    def clear_if(_text, _seq) -> int:
         tries.append(True)
         if len(tries) < 3:
             raise OSError("busy")
-        return True
+        return 2
 
     s.post.clip.clear_if = clear_if
     s.service.stop()
@@ -840,6 +950,24 @@ def test_switching_off_calls_off_the_last_search_and_says_when_nobody_confirms()
     assert s.post.cancelled == [request_id_of(s.post.packets[0])]
     assert "未確認取消" in s.said[-1][0] and s.said[-1][1]
     assert len(tries) == 3 and not s.post.requester.holds_clipboard
+    assert s.service.finished and s.service.last_warning == s.said[-1][0]
+
+
+def test_text_that_cannot_be_taken_back_at_the_end_is_said(monkeypatch) -> None:
+    import app.image_request as module
+
+    s = Station()
+    s.service._clock = time.monotonic
+    s.post.requester._own = ("old", 1, float("inf"))
+
+    def busy(_text, _seq) -> int:
+        raise OSError("busy")
+
+    s.post.clip.clear_if = busy
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=time.monotonic))
+    s.service.start()
+    s.service.stop()
+    assert s.service.wait_stopped(3.0) and "剪貼簿" in s.service.last_warning and s.said[-1][1]
 
 
 # ---------------------------------------------------------------- application
@@ -850,7 +978,8 @@ def test_off_by_default() -> None:
     assert no_com("x").ok is False
 
 
-def test_controller_wiring(monkeypatch, tmp_path) -> None:
+@pytest.fixture
+def make_controller(monkeypatch, tmp_path):
     from app import main as rp_main
     from PySide6.QtWidgets import QApplication
 
@@ -873,7 +1002,87 @@ def test_controller_wiring(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(rp_main.ris_bridge_setup, "ris_agent_auto_install_enabled", lambda *_a: False)
     monkeypatch.setattr(rp_main.RightPcController, "_refresh_priors", lambda self: None)
     monkeypatch.setattr(mammo_ris_inject, "STATE_FILE", str(tmp_path / "missing.json"))
-    ctrl = rp_main.RightPcController(minimized=True)
+    made = []
+
+    def make():
+        made.append(rp_main.RightPcController(minimized=True))
+        return made[-1]
+
+    yield make
+    monkeypatch.setattr(qapp, "quit", lambda: None, raising=False)
+    for ctrl in made:
+        monkeypatch.setattr(ctrl, "_warn_before_quit", lambda _text: None)
+        ctrl._image_service.stop()
+        ctrl._image_service.wait_stopped(5.0)
+        ctrl.quit()  # nothing more when the test has done so
+        ctrl.window.close()
+
+
+@pytest.mark.parametrize("ending", ["confirmed", "opening", "timeout"])
+def test_quitting_shows_what_became_of_the_last_search_before_everything_closes(
+        make_controller, monkeypatch, ending) -> None:
+    """M05: a tray notification at that moment would vanish with the tray icon."""
+    from app import main as rp_main
+    from PySide6.QtWidgets import QApplication
+
+    qapp, ctrl, order = QApplication.instance(), make_controller(), []
+    warning = "取消時左機已開始開啟上一筆影像"
+    service = SimpleNamespace(stop=lambda: order.append("stop"), finished=False, last_warning="", running=False,
+                              wait_stopped=lambda _s: True)
+    monkeypatch.setattr(ctrl, "_image_service", service)
+    monkeypatch.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
+    monkeypatch.setattr(ctrl.tray, "hide", lambda: order.append("tray hidden"))
+    monkeypatch.setattr(ctrl.tray, "showMessage", lambda *_a: order.append("balloon"))
+    monkeypatch.setattr(ctrl, "_warn_before_quit", lambda text: order.append(text))
+    monkeypatch.setattr(qapp, "quit", lambda: order.append("quit"), raising=False)
+    now = [100.0]
+    monkeypatch.setattr(rp_main, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+
+    ctrl.quit()
+    ctrl.quit()  # impatient
+    ctrl._finish_quit()
+    assert order == ["stop"] and ctrl._quit_timer.isActive()  # the event loop goes on
+    box = {"done": SimpleNamespace(set=lambda: order.append("refused")), "result": None}
+    ctrl._handle_serial_payload_ui("COM5", "a report", box)
+    assert box["result"]["status"] == "error" and order.pop() == "refused"
+    if ending == "timeout":
+        now[0] += rp_main.QUIT_WAIT_S
+    else:
+        service.finished = True
+        service.last_warning = warning if ending == "opening" else ""
+        ctrl._show_image_status(warning, True)
+    ctrl._finish_quit()
+    said = {"confirmed": [], "opening": [warning], "timeout": [rp_main.QUIT_UNCONFIRMED]}[ending]
+    assert order == ["stop", *said, "COM closed", "tray hidden", "quit"] and not ctrl._quit_timer.isActive()
+    log = rp_main.data_dir() / "image-request-warnings.log"
+    assert (log.read_text("utf-8").count("\n") if log.exists() else 0) == len(said)
+
+
+def test_quitting_with_a_real_service_calls_off_the_search_while_com_is_open(make_controller, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    qapp, ctrl, order = QApplication.instance(), make_controller(), []
+    monkeypatch.setattr(ctrl._serial_mgr, "cancel_search", lambda rid: order.append("cancel") or "no_listener")
+    monkeypatch.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
+    monkeypatch.setattr(ctrl, "_warn_before_quit", lambda text: order.append(text))
+    monkeypatch.setattr(qapp, "quit", lambda: order.append("quit"), raising=False)
+    requester = ctrl._image_service._requester
+    requester.request(confirm_row(row()))
+    requester.step(time.monotonic())
+    ctrl._toggle_images(True)
+    ctrl.quit()
+    deadline = time.monotonic() + 5
+    while "quit" not in order and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert order[0] == "cancel" and "未確認取消" in order[1] and order[2:] == ["COM closed", "quit"]
+
+
+def test_controller_wiring(make_controller, monkeypatch, tmp_path) -> None:
+    from app import main as rp_main
+    from PySide6.QtWidgets import QApplication
+
+    qapp, ctrl = QApplication.instance(), make_controller()
     try:
         assert not ctrl._image_service.running and not ctrl._image_toggle.isChecked()
         ctrl._toggle_images(True)
@@ -919,22 +1128,20 @@ def test_controller_wiring(monkeypatch, tmp_path) -> None:
         ctrl._show_image_status("左機未確認取消", True)  # said by the last search after switching off
         assert len(warned) == 2 and ctrl._image_status.text() == "未啟用"
 
+        # The event loop ends by itself (Windows shuts down): nothing to show, but it is written down
         order = []
         with monkeypatch.context() as closing:
-            closing.setattr(ctrl._image_service, "stop", lambda: order.append("no more requests"))
-            closing.setattr(ctrl._image_service, "wait_stopped", lambda _s: order.append("called off"))
+            closing.setattr(ctrl, "_image_service", SimpleNamespace(
+                stop=lambda: order.append("no more requests"), last_warning="",
+                wait_stopped=lambda _s: order.append("called off") or False))
             closing.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
-            closing.setattr(qapp, "quit", lambda: None, raising=False)
             closing.setattr(qapp, "exec", lambda: 0, raising=False)
-            ctrl.quit()
-            assert order == ["no more requests"]
-            assert ctrl.run() == 0 and order[-2:] == ["called off", "COM closed"]
+            assert ctrl.run() == 0 and order == ["no more requests", "called off", "COM closed"]
+        assert rp_main.QUIT_UNCONFIRMED in rp_main.data_dir().joinpath("image-request-warnings.log").read_text("utf-8")
+        ctrl._closing = False
     finally:
         for timer in (ctrl._clip_timer, ctrl._ris_timer):
             timer.stop()
-        monkeypatch.setattr(qapp, "quit", lambda: None, raising=False)
-        ctrl.quit()
-        ctrl.window.close()
 
 
 def test_bridge_row_reader_uses_the_selectors(monkeypatch, tmp_path) -> None:
