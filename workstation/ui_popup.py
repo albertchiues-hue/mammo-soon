@@ -82,11 +82,18 @@ _SIDE_LABELS = {"Rt": "Rt. 右乳", "Lt": "Lt. 左乳"}
 _REGRAB_DELAY_MS = 150
 
 
+def _pid_core(pid: str) -> str:
+    """Chart numbers that differ only in leading zeros or hyphens may be one patient's. That is a
+    reason to ask, never to treat them as equal."""
+    core = pid.replace("-", "").upper()
+    return core.lstrip("0") if core.isdigit() else core
+
+
 class PopupWindow(QWidget):
     """Floating Rad Soon radiology lesion selector popup triggered near the cursor."""
 
     _ocr_done = Signal(int, object)
-    _snip_done = Signal(object)
+    _snip_done = Signal(int, object)
 
     def __init__(
         self,
@@ -115,9 +122,10 @@ class PopupWindow(QWidget):
         self._pid_detected = False
         self._pid_error = False
         self._queue: list[dict[str, Any]] = []
-        # Whose the staged findings are: (chart number, study date), fixed when the next capture
-        # begins, since that one may show another patient. None: the patient in the fields now.
+        # Whose the staged findings are: (chart number, study date) at the time they were staged, and
+        # the capture they were staged in. The fields may show another patient any time later.
         self._queue_case: tuple[str, str] | None = None
+        self._queue_seq = 0
         self._case_error = False
         self._opening = False   # between the hotkey and the window being shown
         self._snipping = False  # hidden while a ruler is marked; it comes back by itself
@@ -144,7 +152,7 @@ class PopupWindow(QWidget):
 
         self._build_ui()
         self._ocr_done.connect(self._apply_capture_result)
-        self._snip_done.connect(self._apply_snip_result)
+        self._snip_done.connect(self._on_snip_done)
 
         self._apply_theme_and_scale(self._theme, 1.0)
         self.switch_tab("mass", relayout=False)
@@ -608,8 +616,11 @@ class PopupWindow(QWidget):
         self._last_cursor_phys = (mx, my)
         self._opening = True
         self._capture_seq += 1
+        overlay, self._snip_overlay = self._snip_overlay, None
+        if overlay is not None:
+            overlay.close()  # a new capture replaces the marking, and must not show the overlay
         seq = self._capture_seq
-        if self.isVisible():
+        if self.isVisible() or overlay is not None:
             self.hide()
             QTimer.singleShot(_REGRAB_DELAY_MS, lambda: self._grab_and_open(seq, mx, my))
         else:
@@ -630,8 +641,7 @@ class PopupWindow(QWidget):
         mult = compute_scale_multiplier(cfg.get("ui_scale", "auto"), dpr)
         self._apply_theme_and_scale(cfg.get("theme", "dark"), mult)
 
-        if self._queue and self._queue_case is None:
-            self._queue_case = (self._pid_field.text().strip(), self._date_field.text().strip())
+        self._complete_staged_case()  # the fields still show the capture that ends now
         self._reset_current_fields(keep_side=False, relayout=False)
         self._measurements = []
         self._other_pid_menu.clear()
@@ -697,6 +707,7 @@ class PopupWindow(QWidget):
             self._update_pid_badge(pid)
         self._render_chips(relayout=False)
         self._auto_fill_measurements()
+        self._complete_staged_case()
         self._show_case_conflict()
         if self.isVisible():
             self._fit_and_position(preserve_pos=True)
@@ -951,23 +962,37 @@ class PopupWindow(QWidget):
         self._snipping = True
         self.hide()
         mx, my = self._last_cursor_phys
-        self._snip_overlay = SnipOverlay(self, mx, my, self._on_snip_finished)
+        seq = self._capture_seq
+        try:
+            self._snip_overlay = SnipOverlay(self, mx, my, lambda rect: self._on_snip_finished(seq, rect))
+        except Exception as exc:
+            self._snip_done.emit(seq, exc)
 
-    def _on_snip_finished(self, rect: tuple[int, int, int, int] | None) -> None:
+    def _on_snip_finished(self, seq: int, rect: tuple[int, int, int, int] | None) -> None:
+        if seq != self._capture_seq:
+            return
         self._snip_overlay = None
         if rect is None:
-            self._snip_done.emit(None)
+            self._snip_done.emit(seq, None)
             return
         left, top, width, height = rect
 
         def _worker() -> None:
-            cands, raw_texts = ocr_region_snip(left, top, width, height)
-            self._snip_done.emit((cands, raw_texts))
+            result: Any
+            try:
+                result = ocr_region_snip(left, top, width, height)
+            except Exception as exc:
+                result = exc
+            self._snip_done.emit(seq, result)  # always: the window stays hidden and in use until then
 
         # Let the dimmed overlay leave the screen before the region is grabbed
         QTimer.singleShot(
             _REGRAB_DELAY_MS, lambda: threading.Thread(target=_worker, daemon=True).start()
         )
+
+    def _on_snip_done(self, seq: int, payload: Any) -> None:
+        if seq == self._capture_seq:  # else a newer capture has already brought the window back
+            self._apply_snip_result(payload)
 
     def _apply_snip_result(self, payload: Any) -> None:
         self.show()
@@ -975,6 +1000,11 @@ class PopupWindow(QWidget):
         self.raise_()
         self.activateWindow()
         if payload is None:
+            self._fit_and_position(preserve_pos=True)
+            return
+        if isinstance(payload, Exception):
+            self._set_error("框選辨識失敗，請重試或直接輸入數值。", relayout=False)
+            self._set_footer_status(f"框選辨識失敗（{type(payload).__name__}）", "warning")
             self._fit_and_position(preserve_pos=True)
             return
         cands, raw_texts = payload
@@ -1041,21 +1071,56 @@ class PopupWindow(QWidget):
             self._fit_and_position(preserve_pos=True)
 
     # --- Whose are the staged findings? ---
+    def _bind_staged_case(self) -> None:
+        """The staged findings belong to the patient in the fields, as shown in this capture."""
+        self._queue_case = (self._pid_field.text().strip(), self._date_field.text().strip())
+        self._queue_seq = self._capture_seq
+
+    def _complete_staged_case(self) -> None:
+        """Staged before this capture's chart number was read or typed in: it is theirs. The date
+        may be corrected within the capture. A chart number they already have is never changed here."""
+        if not self._queue or self._queue_case is None or self._queue_seq != self._capture_seq:
+            return
+        staged_pid, staged_date = self._queue_case
+        pid, date = self._pid_field.text().strip(), self._date_field.text().strip()
+        if pid and (not staged_pid or staged_pid.upper() == pid.upper()):
+            self._queue_case = (pid, date or staged_date)
+
     def _case_conflict(self) -> str:
-        """May the staged findings go with the patient in the fields? "" yes, "other" no, they are
-        another patient's, "unsure" when a chart number is missing or the study dates differ."""
+        """May the staged findings go with the patient in the fields?
+
+        ""         yes
+        "changed"  the chart number was changed since, in the same capture: a corrected reading or
+                   a slip, so the user has to say that all of them move to the new number
+        "other"    no, another capture shows another patient
+        "unsure"   a chart number is missing or written differently, or the study dates differ
+        """
         if not self._queue or self._queue_case is None:
             return ""
         staged_pid, staged_date = self._queue_case
         pid, date = self._pid_field.text().strip(), self._date_field.text().strip()
-        if not staged_pid or not pid:
-            return "unsure"
+        same_capture = self._queue_seq == self._capture_seq
+        if not pid:
+            return "unsure" if staged_pid or not same_capture else ""
+        if not staged_pid:
+            return "" if same_capture else "unsure"
         if staged_pid.upper() != pid.upper():
-            return "other"
-        return "unsure" if staged_date and date and staged_date != date else ""
+            if same_capture:
+                return "changed"
+            return "unsure" if _pid_core(staged_pid) == _pid_core(pid) else "other"
+        return "unsure" if not same_capture and staged_date and date and staged_date != date else ""
 
     def _show_case_conflict(self) -> None:
-        if self._case_conflict() == "other":
+        conflict = self._case_conflict()
+        if conflict == "changed":
+            assert self._queue_case is not None
+            self._set_error(
+                f"暫存的 {len(self._queue)} 筆病灶是以病歷號 {self._queue_case[0]} 加入，目前改為 "
+                f"{self._pid_field.text().strip()}。加入或傳送前須確認。",
+                relayout=False,
+            )
+            self._case_error = True
+        elif conflict == "other":
             staged_pid = self._queue_case[0] if self._queue_case else ""
             self._set_error(
                 f"暫存的 {len(self._queue)} 筆病灶屬於病歷號 {staged_pid}，不是目前的 "
@@ -1068,6 +1133,7 @@ class PopupWindow(QWidget):
 
     def _staged_case_confirmed(self) -> bool:
         """Asked before staged findings are joined by another one or sent."""
+        self._complete_staged_case()
         conflict = self._case_conflict()
         if not conflict:
             return True
@@ -1084,18 +1150,28 @@ class PopupWindow(QWidget):
         assert self._queue_case is not None
         staged_pid, staged_date = self._queue_case
         now = f"目前是病歷號 {pid}（{self._date_field.text().strip() or '攝影日期未辨識'}）。"
+        if not staged_pid:
+            staged = "加入時沒有讀到病歷號，"
+        elif staged_pid.upper() != pid.upper():
+            staged = f"加入時是病歷號 {staged_pid}（{staged_date or '攝影日期未辨識'}），"
+        else:
+            staged = f"攝影日期是 {staged_date}，"
         seq = self._capture_seq
         answer = QMessageBox.question(
             self, "確認暫存病灶的病人",
-            f"暫存的 {len(self._queue)} 筆病灶"
-            + (f"攝影日期是 {staged_date}，" if staged_pid else "加入時沒有讀到病歷號，")
-            + now + "\n\n確定這些病灶都屬於目前的病人與檢查嗎？",
+            f"暫存的 {len(self._queue)} 筆病灶{staged}{now}"
+            + "\n\n確定這些病灶都屬於目前的病人與檢查嗎？"
+            + ("" if conflict != "changed" else "\n只有在更正讀錯的病歷號時才選「是」。"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if answer != QMessageBox.StandardButton.Yes or seq != self._capture_seq:
+        if (
+            answer != QMessageBox.StandardButton.Yes
+            or seq != self._capture_seq
+            or pid != self._pid_field.text().strip()  # read or typed while the question was open
+        ):
             return False
-        self._queue_case = None
+        self._bind_staged_case()
         self._render_queue(relayout=False)
         return True
 
@@ -1114,6 +1190,7 @@ class PopupWindow(QWidget):
         if not self._staged_case_confirmed():
             return
         self._queue.append(f)
+        self._bind_staged_case()  # from now on, not only from the next capture
         self._render_queue(relayout=False)
         self._reset_current_fields(keep_side=True, relayout=False)
         self._set_footer_status(f"已加入暫存（目前共 {len(self._queue)} 筆）", "success")

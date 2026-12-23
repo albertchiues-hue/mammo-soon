@@ -766,8 +766,91 @@ def test_correcting_the_chart_number_in_one_capture_keeps_its_findings(two_patie
     b.capture("1111117")
     b.stage()
     b.popup._select_pid("1111111")
+    b.answer = QMessageBox.StandardButton.Yes
     b.popup._send_to_clipboard()
-    assert b.sent[0]["pidCandidates"] == ["1111111"] and not b.questions
+    assert b.sent[0]["pidCandidates"] == ["1111111"] and len(b.questions) == 1
+    assert "1111117" in b.questions[0] and "1111111" in b.questions[0]
+
+
+@pytest.mark.parametrize("how", ["typed", "candidate"])
+def test_changed_chart_number_does_not_take_the_staged_findings_along(two_patients, how) -> None:
+    """Same capture: the findings were staged for 1111111, then the field shows another number."""
+    b = two_patients
+    b.capture("1111111")
+    b.stage()
+    if how == "typed":
+        b.popup._pid_field.setText("2222222")
+        b.popup._on_pid_edited()
+    else:
+        b.popup._select_pid("2222222")
+    assert "1111111" in b.popup._error_banner._text_lbl.text() and "PID 1111111" in b.popup._queue_title.text()
+    b.popup._send_to_clipboard()
+    assert b.stage("3.5") == 1
+    assert b.sent == [] and len(b.questions) == 2  # answered No
+
+    b.popup.hide()
+    b.popup.trigger_at_cursor(10, 10)  # the change that was not confirmed is not taken over either
+    b.read("2222222")
+    b.fill()
+    b.popup._send_to_clipboard()
+    assert b.sent == [] and len(b.questions) == 2 and b.popup._queue_case[0] == "1111111"
+
+    b.capture("1111111")
+    b.popup._send_to_clipboard()
+    assert b.sent[0]["pidCandidates"] == ["1111111"]
+
+
+def test_changing_the_number_back_or_confirming_once_needs_no_more_questions(two_patients) -> None:
+    b = two_patients
+    b.capture("1111111")
+    b.stage()
+    b.popup._select_pid("2222222")
+    b.popup._select_pid("1111111")
+    assert b.popup._error_banner.isHidden() and b.stage("3.5") == 2 and not b.questions
+    b.popup._select_pid("1111112")
+    b.answer = QMessageBox.StandardButton.Yes
+    assert b.stage("4.5") == 3 and len(b.questions) == 1 and "PID 1111112" in b.popup._queue_title.text()
+    b.popup._send_to_clipboard()
+    assert b.sent[0]["pidCandidates"] == ["1111112"] and len(b.questions) == 1
+
+
+def test_number_read_while_the_question_is_open_is_not_covered_by_the_answer(two_patients, monkeypatch) -> None:
+    b = two_patients
+    b.capture("1111111")
+    b.stage()
+    b.popup._select_pid("2222222")
+
+    def question(*_a):
+        b.popup._pid_field.setText("3333333")
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    b.popup._send_to_clipboard()
+    assert b.sent == [] and b.popup._queue_case[0] == "1111111"
+
+
+def test_findings_staged_before_the_number_was_read_get_the_number_of_that_capture(two_patients) -> None:
+    b = two_patients
+    b.popup.hide()
+    b.popup.trigger_at_cursor(10, 10)
+    b.stage()  # recognition is still running
+    b.read("1111111")
+    b.popup.hide()
+    b.capture("2222222")
+    b.popup._send_to_clipboard()
+    assert b.sent == [] and "1111111" in b.popup._error_banner._text_lbl.text() and not b.questions
+
+
+def test_same_number_without_leading_zeros_is_asked_about_not_refused(two_patients) -> None:
+    b = two_patients
+    b.capture("0012345")
+    b.stage()
+    b.capture("12345")
+    b.popup._send_to_clipboard()
+    assert b.sent == [] and len(b.questions) == 1 and "0012345" in b.questions[0]
+    b.answer = QMessageBox.StandardButton.Yes
+    b.popup._send_to_clipboard()
+    assert b.sent[0]["pidCandidates"] == ["12345"]
 
 
 @pytest.mark.parametrize(
@@ -812,3 +895,55 @@ def test_window_counts_as_in_use_while_hidden_for_a_grab(two_patients, monkeypat
     b.popup._apply_snip_result(None)
     b.popup.hide()
     assert not b.popup.in_use
+
+
+@pytest.mark.parametrize("broken", ["ocr", "overlay"])
+def test_failed_region_recognition_brings_the_window_back(two_patients, monkeypatch, broken) -> None:
+    b, app = two_patients, _get_qapp()
+    marked = []
+
+    def fail(*_a):
+        raise RuntimeError("no screen")
+
+    def overlay(_parent, _x, _y, done):
+        if broken == "overlay":
+            fail()
+        marked.append(done)
+
+    monkeypatch.setattr("workstation.ui_popup.SnipOverlay", overlay)
+    monkeypatch.setattr("workstation.ui_popup.ocr_region_snip", fail)
+    monkeypatch.setattr("workstation.ui_popup._REGRAB_DELAY_MS", 0)
+    b.capture("1111111")
+    b.popup._start_snip()
+    for done in marked:
+        done((0, 0, 50, 50))
+    for _ in range(200):
+        app.processEvents()
+        if b.popup.isVisible():
+            break
+        time.sleep(0.01)
+    assert b.popup.isVisible() and "框選辨識失敗" in b.popup._error_banner._text_lbl.text()
+    b.popup.hide()
+    assert not b.popup.in_use
+
+
+def test_region_result_of_an_older_capture_is_dropped(two_patients, monkeypatch) -> None:
+    b, app = two_patients, _get_qapp()
+    monkeypatch.setattr("workstation.ui_popup.SnipOverlay", lambda *_a: None)
+    b.capture("1111111")
+    b.popup._start_snip()
+    old = b.popup._capture_seq
+    b.capture("2222222")
+    b.popup._snip_done.emit(old, ([_meas("9.9", "viewport")], []))
+    app.processEvents()
+    assert not b.popup._measurements and b.popup._size_field.text() == b.popup._dist_field.text() == ""
+
+
+def test_closed_overlay_counts_as_cancelled() -> None:
+    from workstation.ui_snip import SnipOverlay
+
+    _get_qapp()
+    done = []
+    overlay = SnipOverlay(None, 10, 10, done.append)
+    overlay.close()
+    assert done == [None]
