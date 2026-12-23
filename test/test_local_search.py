@@ -233,6 +233,36 @@ def test_cancelled_between_the_two_clicks_does_not_finish_the_double_click(desk,
     assert out.status == "failed" and not out.safe_to_continue and "人工確認" in out.summary
 
 
+def test_opening_switched_off_while_the_row_is_read_only_finds_the_patient(desk, reader) -> None:
+    allowed = [True]
+
+    def read(call: int, text: str) -> str:
+        allowed[0] = False  # the user takes the tick away while OCR is running
+        return text
+
+    reader.override = read
+    out = run(desk, reader, may_open=lambda: allowed[0])
+    assert (out.status, out.double_clicked, out.safe_to_continue) == ("found", False, True) and not desk.row_clicks
+
+
+def test_opening_switched_off_right_before_the_click_does_not_open(desk, reader) -> None:
+    moves = []
+    desk.on_move = lambda: moves.append(desk.mouse)
+    out = run(desk, reader, may_open=lambda: len(moves) < 3)  # list button, Search, then the row
+    assert len(moves) == 3 and not desk.row_clicks
+    assert (out.status, out.double_clicked, out.safe_to_continue) == ("superseded", False, True)
+
+
+def test_opening_switched_off_between_the_clicks_does_not_finish_the_double_click(desk, reader) -> None:
+    out = run(desk, reader, may_open=lambda: not desk.row_clicks)
+    assert len(desk.row_clicks) == 1 and not out.double_clicked and not out.safe_to_continue
+
+
+def test_called_off_at_the_last_question_does_not_click(desk, reader) -> None:
+    out = run(desk, reader, begin_opening=lambda: False)
+    assert out.status == "superseded" and out.safe_to_continue and not desk.row_clicks
+
+
 # ---------------------------------------------------------------- a list without a selection
 
 

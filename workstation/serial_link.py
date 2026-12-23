@@ -12,7 +12,7 @@ search requests right to left over the same cable at the same time:
                              "status": "accepted|duplicate|stale|busy|paused|disabled|invalid|error"}
   Right -> Left cancel:     {"mammo_serial": 1, "type": "search_cancel", "id": "<request id>"}
   Left -> Right cancel_ack: {"mammo_serial": 1, "type": "cancel_ack", "id": "<request id>",
-                             "status": "cancelled|finished|unknown"}
+                             "status": "cancelled|unknown|opening|finished|disabled|error"}
 
 "listening" is the workstation's offer to take searches. It is repeated as a heartbeat, so the
 right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
@@ -21,6 +21,7 @@ Either side may be an older version: unknown fields and frame types are ignored.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -44,6 +45,8 @@ HEARTBEAT_S = 2.0
 LISTENING_TTL_S = 3 * HEARTBEAT_S + 0.5
 # How long an idle reader waits before looking at the port again
 _RX_POLL_S = 0.008
+# Searches the right PC can still call off on the port it used for them
+_REMEMBERED_SEARCHES = 32
 
 _RE_COM_PORT = re.compile(r"^COM(\d+)$", re.IGNORECASE)
 
@@ -568,10 +571,11 @@ class WorkstationComLink:
 
     def _answer_cancel(self, channel: SerialChannel, msg: dict[str, Any]) -> None:
         listener, rid = self._listener, str(msg.get("id") or "")
+        # Never "unknown" from here: that would say for certain that nothing was opened
         try:
-            status = listener.cancel(rid) if listener is not None and listener.cancel is not None else "unknown"
+            status = listener.cancel(rid) if listener is not None and listener.cancel is not None else "disabled"
         except Exception:
-            status = "unknown"
+            status = "error"
         channel.send({"mammo_serial": 1, "type": "cancel_ack", "id": rid, "status": status})
 
     # --- taking searches ---
@@ -840,6 +844,8 @@ class SerialReceiverManager:
         self._sup_thread: threading.Thread | None = None
         self._active_ports: dict[str, threading.Thread] = {}
         self._open_ports: dict[str, _RightPort] = {}
+        # Where each recent search was sent, whether or not it was answered
+        self._search_ports: OrderedDict[str, list[_RightPort]] = OrderedDict()
 
     def active_ports(self) -> list[str]:
         with self._ctl_lock:
@@ -1006,6 +1012,7 @@ class SerialReceiverManager:
         rid = request_id_of(packet)
         result = SearchSendResult("no_listener")
         for rp in self._listening():
+            self._note_search(rid, rp)  # first: it may arrive although we see no reply
             try:
                 reply = rp.channel.request(
                     {"mammo_serial": 1, "type": "search", "id": rid, "packet": packet},
@@ -1023,10 +1030,23 @@ class SerialReceiverManager:
             rp.listening_until = 0.0  # not trusted again until its next heartbeat
         return result
 
+    def _note_search(self, rid: str, rp: _RightPort) -> None:
+        with self._ctl_lock:
+            ports = self._search_ports.setdefault(rid, [])
+            if rp not in ports:
+                ports.append(rp)
+            while len(self._search_ports) > _REMEMBERED_SEARCHES:
+                self._search_ports.popitem(last=False)
+
     def cancel_search(self, request_id: str) -> str:
-        """Call off an accepted search whose images are not open yet. Returns the cancel_ack status,
-        or "no_listener" when no workstation answered (an older one does not know the message)."""
-        for rp in self._listening():
+        """Call off a search whose images are not open yet. Returns the cancel_ack status, or
+        "no_listener" when no workstation answered (an older one does not know the message).
+
+        The port the search went out on is asked first, also when its reply was lost and the port
+        therefore does not count as listening until the next heartbeat."""
+        with self._ctl_lock:
+            ports = [rp for rp in self._search_ports.get(request_id, ()) if rp.channel.is_open]
+        for rp in ports + [rp for rp in self._listening() if rp not in ports]:
             try:
                 reply = rp.channel.request(
                     {"mammo_serial": 1, "type": "search_cancel", "id": request_id},

@@ -44,7 +44,10 @@ class SearchCancelled(SearchStopped):
 
 
 class SearchSuperseded(SearchStopped):
-    """RIS moved on to another patient before these images were opened."""
+    """RIS moved on, or opening was switched off, before the first click on the patient."""
+
+
+_MOVED_ON = "RIS 已換下一筆或接收已暫停，略過這次開片。"
 
 
 # ---------------------------------------------------------------- text
@@ -288,12 +291,18 @@ class LocalSearch:
         *,
         open_images: bool = True,
         superseded: Callable[[], bool] = lambda: False,
+        may_open: Callable[[], bool] = lambda: True,
+        begin_opening: Callable[[], bool] | None = None,
     ) -> SearchOutcome:
-        run = _Run(self._desk, self._read_line, self._t, cal, request, superseded)
+        """`may_open` is asked again before each click on the patient: the user may switch opening
+        off during the search. `begin_opening` is the last question before the first click; False
+        means called off, and after True nobody may report the search as cancelled any more."""
+        run = _Run(self._desk, self._read_line, self._t, cal, request, superseded, may_open,
+                   begin_opening or (lambda: not superseded()))
         try:
             summary, detail = run.execute(open_images)
             return SearchOutcome(
-                "opened" if open_images else "found", summary, detail, run.double_clicked, True, run.marks
+                "opened" if run.double_clicked else "found", summary, detail, run.double_clicked, True, run.marks
             )
         except SearchSuperseded as exc:
             return SearchOutcome("superseded", str(exc), "", False, not run.touched or run.at_rest(), run.marks)
@@ -311,13 +320,16 @@ class LocalSearch:
 
 class _Run:
     def __init__(self, desk: Desktop, read_line: LineReader, timing: Timing, cal: Calibration,
-                 request: SearchRequest, superseded: Callable[[], bool]) -> None:
+                 request: SearchRequest, superseded: Callable[[], bool], may_open: Callable[[], bool],
+                 begin_opening: Callable[[], bool]) -> None:
         self.desk = desk
         self.read_line = read_line
         self.t = timing
         self.cal = cal
         self.request = request
         self.superseded = superseded
+        self.may_open = may_open
+        self.begin_opening = begin_opening
         self.touched = False   # a key or click has been sent
         self.clicks = 0        # clicks on the patient row
         self.marks: dict[str, float] = {}
@@ -353,7 +365,7 @@ class _Run:
 
     def give_way(self) -> None:
         if self.superseded():
-            raise SearchSuperseded("RIS 已換下一筆或接收已暫停，略過這次開片。")
+            raise SearchSuperseded(_MOVED_ON)
 
     def securview_in_front(self) -> tuple[int, Program]:
         window = self.desk.foreground()
@@ -523,7 +535,7 @@ class _Run:
             valid_identifier(expected) and readings == [expected, expected],
             f"第一列病歷號核對未通過，未開片。\n預期 {expected}　讀值 {readings[0] or '—'} / {readings[1] or '—'}",
         )
-        if not open_images:
+        if not (open_images and self.may_open()):
             return "已找到檢查，第一列病歷號相符。", f"病歷號 {expected}"
         self.open_row(window, second)
         return self.verify_images()
@@ -611,7 +623,10 @@ class _Run:
             "反白位置或內容改變，未開片。",
         )
         require_target()
-        self.give_way()
+        if not self.may_open():
+            raise SearchSuperseded("自動開啟影像已關閉，未開片。")
+        if not self.begin_opening():
+            raise SearchSuperseded(_MOVED_ON)
         clicked = self.desk.now()
         self.desk.click()
         self.clicks = 1
@@ -619,7 +634,9 @@ class _Run:
         # The first click may clear the highlight, so only the target is checked again
         require_target()
         # Not give_way(): what one click did to SecurView is for a human to look at
-        self.check(not self.superseded(), "點第一下後 RIS 換單或接收停止，未完成雙擊。")
+        self.check(
+            not self.superseded() and self.may_open(), "點第一下後 RIS 換單、接收停止或自動開片關閉，未完成雙擊。"
+        )
         self.check(self.desk.now() - clicked < self.desk.double_click_s(), "雙擊逾時，已停止。")
         self.desk.click()
         self.clicks = 2

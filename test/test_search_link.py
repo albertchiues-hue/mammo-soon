@@ -358,6 +358,74 @@ def test_cancel_after_the_search_is_too_late_and_leaves_other_searches_alone() -
     assert seen == [False]
 
 
+def test_older_order_arriving_after_receiving_was_off_and_on_again_is_stale() -> None:
+    bench = Bench()
+    late, newer = encode_request(new_request("1")), encode_request(new_request("2"))
+    assert bench.receiver.submit(newer) == "accepted"
+    bench.work()
+    bench.receiver.stop()
+    bench.receiver.start()
+    assert bench.receiver.submit(late) == "stale"
+    bench.clip.put(late)
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs and bench.receiver.submit(encode_request(new_request("3"))) == "accepted"
+
+
+def test_clock_set_back_by_an_hour_does_not_refuse_every_later_order(monkeypatch) -> None:
+    monkeypatch.setattr(search_packet, "_last_stamp", 0)
+    clock = [1_797_465_600_000_000_000]
+    monkeypatch.setattr(search_packet.time, "time_ns", lambda: clock[0])
+    bench = Bench()
+    assert bench.receiver.submit(encode_request(new_request("1"))) == "accepted"
+    bench.work()
+    clock[0] -= 3600 * 1_000_000_000
+    assert bench.receiver.submit(encode_request(new_request("2"))) == "accepted"
+
+
+def test_cancel_after_the_click_on_the_patient_is_not_reported_as_cancelled() -> None:
+    """The images are open or about to be; the right PC must not send the same order again."""
+    bench, request, answers = Bench(), new_request("1"), []
+
+    def during(control) -> None:
+        assert control.begin_opening()
+        answers.append(bench.receiver.cancel(request.request_id))
+        assert control()  # between the two clicks this still stops the second
+
+    bench.during = during
+    bench.receiver.submit(encode_request(request))
+    bench.work()
+    assert answers == ["opening"] and bench.receiver.cancel(request.request_id) == "finished"
+
+
+def test_a_search_reported_as_cancelled_can_no_longer_click() -> None:
+    bench, request, clicked = Bench(), new_request("1"), []
+
+    def during(control) -> None:
+        assert bench.receiver.cancel(request.request_id) == "cancelled"
+        clicked.append(control.begin_opening())
+
+    bench.during = during
+    bench.outcome = SearchOutcome("superseded", "x")
+    bench.receiver.submit(encode_request(request))
+    bench.work()
+    assert clicked == [False] and bench.receiver.cancel(request.request_id) == "unknown"
+
+
+@pytest.mark.parametrize("interrupt", ["set_blocked", "set_paused"])
+def test_requests_dropped_by_the_report_window_were_never_searched(interrupt) -> None:
+    bench, first, second = Bench(), new_request("1"), new_request("2")
+
+    def during(_control) -> None:
+        bench.receiver.submit(encode_request(second))
+        getattr(bench.receiver, interrupt)(True)
+
+    bench.during, bench.outcome = during, SearchOutcome("superseded", "x")
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+    assert [r.accession for r in bench.ran] == ["1"]
+    assert [bench.receiver.cancel(r.request_id) for r in (first, second)] == ["unknown", "unknown"]
+
+
 def test_unsafe_outcome_stops_receiving() -> None:
     bench = Bench()
     bench.outcome = SearchOutcome("failed", "wrong images", double_clicked=True, safe_to_continue=False)
@@ -459,6 +527,37 @@ def test_cancel_over_com_and_to_a_workstation_that_does_not_know_it(cable) -> No
     cable.left.stop_listening()
     assert wait_for(lambda: not cable.right.listening_ports())
     assert cable.right.cancel_search("c" * 32) == "no_listener"
+
+
+def test_search_whose_reply_was_lost_is_called_off_on_the_same_port(cable) -> None:
+    bench, request = Bench(), new_request()
+
+    def handle(packet: str) -> str:
+        status = bench.receiver.submit(packet)
+        time.sleep(0.4)  # the right PC gives up waiting
+        return status
+
+    cable.left._heartbeat_s = 30.0  # no heartbeat in between makes the port count as listening again
+    cable.left.start_listening(handle, "auto", bench.receiver.cancel)
+    assert wait_for(cable.right.listening_ports)
+    assert cable.right.send_search(encode_request(request)).status == "ack_timeout"
+    assert not cable.right.listening_ports()
+    assert wait_for(lambda: cable.right.cancel_search(request.request_id) == "cancelled", 2.0)
+    seen = []
+    bench.during = lambda control: seen.append((control(), control.begin_opening()))
+    bench.work()
+    assert seen == [(True, False)]
+
+
+def test_workstation_that_cannot_tell_never_says_that_nothing_was_opened(cable) -> None:
+    def broken(_rid: str) -> str:
+        raise RuntimeError
+
+    cable.left.start_listening(lambda _packet: "accepted", "auto", broken)
+    assert wait_for(cable.right.listening_ports)
+    assert cable.right.cancel_search("a" * 32) == "error"
+    cable.left._listener = None
+    assert cable.right.cancel_search("a" * 32) == "disabled"
 
 
 def test_no_listener_is_known_without_waiting(cable) -> None:
