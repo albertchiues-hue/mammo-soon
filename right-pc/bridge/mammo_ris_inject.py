@@ -16,6 +16,9 @@ Safety & replacement rules:
   * If the Exam box is non-empty and the two-line anchor is missing, nothing is
     written automatically; the caller gets ANCHOR_NOT_FOUND (with hasLine1 and
     existingLen) so the user can choose replace_from_line1 / replace_all / append.
+  * The assistant's temp-saved draft (report_generator.staged_report) is replaced as a
+    whole. If it was edited and a comparison, density, technique or opening of its own
+    would stay above the formal report, the caller gets STAGED_TEXT_EDITED and asks the same.
 """
 
 from __future__ import annotations
@@ -52,6 +55,9 @@ _DEFAULT_SELECTORS: Dict[str, str] = {
     "examCaption": TARGET_CAPTION,
 }
 
+# Nothing was written and the physician can choose another mode.
+CHOICE_ERRORS = ("ANCHOR_NOT_FOUND", "STAGED_TEXT_EDITED")
+
 ERROR_MESSAGES: Dict[str, str] = {
     "BRIDGE_NOT_RUNNING": "找不到 RIS 外掛連線，請確認 Java 報告系統 (RIS) 已開啟並已安裝橋接模組",
     "AGENT_TOO_OLD": "RIS 外掛版本過舊，請重新安裝 Mammo Soon 右側橋接後重開 RIS",
@@ -61,6 +67,7 @@ ERROR_MESSAGES: Dict[str, str] = {
     "REPORT_EDITOR_NOT_FOUND": "找不到 RIS 的 Exam 輸入欄，請先在 RIS 開啟該筆報告",
     "REPORT_EDITOR_NOT_EDITABLE": "RIS 的 Exam 欄目前無法編輯",
     "ANCHOR_NOT_FOUND": "RIS Exam 欄已有內容，且未偵測到預設兩句陰性範本",
+    "STAGED_TEXT_EDITED": "RIS Exam 欄的助理暫存內容已被修改，無法自動合併",
     "READ_ONLY_MODE": "RIS 外掛為唯讀模式",
     "EDT_TIMEOUT": "RIS 忙碌中沒有回應，未寫入，請再試一次",
     "EDT_OUTCOME_UNKNOWN": "RIS 回應逾時，可能已寫入：請先在 RIS 確認 Exam 欄內容，勿直接重試",
@@ -91,6 +98,7 @@ class InjectResult:
             "existingLen": self.raw.get("existingLen", 0),
             "existingHash": self.raw.get("existingHash", ""),
             "hasLine1": bool(self.raw.get("hasLine1", False)),
+            "stagedEdited": self.error == "STAGED_TEXT_EDITED",
             "hasBoilerplateAnchor": bool(self.raw.get("hasBoilerplateAnchor", False)),
             "action": self.raw.get("action", ""),
             "caption": self.raw.get("caption", ""),
@@ -157,37 +165,72 @@ def find_boilerplate_anchor(existing_text: str) -> Tuple[int, bool]:
     return first_line1_idx, False
 
 
-def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
-    """Remove only recognized template lines that the new full report replaces."""
-    opening = r"(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?) on both craniocaudal and mediolateral oblique views was performed smoothly\. it reveals:"
+# The lines report_generator writes, after _norm_boilerplate_line.
+_OPENING = (r"(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?)"
+            r" on both craniocaudal and mediolateral oblique views was performed smoothly\. it reveals:")
+_TECHNIQUE = (r"technique: (?:conventional 2d \+ digital breast tomosynthesis \(3d\) \+ synthesized 2d \(s2d\)"
+              r"|full-field digital mammography(?: \+ digital breast tomosynthesis \(3d\))?)")
+_COMPARISON = (r"comparison with previous study(?::\s*(?:yes:?|no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片"
+               r"|第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:)))?")
+_COMPARISON_ROW = r"20\d{0,2}/\d{0,2}/\d{0,2}\s*:?\s*(?:bi-rads category\s*[0-6]?[abc]?|外院片)?"
+# The RIS template and reports from before the v2025 wording.
+_OLD_DENSITY = r"breast composition categories: [a-d] - [^.]+\."
+# report_generator.density_line, in the assistant's temp-saved draft or a formal report.
+_DENSITY = (r"breast density: [a-d] - (?:there are scattered areas of fibroglandular density"
+            r"|the breasts? (?:is|are) (?:almost entirely fatty|heterogeneously dense, which may obscure small masses"
+            r"|extremely dense, which lowers the sensitivity of mammography))\.")
+# report_generator.staged_report above its two benign lines, exactly and in order.
+_STAGED = re.compile("\n".join((
+    _OPENING, "", rf"(?:{_TECHNIQUE}\n)?comparison with previous study: (?:no (?:第一次篩檢|無法取得舊片)|yes:"
+    r"(?:\n20\d\d/\d\d/\d\d(?: : (?:bi-rads category (?:[0-6]|4[abc])|外院片))?)+)", _DENSITY)) + r"\n*")
+# What must not survive above a formal report unless the physician says so.
+_REPORT_PART = re.compile(r"(?:breast density|breast composition categories|technique|comparison)\b"
+                          r"|\d{2,4}/\d{0,2}/\d{0,2}|.*\bon both craniocaudal and mediolateral oblique views\b")
+
+
+def _is_staged(prefix: list[str]) -> bool:
+    """Only the assistant's temp-saved draft has this density label above the two benign lines.
+
+    A formal report has the label too, but replaces the two benign lines.
+    """
+    return any(_norm_boilerplate_line(line).startswith("breast density:") for line in prefix)
+
+
+def _preserve_clinical_lines(prefix: list[str], report: str) -> tuple[list[str], bool]:
+    """(lines to keep above the new report, True when the physician must decide about them).
+
+    Removes only recognized template lines that the report replaces. The assistant's untouched
+    temp-saved draft goes completely. In an edited one the generated lines still go, but a report
+    part that somebody typed, or a comparison the report does not have, is never merged silently.
+    """
+    staged = _is_staged(prefix)
+    if staged and _STAGED.fullmatch("\n".join(_norm_boilerplate_line(line) for line in prefix)):
+        return [], False
     # Without a chosen side the report has no opening sentence but still its own density line.
-    full = bool(re.match(opening, report, re.I))
-    if not full and not re.search(r"^> breast (?:density|composition categories): [a-d] - ", report, re.I | re.M):
-        return prefix
-    technique = full or bool(re.search(r"^> technique: ", report, re.I | re.M))
+    full = bool(re.match(_OPENING, report, re.I))
+    if not staged and not full and not re.search(
+            r"^> breast (?:density|composition categories): [a-d] - ", report, re.I | re.M):
+        return prefix, False
+    technique = staged or full or bool(re.search(r"^> technique: ", report, re.I | re.M))
     kept = []
     comparison = False
     for raw in prefix:
         line = _norm_boilerplate_line(raw)
-        if comparison and re.fullmatch(r"20\d{0,2}/\d{0,2}/\d{0,2}\s*:?\s*(?:bi-rads category\s*[0-6]?[abc]?|外院片)?", line):
+        if comparison and re.fullmatch(_COMPARISON_ROW, line):
             continue
-        comparison = ("> Comparison with previous study" in report and bool(re.fullmatch(
-            r"comparison with previous study(?::\s*(?:yes:?|no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片|第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:)))?", line)))
-        if (comparison or (full and re.fullmatch(opening, line))
-                or (technique and re.fullmatch(r"technique: (?:conventional 2d \+ digital breast tomosynthesis \(3d\) \+ synthesized 2d \(s2d\)|full-field digital mammography(?: \+ digital breast tomosynthesis \(3d\))?)", line))
-                # The RIS template and reports from before the v2025 wording.
-                or re.fullmatch(r"breast composition categories: [a-d] - [^.]+\.", line)
-                # report_generator.density_line, in the assistant's temp-saved draft or a formal report.
-                or re.fullmatch(r"breast density: [a-d] - (?:there are scattered areas of fibroglandular density"
-                                r"|the breasts? (?:is|are) (?:almost entirely fatty"
-                                r"|heterogeneously dense, which may obscure small masses"
-                                r"|extremely dense, which lowers the sensitivity of mammography))\.", line)
+        comparison = "> Comparison with previous study" in report and bool(re.fullmatch(_COMPARISON, line))
+        if (comparison or ((full or staged) and re.fullmatch(_OPENING, line))
+                or (technique and re.fullmatch(_TECHNIQUE, line))
+                or re.fullmatch(_OLD_DENSITY, line)
+                or re.fullmatch(_DENSITY, line)
                 or (line.startswith("s/p ") and line in report.lower())):
             continue
         kept.append(raw)
     while kept and not kept[-1].strip():
         kept.pop()
-    return kept
+    while staged and kept and not kept[0].strip():
+        kept.pop(0)
+    return kept, staged and any(_REPORT_PART.match(_norm_boilerplate_line(line)) for line in kept)
 
 
 def replace_mammo_boilerplate(
@@ -208,7 +251,9 @@ def replace_mammo_boilerplate(
     idx, has_both = find_boilerplate_anchor(norm_existing)
     if has_both:
         lines = norm_existing.split("\n")
-        prefix = _preserve_clinical_lines(lines[:idx], clean_new)
+        prefix, unclear = _preserve_clinical_lines(lines[:idx], clean_new)
+        if unclear:
+            return None, "STAGED_TEXT_EDITED", idx, True
         merged = ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
         return merged, "replaced_boilerplate", idx, True
 
@@ -216,7 +261,10 @@ def replace_mammo_boilerplate(
 
 
 def replace_from_line1(existing_text: str, new_report: str) -> Optional[str]:
-    """Replace from Line 1 of the boilerplate downward to the end of existing_text."""
+    """Replace from Line 1 of the boilerplate downward to the end of existing_text.
+
+    This is the physician's own choice, so lines above it that need a decision are kept.
+    """
     clean_new = (new_report or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     if not clean_new.strip():
         return None
@@ -224,7 +272,7 @@ def replace_from_line1(existing_text: str, new_report: str) -> Optional[str]:
     idx, _ = find_boilerplate_anchor(norm_existing)
     if idx < 0:
         return None
-    prefix = _preserve_clinical_lines(norm_existing.split("\n")[:idx], clean_new)
+    prefix, _unclear = _preserve_clinical_lines(norm_existing.split("\n")[:idx], clean_new)
     return ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
 
 
@@ -701,7 +749,7 @@ def inject_mammo_report(
 
     Modes:
       - ``mammo_replace`` (default): replace the 2 boilerplate lines and all text below them,
-        or fill directly if Exam box is empty; fails with ``ANCHOR_NOT_FOUND`` otherwise.
+        or fill directly if Exam box is empty; fails with one of ``CHOICE_ERRORS`` otherwise.
       - ``replace_from_line1``: replace from Line 1 downward.
       - ``replace_all``: overwrite entire Exam box.
       - ``append``: append to end of Exam box.

@@ -581,19 +581,93 @@ def test_every_v2025_density_line_is_replaced(density):
     for side in "BRL":
         staged = f"{density_line(side, density)}\n{MARKERS}"
         assert ris.replace_mammo_boilerplate(staged, formal)[0] == formal
-    # Words a person added are not a template line and stay.
+    # Words a person added are never dropped, but two density lines are never written silently either.
     note = density_line("B", density)[:-1] + "; implant."
-    assert ris.replace_mammo_boilerplate(f"{note}\n{MARKERS}", formal)[0] == f"{note}\n{formal}"
+    assert ris.replace_mammo_boilerplate(f"{note}\n{MARKERS}", formal)[:2] == (None, "STAGED_TEXT_EDITED")
+    assert ris.replace_from_line1(f"{note}\n{MARKERS}", formal) == f"{note}\n{formal}"
 
 
-def test_formal_report_without_a_side_leaves_no_second_density():
-    """It has no opening sentence, so the staged one stays, but each other line only once."""
-    staged = staged_report("自費", "B", "> Comparison with previous study: No 第一次篩檢")
-    formal = report_header("自費", "", FORMAL_COMPARISON, "b") + "\n> Left breast: synthetic finding."
-    merged = ris.replace_mammo_boilerplate(staged, formal)[0]
-    assert merged == staged.split("\n")[0] + "\n" + formal
-    # A pasted note without a header still removes nothing above the marker lines.
-    assert ris.replace_mammo_boilerplate(staged, "> note")[0] == staged.split(MARKERS)[0] + "> note"
+def _staged(comparison="> Comparison with previous study: No 第一次篩檢", order=ORDER, side="B"):
+    return staged_report(order, side, comparison)
+
+
+@pytest.mark.parametrize("formal", [
+    report_header(ORDER, "", FORMAL_COMPARISON, "b") + "\n> Left breast: synthetic finding.",
+    report_header(ORDER, "", "", "d") + "\n> Left breast: synthetic finding.",
+    report_header(ORDER, "B", "", "d") + "\n> Left breast: synthetic finding.",
+    report_header(ORDER, "B", "> Comparison: 首篩", "a") + "\n> Left breast: synthetic finding.",
+    "> note",
+])
+@pytest.mark.parametrize("staged", [
+    _staged(), _staged("> Comparison with previous study: No 無法取得舊片"), _staged(order="自費"), _staged(order="Mammography"),
+    _staged(pipeline.stage_comparison(FOUND), side="L"),
+    _staged("> Comparison with previous study: Yes:\n>    2023/03/01 : 外院片\n>    2021/02/03", side="R"),
+    _staged().replace(density_line("B"), density_line("B", "d")),
+    _staged().replace("\n", "  \r\n"),
+])
+def test_untouched_staged_draft_is_replaced_completely(staged, formal):
+    """R02, R03, H8: no staged opening, density or comparison outlives the formal report."""
+    assert ris.replace_mammo_boilerplate(staged, formal)[0] == formal
+    assert ris.replace_from_line1(staged, formal) == formal
+
+
+def test_text_typed_into_a_staged_draft_is_kept_without_the_generated_lines():
+    formal = report_header(ORDER, "", FORMAL_COMPARISON, "b") + "\n> Left breast: synthetic finding."
+    staged = _staged(pipeline.stage_comparison(FOUND))
+    for edited in ("Clinical history: synthetic\n" + staged,
+                   staged.replace(density_line("B"), "Clinical history: synthetic\n" + density_line("B")),
+                   staged.replace("\n\n", "\n\nClinical history: synthetic\n")):
+        merged, status, _idx, _line1 = ris.replace_mammo_boilerplate(edited, formal)
+        assert (merged, status) == ("Clinical history: synthetic\n" + formal, "replaced_boilerplate")
+
+
+@pytest.mark.parametrize("old, new, formal_comparison", [
+    # The physician's report has no comparison, but somebody worked on the staged one.
+    ("Clinical", "Clinical", ""),
+    (density_line("B"), "> Breast density: B - scattered, synthetic wording.", FORMAL_COMPARISON),
+    ("BI-RADS category 2", "BI-RADS category 2, synthetic remark", FORMAL_COMPARISON),
+    ("performed smoothly", "performed with difficulty", FORMAL_COMPARISON),
+])
+def test_edited_report_parts_in_a_staged_draft_ask_the_physician(old, new, formal_comparison):
+    staged = "Clinical history: synthetic\n" + _staged(pipeline.stage_comparison(FOUND))
+    assert old in staged
+    edited = staged.replace(old, new)
+    formal = report_header(ORDER, "B", formal_comparison, "b") + "\n> Left breast: synthetic finding."
+    assert ris.replace_mammo_boilerplate(edited, formal)[0:2] == (None, "STAGED_TEXT_EDITED")
+    # Chosen by the physician: what somebody typed stays, the generated lines do not.
+    chosen = ris.replace_from_line1(edited, formal)
+    assert chosen.startswith("Clinical history: synthetic\n") and chosen.endswith("\n" + formal)
+    assert chosen.count(density_line("B")) == 0
+
+
+def test_ris_template_without_a_staged_density_line_is_merged_as_before():
+    native = ("Indication: synthetic\nMammography of bilateral breasts on both craniocaudal and mediolateral oblique "
+              "views was performed smoothly. It reveals:\n" + MARKERS)
+    assert ris.replace_mammo_boilerplate(native, "> note")[0] == native.split(MARKERS)[0] + "> note"
+
+
+@pytest.mark.parametrize("density", "abcd")
+def test_density_typed_as_v2025_without_an_opening_stays_single(density):
+    """R06: a report without an opening sentence is recognised by either density label."""
+    formal = density_line("B", density) + "\n> Left breast: synthetic finding."
+    native = "Clinical history: synthetic\n> Breast composition categories: c - dense.\n" + MARKERS
+    assert ris.replace_mammo_boilerplate(native, formal)[0] == "Clinical history: synthetic\n" + formal
+
+
+def test_edited_staged_draft_is_a_choice_and_nothing_is_written(monkeypatch):
+    staged = "Clinical history: synthetic\n" + _staged()
+    commands = []
+
+    def fake_request(cmd, timeout=4.0, **params):
+        commands.append(cmd)
+        return {"ping": {"ok": True, "agentVersion": 15},
+                "read_report": {"ok": True, "patientId": "0011111", "accessionNo": "ACC-A", "reportFound": True,
+                                "reportPath": "x", "reportText": staged}}[cmd]
+
+    monkeypatch.setattr(ris, "_request", fake_request)
+    result = ris.inject_mammo_report(report_header(ORDER, "B", "", "b"), "0011111")
+    assert result.error in ris.CHOICE_ERRORS and "insert_text" not in commands
+    assert result.to_dict()["stagedEdited"] is True and result.to_dict()["hasLine1"] is True
 
 
 def _formal(kind, side, density):

@@ -505,7 +505,7 @@ class RightPcController:
         result = write("mammo_replace")
         if result is None:
             return False
-        if not result.ok and result.error == "ANCHOR_NOT_FOUND":
+        if not result.ok and result.error in mammo_ris_inject.CHOICE_ERRORS:
             mode = self.window._prompt_anchor_not_found(result.to_dict())
             if not mode or not dialog.isVisible() or self._route_structured(case):
                 return False

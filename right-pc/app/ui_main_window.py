@@ -1671,8 +1671,11 @@ class RightPcMainWindow(QWidget):
         has_line1 = bool(res_dict.get("hasLine1"))
         existing_len = int(res_dict.get("existingLen") or 0)
         box.setText(
-            f"RIS 的 Exam 欄已有 {existing_len} 字內容，且未偵測到完整的預設兩句陰性範本。\n"
-            "請選擇如何寫入本次結構化報告："
+            (f"RIS 的 Exam 欄（{existing_len} 字）是助理暫存的內容，但已被修改，其中的比較、乳房密度、技術或開頭句"
+             "與本次正式報告重複或不在正式報告內。\n「從第一句往下替換」會保留這些文字，請先核對。\n"
+             if res_dict.get("stagedEdited") else
+             f"RIS 的 Exam 欄已有 {existing_len} 字內容，且未偵測到完整的預設兩句陰性範本。\n")
+            + "請選擇如何寫入本次結構化報告："
         )
         btn_line1 = None
         if has_line1:
@@ -1742,7 +1745,7 @@ class RightPcMainWindow(QWidget):
         if self._update_ris_gate_ui() and self._auto_ris_chk.isChecked():
             inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace",
                                    expected_accession=pinfo["accessionNumber"] or None)
-            if not inj.ok and inj.error == "ANCHOR_NOT_FOUND":
+            if not inj.ok and inj.error in mammo_ris_inject.CHOICE_ERRORS:
                 d = inj.to_dict()
                 next_mode = self._prompt_anchor_not_found(d)
                 if next_mode:
