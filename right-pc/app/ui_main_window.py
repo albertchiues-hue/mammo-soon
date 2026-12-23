@@ -458,7 +458,9 @@ class RightPcMainWindow(QWidget):
         self._current_prior_case: tuple[str, str, int] | None = None
         self._claimed_case: tuple[str, str, int] | None = None  # what the last RIS write was for
         self._handoff_recorder = handoff_progress.Recorder()
+        self._claimed_acc = ""  # the RIS screen's accession of that order
         self._imaged_side = ""
+        self._side_automatic = False  # filled in from the draft, not chosen by the physician
         self._mastectomy = ()
         self._prior_loading = False
         self._order_name = ""
@@ -1092,11 +1094,24 @@ class RightPcMainWindow(QWidget):
         self._server_report_loaded = False
         self._current_prior_case = None
         self._imaged_side = ""
+        self._side_automatic = False
         self._regenerate_report()
 
     def _select_exam_side(self):
         self._imaged_side = self._exam_side.currentData()
+        self._side_automatic = False
         self._regenerate_report()
+
+    def _settle_side(self, result, *, declined=False) -> str:
+        """Take over, change or clear the side by the newest evidence. Returns what to tell the physician."""
+        before = self._exam_side.currentData()
+        side, self._side_automatic, note = prior_comparison.settle_side(
+            before, self._side_automatic, result, declined=declined)
+        self._imaged_side = side
+        self._exam_side.setCurrentIndex(self._exam_side.findData(side))
+        if side != before and before and self._report_manual_override:
+            note += "；報告已手動修改，請自行核對開頭句及內文的側別"
+        return note
 
     def _change_density(self, key):
         if not self._report_manual_override:
@@ -1162,24 +1177,22 @@ class RightPcMainWindow(QWidget):
         )
         # Before a question may stay open: the physician has the case, with the version in use so far.
         self._mark_reading(result, result.token if action == "apply" else self._applied_prior)
-        if action == "skip":
-            self._prior_note.setText("　".join(filter(None, [result.message, ref_line])))
-            self._prior_note.show()
-            return
-        if action == "ask" and not self._confirm_apply_prior(result):
-            self._prior_note.setText("　".join(filter(None, ["保留現有報告，請確認比較段", ref_line])))
-            self._prior_note.show()
-            return
-        self._prior_note.setText("　".join(filter(None, [result.message, ref_line])))
+        # The text is applied once per version, but the side is looked at every time: its evidence
+        # may have changed under the same version, and it must not outlive a draft that was declined.
+        declined = action == "ask" and not self._confirm_apply_prior(result)
+        side_note = self._settle_side(result, declined=declined)
+        self._prior_note.setText("　".join(filter(None, [
+            "保留現有報告，請確認比較段" if declined else result.message, side_note, ref_line])))
         self._prior_note.show()
+        if action == "skip" or declined:
+            self._regenerate_report()
+            return
         self._comparison = result.block
         self._comparison_state = result.state
         self._comparison_rows = tuple(result.rows)
         self._applied_prior = result.token
         self._mark_reading(result, result.token)
         self._mastectomy = result.mastectomy
-        self._imaged_side = result.imaged_side or self._exam_side.currentData()
-        self._exam_side.setCurrentIndex(self._exam_side.findData(self._imaged_side))
         self._apply_comparison_to_editor()
 
     def _regenerate_report(self) -> None:
@@ -1430,7 +1443,7 @@ class RightPcMainWindow(QWidget):
         self._set_ris_remark(str(demo.get("remark") or "").strip())
         self._check_order(demo)
         self._prior_loading = True
-        self._prior_loader.load(ris_pid, str(demo.get("orderAccession") or ris_acc), str(demo.get("examDate") or ""),
+        self._prior_loader.load(ris_pid, mammo_ris_inject.order_accession(demo), str(demo.get("examDate") or ""),
                                 str(demo.get("imageAccession") or ""), bool(demo.get("screenAccession")))
 
         self._update_ris_gate_ui()
@@ -1680,15 +1693,15 @@ class RightPcMainWindow(QWidget):
         `shown` is the (case key, exam day, revision) of the published draft in use, if any. `demo`
         is what RIS shows right now: that is the case being written, whatever was loaded before.
         """
-        case, screen = handoff_progress.ris_case(demo)
-        self._claimed_case = None
+        case = handoff_progress.ris_case(demo)
+        self._claimed_case, self._claimed_acc = None, demo["verifiedOrder"]["acc"] if case else ""
         if case is None:
             problem = handoff_progress.claim("", "")
         else:
             loaded = [ids for ids in ((loader.expected, loader.exam), shown[:2] if shown else ("", "")) if ids[0]]
             same = (case.key, case.exam) in loaded
             self._claimed_case = shown if shown and same else (case.key, case.exam, 0)
-            problem = handoff_progress.claim(case.key, case.exam, self._claimed_case[2], screen=screen)
+            problem = handoff_progress.claim(case.key, case.exam, self._claimed_case[2], screen=True)
             if loaded and not same and handoff_progress.is_physician():
                 problem = handoff_progress.MOVED + problem
         if not problem:
@@ -1699,30 +1712,41 @@ class RightPcMainWindow(QWidget):
             f"{problem}\n請先在 RIS 核對這張檢單的內容與狀態。是否仍要注入 RIS？",
             buttons.Yes | buttons.No, buttons.No) == buttons.Yes
 
+    @staticmethod
+    def _staged_edit_text(res_dict: dict[str, Any]) -> str:
+        """Exactly what "replace_staged" is going to keep and to remove, line by line."""
+        def listed(name):
+            return "\n".join(f"　{line.strip()}" for line in res_dict.get(name) or []) or "　（無）"
+
+        return (f"RIS 的 Exam 欄（{int(res_dict.get('existingLen') or 0)} 字）可能是助理暫存的內容，"
+                "且無法確認沒有人在 RIS 修改過，不會自動取代。請先在 RIS 核對。\n\n"
+                "選「移除暫存範本，保留上方其他文字」時：\n"
+                f"保留在正式報告上方的文字：\n{listed('keptLines')}\n"
+                f"移除的文字（另含兩句預設陰性範本）：\n{listed('removedLines')}\n"
+                "選「整欄取代」會移除全部文字。\n\n")
+
     def _prompt_anchor_not_found(self, res_dict: dict[str, Any]) -> str | None:
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("RIS Exam 欄已有內容")
+        box.setTextFormat(Qt.TextFormat.PlainText)  # it quotes what stands in RIS
         has_line1 = bool(res_dict.get("hasLine1"))
         existing_len = int(res_dict.get("existingLen") or 0)
-        box.setText(
-            (f"RIS 的 Exam 欄（{existing_len} 字）是助理暫存的內容，但已有人在 RIS 修改過，不會自動取代。\n"
-             "請先在 RIS 核對改過的文字。「從第一句往下替換」會移除「No evident mass lesion…」起以下的全部文字，"
-             "以及上方仍符合範本格式的開頭句、技術、比較與密度行；其他文字會保留。\n"
-             if res_dict.get("stagedEdited") else
-             f"RIS 的 Exam 欄已有 {existing_len} 字內容，且未偵測到完整的預設兩句陰性範本。\n")
-            + "請選擇如何寫入本次結構化報告："
-        )
+        edited = bool(res_dict.get("stagedEdited"))
+        box.setText((self._staged_edit_text(res_dict) if edited else
+                     f"RIS 的 Exam 欄已有 {existing_len} 字內容，且未偵測到完整的預設兩句陰性範本。\n")
+                    + "請選擇如何寫入本次結構化報告：")
         btn_line1 = None
         if has_line1:
-            btn_line1 = box.addButton("從第一句往下替換", QMessageBox.ButtonRole.AcceptRole)
+            btn_line1 = box.addButton("移除暫存範本，保留上方其他文字" if edited else "從第一句往下替換",
+                                      QMessageBox.ButtonRole.AcceptRole)
         btn_replace = box.addButton("整欄取代", QMessageBox.ButtonRole.DestructiveRole)
         btn_append = box.addButton("接在原內容後面", QMessageBox.ButtonRole.ActionRole)
         box.addButton("取消注入", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
         if btn_line1 is not None and clicked is btn_line1:
-            return "replace_from_line1"
+            return "replace_staged" if edited else "replace_from_line1"
         if clicked is btn_replace:
             return "replace_all"
         if clicked is btn_append:
@@ -1785,8 +1809,12 @@ class RightPcMainWindow(QWidget):
             ris_tone = "warning"
         elif inject:
             staged = handoff_progress.staged_texts(self._claimed_case)
+            # The very order that was claimed, also when the form names none or its PACS form.
+            order = pinfo["accessionNumber"]
+            if self._claimed_acc and (not order or mammo_ris_inject.same_accession(order, self._claimed_acc)):
+                order = self._claimed_acc
             inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace",
-                                   expected_accession=pinfo["accessionNumber"] or None,
+                                   expected_accession=order or None,
                                    **({"staged": staged} if staged else {}))
             if not inj.ok and inj.error in mammo_ris_inject.CHOICE_ERRORS:
                 d = inj.to_dict()

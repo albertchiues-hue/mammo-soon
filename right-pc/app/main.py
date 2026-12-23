@@ -446,7 +446,7 @@ class RightPcController:
                 order_name=demo.get("orderName", ""),
                 exam_date=demo.get("examDate", ""),
             )
-            self._benign_dialog.loader.load(demo["patientId"], demo.get("orderAccession") or demo["accessionNo"],
+            self._benign_dialog.loader.load(demo["patientId"], mammo_ris_inject.order_accession(demo),
                                             demo.get("examDate", ""), demo.get("imageAccession", ""),
                                             bool(demo.get("screenAccession")))
         self._benign_dialog.showNormal()

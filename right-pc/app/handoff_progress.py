@@ -15,7 +15,8 @@ from bridge import handoff_store as store
 from bridge import prior_sync as sync
 
 UNREADABLE = "無法讀取協作紀錄，不能確認助理端是否正在暫存這張檢單。"
-UNIDENTIFIED = "RIS 目前檢單缺少病歷號、檢單號或攝影日，不能確認助理端是否正在暫存這張檢單。"
+UNIDENTIFIED = ("RIS 畫面與清單的病歷號、檢單號或攝影日不完整或不一致，無法確認是哪一張檢單，"
+                "也不能確認助理端是否正在暫存。請先在 RIS 重新點選這張檢單並重新同步。")
 NO_FOLDER = "這台電腦未設定共用資料夾，不能確認助理端是否正在暫存這張檢單。"
 MOVED = "RIS 目前檢單與這份報告載入時的檢單不同。"
 ORDER = {"reading": 0, "sent": 1, "done_ris": 2, "done_manual": 2}
@@ -42,16 +43,16 @@ def is_physician() -> bool:
         return False
 
 
-def ris_case(demo: dict) -> tuple[sync.Case | None, bool]:
-    """(the case RIS shows in this reading or None, whether its accession is the screen's own)."""
+def ris_case(demo: dict) -> sync.Case | None:
+    """The case RIS shows in this reading, or None when screen and worklist row do not prove one.
+
+    Matching patient IDs are not enough: the row may still be that of the patient's previous order.
+    """
+    order = demo.get("verifiedOrder") if demo.get("ok") else None
     try:
-        if not demo.get("ok"):
-            return None, False
-        return sync.Case.identify(str(demo.get("patientId") or ""),
-                                  str(demo.get("orderAccession") or demo.get("accessionNo") or ""),
-                                  str(demo.get("examDate") or "")), bool(demo.get("screenAccession"))
-    except ValueError:
-        return None, False
+        return sync.Case.identify(order["pid"], order["acc"], order["exam"]) if order else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def _claim(case: sync.Case, draft_revision: int, folder, screen: bool) -> str:
@@ -99,28 +100,31 @@ def claim(case_key: str, exam: str, draft_revision: int = 0, *, screen: bool = F
 
 
 def staged_texts(claimed, *, timeout: float = 3.0) -> tuple[str, ...]:
-    """Fingerprints of what this program temp-saved for the case about to be written, if any.
+    """Fingerprints of what this program temp-saved for the case about to be written.
 
-    `claimed` is (case key, exam day, revision) or None. () also when they cannot be read: then only
-    text that nobody can have edited is still replaced without a question.
+    `claimed` is (case key, exam day, revision) or None. () only when nothing can have been
+    temp-saved: no shared folder is in use here, or its records say so. When they cannot be read,
+    or the case is not known, store.UNKNOWN_TEXT makes the replacement ask first.
     """
-    if not claimed:
-        return ()
     answer: list[tuple[str, ...]] = []
 
     def job():
         try:
             folder = sync.configured_folder()
-            if folder:
+            if not folder:
+                answer.append(())
+            elif claimed:
                 case = store.resolve(folder, sync.Case(*claimed[:2]))
                 answer.append(store.staged_texts(folder, case))
-        except (OSError, ValueError, KeyError):
+        except KeyError:  # no LOCALAPPDATA: nothing was ever set up on this PC
+            answer.append(())
+        except (OSError, ValueError):
             pass
 
     worker = threading.Thread(target=job, daemon=True)
     worker.start()
     worker.join(timeout)
-    return answer[0] if answer else ()
+    return answer[0] if answer else (store.UNKNOWN_TEXT,)
 
 
 class Recorder:

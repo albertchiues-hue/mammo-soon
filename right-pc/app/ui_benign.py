@@ -177,7 +177,8 @@ class ScreeningDialog(BenignDialog):
         layout.setStretch(layout.indexOf(self.preview), 1)
         self.density.changed.connect(self.refresh_preview)
         self.preview.setPlaceholderText("正在讀取助理備稿與攝影側別…")
-        self.side.currentIndexChanged.connect(self.refresh_preview)
+        self.side_automatic = False  # filled in from the draft, not chosen by the physician
+        self.side.currentIndexChanged.connect(self._side_chosen)
         self.extra.textChanged.connect(self.refresh_preview)
         self.copy_button.setText("確認寫入 RIS  Enter")
         self.refresh_preview()
@@ -191,6 +192,18 @@ class ScreeningDialog(BenignDialog):
             QMessageBox.StandardButton.No,
         )
         return reply == QMessageBox.StandardButton.Yes
+
+    def _side_chosen(self):
+        self.side_automatic = False
+        self.refresh_preview()
+
+    def _settle_side(self, result, declined):
+        """Take over, change or clear the side by the newest evidence. Returns what to tell the physician."""
+        side, automatic, note = prior_comparison.settle_side(
+            self.side.currentData(), self.side_automatic, result, declined=declined)
+        self.side.setCurrentIndex(self.side.findData(side))
+        self.side_automatic = automatic
+        return note
 
     def _mark_reading(self, result, used):
         """Record the case under the draft version that is really in the report, 0 for none."""
@@ -215,16 +228,14 @@ class ScreeningDialog(BenignDialog):
         # otherwise a declined first prompt would leave no preview and block sending.
         action = prior_comparison.decide(self.applied_prior, result, doctor_text=self.comparison_edited)
         self._mark_reading(result, result.token if action == "apply" else self.applied_prior)
-        if action == "skip":
-            self.prior_status.setText("　".join(filter(None, [result.message, ref_line])))
-            return
-        if action == "ask" and not self._confirm_apply_prior(result):
-            self.prior_status.setText("　".join(filter(None, ["保留現有內容，請確認比較段", ref_line])))
+        # The side is looked at for every reply, see prior_comparison.settle_side.
+        declined = action == "ask" and not self._confirm_apply_prior(result)
+        side_note = self._settle_side(result, declined)
+        self.prior_status.setText("　".join(filter(None, [
+            "保留現有內容，請確認比較段" if declined else result.message, side_note, ref_line])))
+        if action == "skip" or declined:
             return
         self.mastectomy = result.mastectomy
-        if result.imaged_side and not self.side.currentData():
-            self.side.setCurrentIndex(self.side.findData(result.imaged_side))
-        self.prior_status.setText("　".join(filter(None, [result.message, ref_line])))
         self.comparison = result.block
         self.comparison_state = result.state
         self.comparison_rows = tuple(result.rows)
