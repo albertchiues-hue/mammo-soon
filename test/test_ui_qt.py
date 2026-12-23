@@ -200,8 +200,51 @@ def test_banner_always_follows_the_side_that_will_be_sent(tmp_path) -> None:
         assert popup._groups["side"].get() == "Lt" and popup._side_hero.text() == "Lt. 左乳"
         chips["Multiple, Bilateral"].click()
         assert "雙側" in popup._side_hero.text() and popup._header.property("side_state") == "both"
-        chips["Multiple, Bilateral"].click()
-        assert popup._side_hero.text() == "Rt. 右乳"
+        chips["Multiple, Bilateral"].click()  # nothing is selected now, whatever OCR said
+        assert "side" not in popup._collect_current_finding() and popup._side_hero.text() == "側別未確定"
+        assert "Rt. 右乳" in popup._source_lbl.text()
+        chips["Multiple, Unilateral"].click()
+        assert "單側多發" in popup._side_hero.text() and popup._header.property("side_state") == "unknown"
+        assert popup._side_badge.text() == "手動"
+    finally:
+        popup.close()
+
+
+@pytest.mark.parametrize("tab", ["asym", "arch"])
+def test_banner_follows_when_a_tab_does_not_offer_the_selected_side(tmp_path, tab) -> None:
+    popup = _popup(tmp_path)
+    popup._capture_seq = 1
+    try:
+        popup._apply_capture_result(1, CaptureResult(side="Rt", side_source="OCR: R-CC"))
+        popup._groups["side"].buttons()["Multiple, Bilateral"].click()
+        popup.switch_tab(tab)
+        assert "side" not in popup._collect_current_finding() and popup._side_hero.text() == "側別未確定"
+        popup._groups["side"].buttons()["Lt"].click()
+        popup.switch_tab("mass")
+        assert popup._groups["side"].get() == "Lt" and popup._side_hero.text() == "Lt. 左乳"
+    finally:
+        popup.close()
+
+
+@pytest.mark.parametrize("choice", ["Lt", "Multiple, Bilateral", "flip"])
+def test_side_chosen_before_recognition_ends_is_kept(tmp_path, choice) -> None:
+    popup = _popup(tmp_path)
+    popup._capture_seq = 1
+    try:
+        if choice == "flip":
+            popup._groups["side"].buttons()["Rt"].click()
+            popup._flip_side()
+            choice = "Lt"
+        else:
+            popup._groups["side"].buttons()[choice].click()
+        popup._apply_capture_result(1, CaptureResult(side="Rt", side_source="OCR: R-CC"))
+        assert popup._groups["side"].get() == choice
+        assert popup._side_badge.text() == "手動" and popup._side_hero.text() != "Rt. 右乳"
+        if choice == "Lt":
+            assert popup._side_badge.property("tone") == "warning" and "不同" in popup._source_lbl.text()
+        popup._side_chosen = False  # the next picture
+        popup._apply_capture_result(1, CaptureResult(side="Rt", side_source="OCR: R-CC"))
+        assert popup._groups["side"].get() == "Rt" and popup._side_hero.text() == "Rt. 右乳"
     finally:
         popup.close()
 

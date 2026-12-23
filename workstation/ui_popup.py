@@ -106,6 +106,7 @@ class PopupWindow(QWidget):
         self._side_source: str = "待機中"
         # What OCR or the screen zone said, kept while the user picks another side
         self._ocr_side: tuple[str | None, str] = (None, "待機中")
+        self._side_chosen = False  # by the user, for this picture: recognition that ends later must not undo it
         self._measurements: list[MeasurementCandidate] = []
         self._pid_user_edited: bool = False
         # Size / distance values the user chose; automatic pairing never overwrites these
@@ -641,8 +642,9 @@ class PopupWindow(QWidget):
         self._date_field.setText("")
         self._pid_field.setText("")
         self._update_pid_badge("")
-        self._ocr_side = (None, "側別未辨識")
-        self._set_side_banner(None, "正在辨識左右側與尺標...")
+        self._side_chosen = False
+        self._ocr_side = (None, "正在辨識左右側與尺標...")
+        self._refresh_side_banner()
         self._set_footer_status("OCR 辨識中...", "accent")
         self._render_chips(relayout=False)
         self._set_error("", relayout=False)
@@ -673,12 +675,12 @@ class PopupWindow(QWidget):
         if self._pid_error:
             self._set_error("", relayout=False)
         self._ocr_side = (res.side, res.side_source)
-        self._set_side_banner(res.side, res.side_source)
+        if res.side and not res.error and not self._side_chosen:
+            self._groups["side"].set(res.side)
+        self._refresh_side_banner()
         if res.error:
             self._set_footer_status("OCR 警示", "warning")
         else:
-            if res.side:
-                self._groups["side"].set(res.side)
             self._set_footer_status("已讀取 PACS 畫面", "success")
 
         self._measurements = list(res.measurements)
@@ -777,9 +779,13 @@ class PopupWindow(QWidget):
         self._fields_flow.invalidate()
 
         side_grp = self._groups["side"]
+        side = side_grp.get()
         allow_multi = ftype not in ("asym", "arch")
         side_grp.set_option_visible("Multiple, Unilateral", allow_multi)
         side_grp.set_option_visible("Multiple, Bilateral", allow_multi)
+        if side_grp.get() != side:
+            self._side_chosen = False
+            self._refresh_side_banner()
 
         self._auto_fill_measurements()
         if relayout and self.isVisible():
@@ -819,23 +825,32 @@ class PopupWindow(QWidget):
             repolish(widget)
 
     def _on_side_changed(self) -> None:
-        """A side chip was clicked: the banner must never contradict the side that will be sent."""
-        side = self._groups["side"].get()
-        if side in _SIDE_LABELS and side != self._ocr_side[0]:
-            self._set_side_banner(side, "手動選擇")
-        else:
-            self._set_side_banner(*self._ocr_side)
-        if side == "Multiple, Bilateral":
+        """A side chip was clicked."""
+        self._side_chosen = self._groups["side"].get() is not None
+        self._refresh_side_banner()
+
+    def _refresh_side_banner(self, how: str = "手動選擇") -> None:
+        """The banner must never contradict the side that will be sent, so it follows the chips."""
+        side, (ocr, source) = self._groups["side"].get(), self._ocr_side
+        if side in _SIDE_LABELS:
+            self._set_side_banner(side, source if side == ocr else how)
+        elif side is not None:
             self._side_badge.setText("手動")
             self._side_badge.set_tone("accent")
-            self._source_lbl.setText("手動選擇")
-            self._show_side("both", "雙側 Rt. + Lt.")
+            self._source_lbl.setText(how)
+            if side == "Multiple, Bilateral":
+                self._show_side("both", "雙側 Rt. + Lt.")
+            else:
+                self._show_side("unknown", "單側多發（未指明左右）")
+        else:
+            self._set_side_banner(None, f"請選擇側別（判讀為 {_SIDE_LABELS[ocr]}）" if ocr in _SIDE_LABELS else source)
+            self._detected_side = ocr
 
     def _flip_side(self) -> None:
         cur = self._groups["side"].get() or self._detected_side
-        new_side = "Lt" if cur == "Rt" else "Rt"
-        self._groups["side"].set(new_side)
-        self._set_side_banner(new_side, "手動切換")
+        self._groups["side"].set("Lt" if cur == "Rt" else "Rt")
+        self._side_chosen = True
+        self._refresh_side_banner("手動切換")
 
     def _swap_size_distance(self) -> None:
         s = self._size_field.text()
@@ -1017,6 +1032,7 @@ class PopupWindow(QWidget):
             grp.clear()
         if keep_side and side_val:
             self._groups["side"].set(side_val)
+        self._refresh_side_banner()
         self._dist_field.setText("")
         self._size_field.setText("")
         self._manual = {"size": False, "distance": False}
