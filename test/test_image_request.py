@@ -222,7 +222,7 @@ class Clip:
     def sequence(self) -> int:
         return self.seq
 
-    def replace(self, text: str, expected_seq: int) -> int:
+    def replace(self, text: str, expected_seq: int, cancelled=lambda: False) -> int:
         if self.error:
             raise self.error
         if self.seq != expected_seq:
@@ -388,6 +388,10 @@ def test_text_copied_right_after_ours_is_not_taken_for_ours(user32) -> None:
     with pytest.raises(clipboard_win.ClipboardChanged):
         clipboard_win.replace_clipboard_text("ours", 10)
     assert user32.text == "MAMMO_HELPER_V1:{...}" and not user32.is_open
+    waited = []
+    with pytest.raises(clipboard_win.ClipboardCancelled):  # switched off while waiting for the clipboard
+        clipboard_win.replace_clipboard_text("ours", user32.seq, lambda: waited.append(user32.is_open) or True)
+    assert waited == [True] and user32.text == "MAMMO_HELPER_V1:{...}" and not user32.is_open
 
     # The other program is still holding it: only the number from our own write is safe
     user32.on_close = [lambda: (user32.copy("a report"), setattr(user32, "refuse", True))]
@@ -467,6 +471,66 @@ def test_cancel_calls_off_the_last_search_once(answer, undelivered) -> None:
     assert post.requester.cancel() is False and len(post.cancelled) == 1
 
 
+def test_nothing_goes_to_the_clipboard_when_switched_off_while_waiting_for_it() -> None:
+    post, off = Post("no_listener"), []
+
+    def replace(text, seq, cancelled) -> int:
+        off.append(True)  # switched off while another program holds the clipboard
+        if cancelled():
+            raise clipboard_win.ClipboardCancelled("off")
+        return Clip.replace(post.clip, text, seq)
+
+    post.clip.replace = replace
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0, stopped=lambda: bool(off)) is None
+    assert off and not post.clip.writes and not post.requester.holds_clipboard
+
+
+def test_nothing_is_sent_after_the_time_to_give_up_even_if_ris_shows_the_order_again() -> None:
+    post = Post("accepted")
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0, on_screen=False) is None
+    assert post.requester.step(15.0, on_screen=True).status == "failed" and not post.packets
+
+
+def test_request_with_a_lost_reply_is_called_off_while_the_clipboard_is_busy() -> None:
+    """The workstation accepted it; only its answer did not get through."""
+    for answer, undelivered, warned in (
+        ("cancelled", True, False), ("unknown", True, False), ("finished", False, False), ("opening", False, True),
+        ("no_listener", False, True),
+    ):
+        post = Post("ack_timeout", consumed=lambda seq: False)
+        post.cancel_answer = answer
+        post.requester.request(confirm_row(row()))
+        assert post.requester.step(0.0).status == "waiting"
+        assert post.requester.cancel(1.0) is undelivered
+        assert post.cancelled == [request_id_of(post.packets[0])]
+        assert bool(post.requester.cancel_warning) is warned
+
+
+def test_every_request_the_workstation_may_still_have_is_called_off() -> None:
+    post = Post("ack_timeout", "no_listener", "accepted", consumed=lambda seq: False)
+    ids = []
+    for accession in "12":
+        post.requester.request(confirm_row(row(accession)))
+        post.requester.step(0.0)
+        ids.append(request_id_of(post.packets[-1]))
+    assert post.requester.cancel(1.0) is True  # the second never left this computer
+    assert post.cancelled == ids[:1]
+    post.requester.request(confirm_row(row("3")))
+    assert post.requester.step(2.0).status == "com"
+    post.requester.cancel(3.0)
+    assert post.cancelled == [ids[0], request_id_of(post.packets[-1])]
+
+
+def test_unconfirmed_cancel_long_after_the_search_is_no_reason_to_warn() -> None:
+    post = Post("accepted")
+    post.requester.request(confirm_row(row()))
+    post.requester.step(0.0)
+    post.requester.cancel(61.0)
+    assert len(post.cancelled) == 1 and post.requester.cancel_warning == ""
+
+
 # ---------------------------------------------------------------- service
 
 NOTHING = {"ok": True, "rowFound": False}
@@ -498,6 +562,7 @@ class Station:
 
 def test_service_sends_the_next_mammography_order_within_a_second() -> None:
     s = Station()
+    s.post.cancel_answer = "finished"
     s.row = row("1")
     assert s.run() == 0
     s.row = row("2")
@@ -602,6 +667,86 @@ def test_leaving_for_another_kind_of_order_calls_off_the_search() -> None:
     assert s.run() == 1
 
 
+@pytest.mark.parametrize("answer", ["cancelled", "finished", "opening", "no_listener"])
+def test_closing_the_order_in_ris_calls_off_its_search(answer) -> None:
+    s = Station()
+    s.post.cancel_answer = answer
+    s.run()
+    s.row = row("1")
+    assert s.run() == 1
+    s.row = None  # RIS does not answer: nobody knows, so nothing is called off
+    s.run(5.0)
+    assert not s.post.cancelled
+    s.row = row("1")
+    s.run()
+    s.row = NOTHING
+    s.run(1.5)
+    assert s.post.cancelled == [request_id_of(s.post.packets[0])]
+    assert s.said[-1][1] is (answer in ("opening", "no_listener"))
+    s.run(5.0)
+    assert len(s.post.cancelled) == 1
+    s.row = row("1")  # opened again: sent again only if its images were certainly not opened
+    assert s.run() == (1 if answer == "cancelled" else 0)
+
+
+def test_closing_the_order_takes_its_request_back_from_the_clipboard() -> None:
+    s = Station("no_listener")
+    s.run()
+    s.row = row("1")
+    s.run(1.0)
+    assert s.post.clip.text
+    s.row = NOTHING
+    s.run(1.5)
+    assert s.post.clip.text == "" and len(s.post.clip.writes) == 1
+
+
+def test_one_empty_reading_does_not_call_anything_off() -> None:
+    s = Station()
+    s.run()
+    s.row = row("1")
+    s.run()
+    s.row = NOTHING
+    s.service.poll()
+    s.now += 0.15
+    s.row = row("1")
+    assert s.run() == 0 and not s.post.cancelled
+
+
+def test_an_old_order_seen_once_more_does_not_send_its_waiting_request() -> None:
+    """A waits for the clipboard; RIS changes to B, and one late reading still shows A."""
+    s = Station("no_listener")
+    s.run()
+    s.post.requester._consumed = lambda seq: False
+    s.row = row("1")
+    s.run()
+    sent = len(s.post.packets)
+    s.post.requester._consumed = lambda seq: True
+    for between in (None, row("2", rowMatchesVisible=False), row("2")):
+        s.row = between
+        s.service.poll()
+        s.now += 0.3
+        s.row = row("1")
+        s.service.poll()
+        s.now += 0.3
+        assert len(s.post.packets) == sent and s.post.requester.pending
+    s.service.poll()  # and the second reading, 0.3 s later, confirms it again
+    assert len(s.post.packets) == sent + 1
+
+
+def test_unanswered_request_that_is_given_up_is_not_sent_again_by_itself() -> None:
+    s = Station("ack_timeout")
+    s.run()
+    s.post.requester._consumed = lambda seq: False
+    s.row = row("1")
+    s.run(17.0)
+    assert not s.post.requester.pending and "未能確認左機" in s.said[-1][0] and s.said[-1][1]
+    sent = len(s.post.packets)
+    s.row = row("5", name="乳房超音波", code="U1")
+    s.run()
+    s.row = row("1")
+    assert s.run() == 0 and len(s.post.packets) == sent
+
+
 def test_status_says_whether_the_workstation_answered() -> None:
     for answer, expected in (("accepted", "左機已接受"), ("no_listener", "左機尚未確認")):
         s = Station(answer)
@@ -667,6 +812,34 @@ def test_service_thread_starts_stops_without_waiting_and_clears_the_clipboard() 
     assert time.monotonic() - started < 0.05 and not s.service.running
     s.service.wait_stopped(2.0)
     assert s.post.clip.text == ""
+
+
+def test_switching_off_calls_off_the_last_search_and_says_when_nobody_confirms() -> None:
+    s = Station()
+    s.service._clock = time.monotonic
+    s.service._poll_s = s.service._busy_poll_s = 0.01
+    s.service.start()
+    time.sleep(0.05)
+    s.row = row("1")
+    deadline = time.monotonic() + 3
+    while not s.post.packets and time.monotonic() < deadline:
+        time.sleep(0.01)
+    # Another program holds the clipboard for a moment when our older text has to go
+    s.post.requester._own = ("old", 1, float("inf"))
+    tries = []
+
+    def clear_if(_text, _seq) -> bool:
+        tries.append(True)
+        if len(tries) < 3:
+            raise OSError("busy")
+        return True
+
+    s.post.clip.clear_if = clear_if
+    s.service.stop()
+    s.service.wait_stopped(3.0)
+    assert s.post.cancelled == [request_id_of(s.post.packets[0])]
+    assert "未確認取消" in s.said[-1][0] and s.said[-1][1]
+    assert len(tries) == 3 and not s.post.requester.holds_clipboard
 
 
 # ---------------------------------------------------------------- application
@@ -743,6 +916,19 @@ def test_controller_wiring(monkeypatch, tmp_path) -> None:
             broken.setattr(rp_main, "save_config", full_disk)
             ctrl._toggle_images(False)
         assert not ctrl._image_service.running and len(warned) == 1
+        ctrl._show_image_status("左機未確認取消", True)  # said by the last search after switching off
+        assert len(warned) == 2 and ctrl._image_status.text() == "未啟用"
+
+        order = []
+        with monkeypatch.context() as closing:
+            closing.setattr(ctrl._image_service, "stop", lambda: order.append("no more requests"))
+            closing.setattr(ctrl._image_service, "wait_stopped", lambda _s: order.append("called off"))
+            closing.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
+            closing.setattr(qapp, "quit", lambda: None, raising=False)
+            closing.setattr(qapp, "exec", lambda: 0, raising=False)
+            ctrl.quit()
+            assert order == ["no more requests"]
+            assert ctrl.run() == 0 and order[-2:] == ["called off", "COM closed"]
     finally:
         for timer in (ctrl._clip_timer, ctrl._ris_timer):
             timer.stop()

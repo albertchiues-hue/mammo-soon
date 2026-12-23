@@ -432,10 +432,9 @@ class RightPcController:
         self._image_again.setEnabled(on)
 
     def _show_image_status(self, text: str, problem: bool) -> None:
-        if not self._image_service.running:
-            return
-        self._image_status.setText(text)
-        if problem:
+        if self._image_service.running:
+            self._image_status.setText(text)
+        if problem:  # also after switching off: the last search may not have been called off
             self.tray.showMessage("PACS 自動換病例號", text)
 
     def _send_search_by_com(self, packet: str):
@@ -794,19 +793,25 @@ class RightPcController:
 
     def quit(self) -> None:
         self._closing = True
-        self._image_service.stop()
-        try:
-            self._serial_mgr.stop()
-        except Exception:
-            pass
+        self._image_service.stop()  # COM is closed in _stop_background(), after the last cancel
         self.tray.hide()
         self.qt_app.quit()
 
     def run(self) -> int:
         code = int(self.qt_app.exec())
-        # The windows are gone; this only lets our last clipboard text be removed
-        self._image_service.wait_stopped(1.5)
+        self._stop_background()
         return code
+
+    def _stop_background(self) -> None:
+        """The windows are gone. The image service may be waiting for RIS (3 s) before it calls off
+        the last search over COM and removes our clipboard text; only then is COM closed."""
+        self._closing = True
+        self._image_service.stop()
+        self._image_service.wait_stopped(5.0)
+        try:
+            self._serial_mgr.stop()
+        except Exception:
+            pass
 
 
 def write_ris_row_attributes(out: Path) -> int:

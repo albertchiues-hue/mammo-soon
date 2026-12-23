@@ -120,6 +120,8 @@ class OrderWatcher:
     A new order counts after identical readings over `settle_s`. The order name comes from a
     separate table that RIS may fill later than the row, so when the row's exam code changed but
     the name is still the previous order's, the readings must stay the same for `stale_name_s`.
+    Any other reading in between starts the confirmation again, also for the order that is current.
+    That RIS shows no order at all is confirmed in the same way; `current` is None from then on.
     """
 
     def __init__(self, settle_s: float = 0.25, stale_name_s: float = 1.0) -> None:
@@ -127,6 +129,9 @@ class OrderWatcher:
         self._stale_name_s = stale_name_s
         self._candidate: RisOrder | None = None
         self._since = 0.0
+        self._confirmed = False  # the candidate has been read the same for long enough
+        self._empty_since: float | None = None  # RIS has certainly shown no order since then
+        self._previous: RisOrder | None = None  # the last confirmed one, also after RIS closed it
         self._first_reading = True
         self._undecided = False  # the open order has neither been sent nor ruled out
         self._on_screen_at_start: tuple[str, str] | None = None
@@ -135,8 +140,15 @@ class OrderWatcher:
 
     @property
     def settling(self) -> bool:
-        """A different reading is being confirmed; read again soon."""
-        return self._candidate is not None and self._candidate != self.current
+        """A reading is being confirmed; read again soon."""
+        if self._candidate is not None:
+            return not self._confirmed
+        return self._empty_since is not None and self.current is not None
+
+    @property
+    def showing(self) -> RisOrder | None:
+        """The order RIS shows now, confirmed since the last reading that said anything else."""
+        return self.current if self._confirmed else None
 
     def observe(
         self, order: RisOrder | None, asked: float, answered: float | None = None, *, known: bool = True
@@ -147,17 +159,25 @@ class OrderWatcher:
         is changing orders), so the next order may have been open all along. Two readings count as
         far apart as the answer to the first and the question for the second, however slow RIS is.
         """
+        answered = asked if answered is None else answered
         if order is None:
-            self._candidate = None
-            if known:
-                self._first_reading = False
+            self._candidate, self._confirmed = None, False
+            if not known:
+                self._empty_since = None
+                return None
+            self._first_reading = False
+            if self._empty_since is None:
+                self._empty_since = answered
+            elif asked - self._empty_since >= self._settle_s:
+                self.current = self._on_screen_at_start = None  # whatever opens next was opened just then
             return None
+        self._empty_since = None
         if self._first_reading:
             # Already open before anyone asked for automatic retrieval
             self._on_screen_at_start = order.key
             self._first_reading = False
         if order != self._candidate:
-            self._candidate, self._since = order, asked if answered is None else answered
+            self._candidate, self._since, self._confirmed = order, answered, False
             return None
         if asked - self._since < self._needed(order):
             return None
@@ -165,7 +185,8 @@ class OrderWatcher:
         if self.current is None or self.current.key != order.key:
             self._undecided = order.key != self._on_screen_at_start
             self._on_screen_at_start = None
-        self.current = order
+        self.current = self._previous = order
+        self._confirmed = True
         # Not mammography stays undecided: RIS may still complete the order name
         if not self._undecided or not order.is_mammography:
             return None
@@ -177,7 +198,7 @@ class OrderWatcher:
         return order
 
     def _needed(self, order: RisOrder) -> float:
-        previous = self.current
+        previous = self._previous
         if (
             previous is not None
             and previous.key != order.key

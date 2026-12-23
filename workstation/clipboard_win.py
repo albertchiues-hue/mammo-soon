@@ -9,6 +9,7 @@ import ctypes
 import sys
 import time
 from ctypes import wintypes
+from typing import Callable
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
@@ -45,6 +46,10 @@ class ClipboardChanged(OSError):
     """Something else was copied: the clipboard does not hold what the caller expects."""
 
 
+class ClipboardCancelled(OSError):
+    """The caller changed its mind while waiting for the clipboard; nothing was written."""
+
+
 def _open_clipboard_with_retry(retries: int = 8, delay_sec: float = 0.025) -> None:
     if user32 is None:
         raise OSError("The Windows clipboard is not available on this system")
@@ -73,10 +78,12 @@ def _global_text(text: str) -> int:
     return h_mem
 
 
-def _write_text(text: str, expected_seq: int | None) -> int:
+def _write_text(text: str, expected_seq: int | None, cancelled: Callable[[], bool] = lambda: False) -> int:
     """Returns the sequence number read before anybody else could write."""
     _open_clipboard_with_retry()
     try:
+        if cancelled():  # asked here because opening may have taken a while
+            raise ClipboardCancelled("Not wanted any more")
         # Nobody else can change the clipboard while it is open, so this check cannot race.
         if expected_seq is not None and clipboard_sequence() != expected_seq:
             raise ClipboardChanged("The clipboard changed before it could be written")
@@ -103,13 +110,14 @@ def set_clipboard_text(text: str) -> None:
     _write_text(text, None)
 
 
-def replace_clipboard_text(text: str, expected_seq: int) -> int:
-    """Write only if the clipboard is still at `expected_seq`; return the sequence number of our text.
+def replace_clipboard_text(text: str, expected_seq: int, cancelled: Callable[[], bool] = lambda: False) -> int:
+    """Write only if the clipboard is still at `expected_seq`, and not once `cancelled()`; return the
+    sequence number of our text.
 
     Closing the clipboard may still raise the number, so it is read once more, together with the
     text: the number of something copied right after ours must never pass for ours.
     """
-    written = _write_text(text, expected_seq)
+    written = _write_text(text, expected_seq, cancelled)
     try:
         _open_clipboard_with_retry()
     except OSError:
