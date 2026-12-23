@@ -451,8 +451,12 @@ class RightPcMainWindow(QWidget):
         self._mastectomy = ()
         self._prior_loading = False
         self._order_name = ""
+        self._ris_exam_day = ""  # RIS date of the exam in the fields; the date field may show another
         self._prior_loader = ComparisonLoader(self, self._apply_prior)
-        for field in (self._pid_field, self._acc_field, self._exam_date_field):
+        # The draft belongs to the patient and accession. The exam date is not part of
+        # that identity: the left workstation's OCR date may differ from RIS, and a
+        # differing date must never clear the assistant draft or comparison.
+        for field in (self._pid_field, self._acc_field):
             field.textChanged.connect(self._invalidate_prior)
         self._apply_defaults_from_config()
         self._refresh_odt_route()
@@ -1051,6 +1055,7 @@ class RightPcMainWindow(QWidget):
         }
 
     def _invalidate_prior(self):
+        self._ris_exam_day = ""
         self._prior_loader.cancel()
         self._prior_loading = False
         self._prior_note.hide()
@@ -1340,6 +1345,7 @@ class RightPcMainWindow(QWidget):
                 self._rad_combo.setCurrentText(matched)
         self._set_ris_remark(str(demo.get("remark") or "").strip())
         self._check_order(demo)
+        self._ris_exam_day = mammo_ris_inject.normalize_ris_date(demo.get("examDate"))
         self._prior_loading = True
         self._prior_loader.load(ris_pid, ris_acc, str(demo.get("examDate") or ""))
 
@@ -1499,7 +1505,16 @@ class RightPcMainWindow(QWidget):
 
         n = len(meta["findings"])
         pid_note = f" · PID {self._pid_field.text()}" if self._pid_field.text() else ""
-        self._set_status(f"已套用左側工作站 {n} 筆病灶{pid_note}。", "success")
+        applied = f"已套用左側工作站 {n} 筆病灶{pid_note}。"
+        study_day = mammo_ris_inject.normalize_ris_date(str(meta.get("studyDate") or ""))
+        if study_day and self._ris_exam_day and study_day != self._ris_exam_day:
+            self._set_status(
+                f"{applied}左機影像日期 {study_day} 與 RIS 檢查日期 {self._ris_exam_day} 不同，"
+                "請確認攝影日期；助理備稿已保留。",
+                "warning",
+            )
+        else:
+            self._set_status(applied, "success")
         return True
 
     # --- Validation, ODT Export, Upload & RIS Inject ---
