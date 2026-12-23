@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "ris-probe"))
 
 import ris_staging_probe as probe
-from app.report_generator import density_line, generate_birads_report, report_header, screening_report, staged_report
+from app.report_generator import density_line, exam_protocol, generate_birads_report, report_header, screening_report, staged_report
 from bridge import (
     handoff_pipeline as pipeline,
     handoff_store as store,
@@ -183,6 +183,7 @@ def profile(agent) -> dict:
     assert doc["verified"] is False and doc["checks"] == []
     with pytest.raises(ValueError):
         staging.parse_profile(doc)
+    assert len(doc["todo"]) == 1, doc["todo"]
     doc.update(verified=True, checks=["probe", "step2", "step3"])
     return doc
 
@@ -210,7 +211,7 @@ def untouched(state: dict, text: str = "") -> bool:
 def test_ping_and_raw_accession_fields(agent):
     ping = ris._request("ping")
     source = int(re.search(r"AGENT_VERSION = (\d+);", AGENT.read_text(encoding="utf-8"))[1])
-    assert ping["agentVersion"] == source and "stage_full_draft" in ping["capabilities"]
+    assert ping["agentVersion"] == source and {"stage_full_draft", "stage_verified_editor"} < set(ping["capabilities"])
     assert "stage_draft" not in ping["capabilities"]  # that promised a comparison-only write
     target = agent.reset(raw="Mg-RAW", image="Mg-IMG")
     row = pipeline.AgentPort().read_row()
@@ -295,7 +296,8 @@ def test_agent_accepts_what_python_builds_for_every_order(agent, profile, order)
         for block in (NO_PRIOR, "> Comparison with previous study: No 無法取得舊片",
                       "> Comparison with previous study: Yes:\n>    2024/05/01 : BI-RADS category 2\n>    2023/02/15"):
             # Refused later, for the profile, only when the text itself was accepted.
-            assert stage({}, agent.reset(), staged_report(order, side, block))["reason"] == "PROFILE_INVALID"
+            assert stage({}, agent.reset(), staged_report(order, side, block),
+                         orderName=order)["reason"] == "PROFILE_INVALID"
     target = agent.reset(orders=order)
     text = staged_report(order, "L", NO_PRIOR)
     assert stage(profile, target, text, orderName=order.strip())["outcome"] == "staged"
@@ -320,6 +322,18 @@ def test_formal_report_replaces_the_staged_text_in_ris(agent, profile, side, kin
 def test_exam_with_only_blank_space_counts_as_blank(agent, profile):
     assert stage(profile, agent.reset(text=" \n\n"))["outcome"] == "staged"
     assert agent.state()["text"] == DRAFT
+
+
+def test_cases_are_compared_only_within_one_ris_session(agent):
+    """M8: another RIS start counts from 1 again."""
+    agent.reset(acc="Mg-SESSION")
+    before = probe.read_live()
+    agent.reset(acc="Mg-SESSION", status="T")
+    after = probe.read_live()
+    assert re.fullmatch("[0-9a-f]{32}", before["probeSession"]) and before["probeSession"] == after["probeSession"]
+    assert probe.skeleton(before, after)["statusAttr"] == "Reportstatus"
+    restarted = {**after, "probeSession": "0" * 32}
+    assert probe.skeleton(before, restarted)["statusAttr"] == ""
 
 
 def test_order_name_from_the_row_itself(agent, profile):
@@ -354,6 +368,8 @@ def test_late_status_is_waited_for(agent, profile):
     ({"stageText": "暫存檔"}, "BUTTON_NOT_FOUND"),
     ({"stageCommand": "tempSaveSend"}, "BUTTON_NOT_FOUND"),
     ({"twin": 1}, "BUTTON_NOT_UNIQUE"),
+    ({"twin": 1, "twinCommand": "other"}, "BUTTON_NOT_UNIQUE"),  # R11, M1: another button behind the same word
+    ({"caption": "History"}, "EDITOR_MISMATCH"),
     ({"editable": 0}, "REPORT_EDITOR_NOT_EDITABLE"),
     ({"noRow": 1}, "ROW_NOT_FOUND"),
     ({"rowPid": "12345"}, "PATIENT_MISMATCH"),
@@ -388,6 +404,7 @@ def test_identity_is_exact(agent, profile, field, value, reason):
 @pytest.mark.parametrize("change, reason", [
     ({"verified": False}, "PROFILE_NOT_VERIFIED"), ({"verified": "true"}, "PROFILE_NOT_VERIFIED"),
     ({"checks": ["probe", "step2"]}, "PROFILE_NOT_VERIFIED"), ({"schema": 1}, "PROFILE_INVALID"),
+    ({"schema": 2}, "PROFILE_INVALID"), ({"editor": None}, "PROFILE_INVALID"), ({"editor": {}}, "PROFILE_INVALID"),
     ({"templateSha256": ["a" * 64]}, "PROFILE_INVALID"), ({"templateSha256": []}, "PROFILE_INVALID"),
     ({"statusAttr": ""}, "PROFILE_INVALID"), ({"statusAttr": "Nosuchattr"}, "STATUS_UNREADABLE"),
     ({"stagedStatuses": []}, "PROFILE_INVALID"), ({"stagedStatuses": ["N"]}, "PROFILE_INVALID"),
@@ -407,6 +424,39 @@ def test_formal_or_mixed_buttons_are_never_accepted(agent, profile, label):
     receipt = stage({**profile, "button": button}, target)
     assert (receipt["outcome"], receipt["reason"]) == ("not_executed", "FORBIDDEN_BUTTON")
     assert untouched(agent.state())
+
+
+@pytest.mark.parametrize("options", [
+    {"stageTooltip": "合成測試病人甲 簽核"}, {"stageTooltip": "<html>暫存<br>發<b>送</b> 0012345</html>"},
+    {"stageCommand": "合成醫師 送出"}, {"stageCommand": "合成測試病人甲 Final"}, {"stageName": "合成 完 成"},
+    {"stageText": "暫存 合成醫師 存 檔"},
+])
+def test_forbidden_word_is_found_behind_the_redaction(agent, profile, options):
+    """H5, R10: the probe shows only "<len:N>" there, but the agent judges the real label."""
+    target = agent.reset(**options)
+    shown = probe.read_live()
+    assert probe.stage_buttons(shown) == [] and "合成測試病人甲" not in json.dumps(shown, ensure_ascii=False)
+    # Even a profile made for this very button: redacted values are refused, and so is the button.
+    seen = next(b for b in shown["buttons"] if b["path"] == profile["button"]["path"])
+    made = {**profile, "button": {k: seen[k] for k in profile["button"]}}
+    assert any(str(v).startswith("<len:") for v in made["button"].values())
+    assert stage(made, target)["reason"] == "PROFILE_INVALID"
+    receipt = stage(profile, target)
+    assert (receipt["outcome"], receipt["reason"]) == ("not_executed", "BUTTON_NOT_FOUND")
+    assert untouched(agent.state())
+
+
+def test_only_the_verified_editor_is_written(agent, profile):
+    """M2: today's selectors alone do not decide where the text goes."""
+    assert profile["editor"]["caption"] == "Exam" and profile["editor"]["path"].endswith("PohaiUndoableTextArea[0]")
+    target = agent.reset()
+    for change in ({"path": profile["editor"]["path"].replace("TextArea[0]", "TextArea[1]")}, {"class": "ui.Other"},
+                   {"caption": "Impression"}):
+        receipt = stage({**profile, "editor": {**profile["editor"], **change}}, target)
+        assert (receipt["outcome"], receipt["reason"]) == ("not_executed", "EDITOR_MISMATCH")
+    assert stage({**profile, "editor": {**profile["editor"], "caption": "<len:9>"}}, target)["reason"] == "PROFILE_INVALID"
+    assert untouched(agent.state())
+    assert stage({**profile, "editor": {**profile["editor"], "caption": ""}}, target)["outcome"] == "staged"
 
 
 def test_button_must_be_where_it_was_verified(agent, profile):
@@ -440,6 +490,23 @@ def test_only_the_agreed_text_may_be_written(agent, profile, text):
     assert untouched(agent.state())
 
 
+def test_text_has_to_belong_to_the_order_name(agent, profile):
+    """R07: every other order's title and technique are refused, not only impossible ones."""
+    orders = ("自費乳房攝影", "高風險族群篩檢(40-74歲)", "乳房攝影", "Mammography", "合成其他檢查")
+    for name in orders:
+        target = agent.reset(orders=name)
+        for other in orders:
+            reason = stage({}, target, staged_report(other, "B", NO_PRIOR), orderName=name)["reason"]
+            assert reason == ("PROFILE_INVALID" if name == other else "BAD_REPORT"), (name, other)
+    # The same order of the rules as exam_protocol, and the same white space around a name.
+    for name in ("高風險自費", "自費 高風險 乳房攝影", "高風險乳房攝影", "\u3000MAMMOGRAPHY\u3000", "Mammography 3D"):
+        for other in orders:
+            same = exam_protocol(name) == exam_protocol(other)
+            reason = stage({}, target, staged_report(other, "R", NO_PRIOR), orderName=name)["reason"]
+            assert (reason == "PROFILE_INVALID") is same, (name, other)
+    assert untouched(agent.state())
+
+
 def test_order_name_is_required(agent, profile):
     for name in ("", "  ", None):
         assert stage(profile, agent.reset(), orderName=name)["reason"] == "ORDER_NAME_REQUIRED"
@@ -448,6 +515,7 @@ def test_order_name_is_required(agent, profile):
 
 @pytest.mark.parametrize("reaction, reason", [
     ("focus", "FOCUS_CHANGED"), ("disable", "BUTTON_DISABLED"), ("rebuild", "BUTTON_CHANGED"),
+    ("twin", "BUTTON_NOT_UNIQUE"), ("caption", "EDITOR_MISMATCH"),
     ("order", "ORDER_NAME_MISMATCH")])
 def test_change_after_the_write_stops_and_restores(agent, profile, reaction, reason):
     receipt = stage(profile, agent.reset(onEdit=reaction))
@@ -510,30 +578,33 @@ def test_from_published_draft_to_receipt_through_the_production_port(agent, prof
         return pipeline.publish(tmp_path, prepared, prior_base=sync.Snapshot(target.case), draft_base=0,
                                 assistant=sync.ASSISTANTS[0])
 
+    def verify_and_stage(pub, target, **kw):
+        return pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True, imaged="B", **kw)
+
     target = agent.reset()
     pub = publish(target)
-    assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True).state == "saved"
+    assert verify_and_stage(pub, target).state == "saved"
     state = agent.state()
     assert state["text"] == DRAFT and "only_screen" not in state["text"] and "Rt UOQ" not in state["text"]
-    assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True, retry=True).state == "refused"
+    assert verify_and_stage(pub, target, retry=True).state == "refused"
     assert agent.state()["stageClicks"] == "1"
 
     target = agent.reset(onStage="jump")
     pub = publish(target)
-    assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True).state == "unknown"
+    assert verify_and_stage(pub, target).state == "unknown"
     assert store.receipts(tmp_path, pub.case)[-1].reason == "ROW_MOVED"
 
     for text in ("existing", TEMPLATE):
         target = agent.reset(text=text)
         pub = publish(target)
-        out = pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True)
+        out = verify_and_stage(pub, target)
         assert out.state == "failed" and "不是空白" in out.message and untouched(agent.state(), text)
 
     # No order name, or several: nothing is recorded or sent, the case stays manual.
     for orders in ("", "自費乳房攝影|乳房超音波"):
         target = agent.reset(orders=orders)
         pub = publish(target)
-        out = pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True)
+        out = verify_and_stage(pub, target)
         assert out.state == "manual" and "醫囑名稱" in out.message
         assert untouched(agent.state()) and store.receipts(tmp_path, pub.case) == []
 
@@ -541,5 +612,5 @@ def test_from_published_draft_to_receipt_through_the_production_port(agent, prof
     target = agent.reset()
     pub = publish(target)
     agent.reset()
-    assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True).state == "refused"
+    assert verify_and_stage(pub, target).state == "refused"
     assert untouched(agent.state()) and store.receipts(tmp_path, pub.case) == []

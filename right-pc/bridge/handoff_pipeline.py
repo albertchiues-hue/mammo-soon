@@ -283,12 +283,13 @@ def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
 class AgentPort:
     """Read-only view of RisBridgeAgent on this PC. bridge.ris_staging adds the temp-save."""
     can_stage = False
+    endpoint: tuple[int, str] | None = None  # None: whichever agent answers now
 
     def read_row(self) -> dict:
         from . import mammo_ris_inject as ris
         sel = ris.load_selectors()
-        return ris._request("read_worklist_row", timeout=3.0, patientPath=sel.get("patientPath"),
-                            accessionPath=sel.get("accessionPath"))
+        return ris._request("read_worklist_row", timeout=3.0, endpoint=self.endpoint,
+                            patientPath=sel.get("patientPath"), accessionPath=sel.get("accessionPath"))
 
     def stage_once(self, order: StageOrder) -> StageAnswer:
         return StageAnswer("not_executed", "NOT_SUPPORTED")

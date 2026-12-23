@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import ris_staging_probe as probe
 
-PING = {"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft"]}
+PING = {"ok": True, "agentVersion": 15, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft",
+                                                            "stage_verified_editor"]}
 PATH = "F0/JRootPane[0]/JPanel[0]/PohaiButton[0]"
 
 
@@ -21,7 +22,7 @@ def button(text="暫存", path=PATH, **changes):
 
 def raw(status="N", ordinal=1, **changes):
     doc = {
-        "ok": True, "agentVersion": 14, "probeSchema": 1,
+        "ok": True, "agentVersion": 15, "probeSchema": 1, "probeSession": "5e" * 16,
         "windows": [{"path": "F0", "class": "javax.swing.JFrame", "modal": False, "active": True}],
         "buttons": [button(), button("存檔(F2)", PATH.replace("n[0]", "n[1]")),
                     button("暫存", PATH.replace("PohaiButton", "JMenuItem"), menuItem=True, visible=False)],
@@ -34,11 +35,18 @@ def raw(status="N", ordinal=1, **changes):
                                       {"name": "Lockflag", "present": True, "value": "0"},
                                       {"name": "Savedt", "present": status != "N", "value": "<excluded>"}]},
         "report": {"found": True, "path": "F0/PohaiUndoableTextArea[0]", "class": "ui.PohaiUndoableTextArea",
+                   "caption": "Exam",
                    "editable": True, "enabled": True, "length": 0, "blank": True, "textOrdinal": 1, "lineCount": 1,
                    "marker1Line": -1, "marker2Line": -1, "markersUnique": False, "pureTemplate": False,
                    "lines": [{"len": 0, "blank": True, "bullet": False, "kind": "blank"}]},
     }
     doc.update(changes)
+    return doc
+
+
+def work(status, **changes):
+    doc = raw(status)
+    doc["worklist"].update(changes)
     return doc
 
 
@@ -53,6 +61,8 @@ class StagingProbeTest(unittest.TestCase):
         dirty = raw()
         dirty["patientId"] = "private-0012345"
         dirty["report"]["text"] = "private prose"
+        dirty["probeSession"] = "private-0012345"
+        dirty["report"]["caption"] = "病人 0012345"
         dirty["report"]["lines"][0]["text"] = "private prose"
         dirty["report"]["templateSha256"] = "private"  # dropped: older agents sent one
         dirty["worklist"]["attributeNames"].append("private value 0012345")
@@ -108,7 +118,9 @@ class StagingProbeTest(unittest.TestCase):
         self.assertEqual((draft["statusAttr"], draft["stageableStatuses"], draft["stagedStatuses"]),
                          ("Reportstatus", ["N"], ["T"]))
         self.assertEqual(draft["guardAttrs"], {"Lockflag": ["0"]})
-        self.assertEqual((draft["schema"], "templateSha256" in draft, len(draft["todo"])), (2, False, 1))
+        self.assertEqual((draft["schema"], "templateSha256" in draft, len(draft["todo"])), (3, False, 1))
+        self.assertEqual(draft["editor"], {"path": "F0/PohaiUndoableTextArea[0]", "class": "ui.PohaiUndoableTextArea",
+                                           "caption": "Exam"})
         filled = raw()
         filled["report"].update(blank=False, pureTemplate=True)
         self.assertIn("空白", probe.skeleton(probe.clean(filled), probe.clean(raw("T")))["todo"][-1])
@@ -121,10 +133,40 @@ class StagingProbeTest(unittest.TestCase):
         two = raw()
         two["buttons"].append(button(path=PATH.replace("n[0]", "n[4]")))
         self.assertEqual(probe.skeleton(probe.clean(two), probe.clean(raw("T")))["button"]["path"], "")
-        for after in (raw(), raw("T", ordinal=2), raw("<len:9>")):
+        for after in (raw(), raw("T", ordinal=2), raw("<len:9>"),
+                      # M8: another RIS start, an old agent without one, or an order that was not identified.
+                      raw("T", probeSession="6f" * 16), raw("T", probeSession=""), work("T", caseOrdinal=0),
+                      work("T", pidMatches=False), work("T", rawAccessForm="other"), work("T", examDateValid=False),
+                      work("T", rawAccessForm="blank", imageAccessForm="blank"), work("T", rawAccessForm="unknown")):
             draft = probe.skeleton(probe.clean(raw()), probe.clean(after))
             self.assertEqual((draft["statusAttr"], draft["stagedStatuses"]), ("", []))
             self.assertGreater(len(draft["todo"]), 1)
+
+    def test_skeleton_needs_the_whole_identity_of_button_and_editor(self):
+        hidden = raw()
+        hidden["buttons"][0]["tooltip"] = "合成醫師 0012345"
+        draft = probe.skeleton(probe.clean(hidden), probe.clean(raw("T")))
+        self.assertIn("tooltip 已遮蔽", "\n".join(draft["todo"]))
+        from bridge import ris_staging
+        with self.assertRaises(ValueError):
+            ris_staging.parse_profile(dict(draft, verified=True, checks=["probe", "step2", "step3"]))
+        for change, path in (({"path": "F0/Other[0]"}, ""), ({"found": False}, ""), ({"caption": "History"}, "")):
+            after = raw("T")
+            after["report"].update(change)
+            self.assertEqual(probe.skeleton(probe.clean(raw()), probe.clean(after))["editor"]["path"], path)
+        both = raw(), raw("T")
+        for doc in both:
+            doc["report"]["caption"] = "合成標題 0012345"
+        draft = probe.skeleton(*map(probe.clean, both))
+        self.assertEqual((draft["editor"]["caption"], bool(draft["editor"]["path"])), ("", True))
+        self.assertIn("沒有可辨識的標題", "\n".join(draft["todo"]))
+
+    def test_diff_of_two_ris_sessions_claims_nothing(self):
+        text = "\n".join(probe.diff(probe.clean(raw()), probe.clean(raw("T", probeSession="6f" * 16))))
+        self.assertIn("無法判斷是否為同一張", text)
+        self.assertIn("無法比較", text)
+        self.assertNotIn("仍為同一張", text)
+        self.assertNotIn("報告內容相同", text)
 
     def test_command_line(self):
         with tempfile.TemporaryDirectory() as folder:

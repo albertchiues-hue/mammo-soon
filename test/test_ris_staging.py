@@ -54,9 +54,11 @@ MARKERS = ("> No evident mass lesion, suspicious calcification, architectural di
 
 def profile_doc(**changes) -> dict:
     doc = {
-        "schema": 2, "verified": True, "checks": ["probe", "step2", "step3"],
+        "schema": 3, "verified": True, "checks": ["probe", "step2", "step3"],
         "button": {"class": "ui.PohaiButton", "path": "F0/JPanel[0]/PohaiButton[0]", "text": "暫存", "tooltip": "",
                    "actionCommand": "暫存", "name": "", "listeners": ["ui.Panel$1"]},
+        "editor": {"path": "F0/JPanel[0]/PohaiUndoableTextArea[0]", "class": "ui.PohaiUndoableTextArea",
+                   "caption": "Exam"},
         "statusAttr": "Reportstatus", "stageableStatuses": ["", "N"], "stagedStatuses": ["T"],
         "guardAttrs": {"Lockflag": ["0"]},
     }
@@ -139,13 +141,19 @@ def test_profile_path_is_next_to_the_app_config(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("change", [
-    {"verified": False}, {"verified": "true"}, {"verified": 1}, {"schema": 1}, {"schema": 3}, {"schema": True}, {"checks": []},
+    {"verified": False}, {"verified": "true"}, {"verified": 1}, {"schema": 1}, {"schema": 2}, {"schema": 4}, {"schema": True}, {"checks": []},
     {"checks": ["probe", "step2"]}, {"checks": ["probe", "step3"]}, {"checks": ["step2", "step3"]},
     {"checks": "probe step2 step3"}, {"button": None}, {"statusAttr": ""}, {"stageableStatuses": []},
     {"stagedStatuses": []}, {"stagedStatuses": [""]}, {"stagedStatuses": ["N"]}, {"stagedStatuses": ["<len:3>"]},
     {"stageableStatuses": ["<excluded>"]}, {"templateSha256": ["a" * 64]}, {"templateSha256": []},
     {"guardAttrs": None}, {"guardAttrs": {"Lockflag": []}},
     {"button": {**profile_doc()["button"], "listeners": []}}, {"button": {**profile_doc()["button"], "path": ""}},
+    # M2: which editor was verified. H5, R10: a redacted value is nothing to compare with.
+    {"editor": None}, {"editor": {}}, {"editor": {**profile_doc()["editor"], "path": ""}},
+    {"editor": {**profile_doc()["editor"], "class": ""}}, {"editor": {**profile_doc()["editor"], "caption": "<len:4>"}},
+    {"button": {**profile_doc()["button"], "tooltip": "<len:8>"}},
+    {"button": {**profile_doc()["button"], "actionCommand": "<len:8>"}},
+    {"button": {**profile_doc()["button"], "name": "<len:8>"}},
     {"button": {**profile_doc()["button"], "text": "存檔"}}, {"button": {"text": "暫存"}},
 ])
 def test_unverified_or_incomplete_profile_is_refused(change):
@@ -162,17 +170,20 @@ def test_damaged_profile_files_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize("ping, ready", [
-    ({"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft"]}, True),
+    ({"ok": True, "agentVersion": 15, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft",
+                                                       "stage_verified_editor"]}, True),
+    # Agent 14 took whatever editor the selectors named.
+    ({"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft"]}, False),
     # Agent 13 could only write the comparison.
     ({"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging", "stage_draft"]}, False),
     # A high version number means nothing: Rad-Soon numbers its own builds.
     ({"ok": True, "agentVersion": 99}, False),
     ({"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging"]}, False),
     ({"ok": True, "capabilities": "stage_full_draft raw_accession"}, False),
-    ({"ok": False, "capabilities": ["raw_accession", "stage_full_draft"]}, False),
+    ({"ok": False, "capabilities": ["raw_accession", "stage_full_draft", "stage_verified_editor"]}, False),
     (OSError(), False),
 ])
-def test_agent_support_comes_from_ping_capabilities(monkeypatch, ping, ready):
+def test_agent_support_comes_from_ping_capabilities(monkeypatch, endpoint, ping, ready):
     def request(cmd, **_kw):
         assert cmd == "ping"
         if isinstance(ping, Exception):
@@ -772,6 +783,13 @@ def _reply(**changes):
     (_reply(outcome="not_executed", ok=False), "ambiguous", "RECEIPT_INCONSISTENT"),
     (_reply(outcome="not_executed", ok=False, clicked=False), "ambiguous", "RECEIPT_INCONSISTENT"),
     (_reply(outcome="done"), "ambiguous", "RECEIPT_INCONSISTENT"),
+    # M3: contradicting or half-typed answers are never "known not executed".
+    (_reply(outcome="not_executed", reason="X", written=False, clicked=False), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(ok=0, outcome="not_executed", reason="X", written=False, clicked=False), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(ok=None, outcome="not_executed", reason="X", written=False, clicked=False), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(ok=False, outcome="not_executed", reason="X", written=0, clicked=0, rolledBack=0), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(written=1, clicked=1, rolledBack=0), "ambiguous", "RECEIPT_INCONSISTENT"),
+    (_reply(ok=1), "ambiguous", "RECEIPT_INCONSISTENT"),
     ({"ok": False, "error": "EDT_OUTCOME_UNKNOWN"}, "ambiguous", "NO_RECEIPT"),
     ({"ok": True}, "ambiguous", "NO_RECEIPT"), (None, "ambiguous", "NO_RECEIPT"),
 ])
@@ -783,22 +801,89 @@ def test_only_a_complete_matching_receipt_counts(resp, outcome, reason):
     (FileNotFoundError(), "not_executed"), (ConnectionRefusedError(), "not_executed"),
     (TimeoutError(), "ambiguous"), (ConnectionResetError(), "ambiguous"), (ValueError(), "ambiguous"),
 ])
-def test_port_errors(monkeypatch, error, outcome):
+def test_port_errors(monkeypatch, endpoint, error, outcome):
+    port = _port(monkeypatch)
     monkeypatch.setattr(ris, "_request", lambda *a, **k: (_ for _ in ()).throw(error))
-    assert staging.StagingPort(staging.parse_profile(profile_doc())).stage_once(_order()).outcome == outcome
+    assert port.stage_once(_order()).outcome == outcome
 
 
-def test_port_sends_exact_identity_and_respects_the_process_guard(monkeypatch):
-    calls = []
-    monkeypatch.setattr(ris, "_request", lambda cmd, **kw: calls.append((cmd, kw)) or _reply())
+PING = {"ok": True, "capabilities": list(staging.CAPABILITIES)}
+
+
+@pytest.fixture
+def endpoint(monkeypatch, tmp_path):
+    """The file the running agent writes; call it to act as another RIS start."""
+    path = tmp_path / "bridge.json"
+
+    def write(port=4001, token="t1"):
+        path.write_text(json.dumps({"port": port, "token": token}), encoding="utf-8")
+    write()
+    monkeypatch.setattr(ris, "STATE_FILE", str(path))
+    monkeypatch.setattr(ris, "AGENT_PROCESS_GUARD", None)
+    return write
+
+
+def _port(monkeypatch):
     port = staging.StagingPort(staging.parse_profile(profile_doc()))
+    with monkeypatch.context() as m:
+        m.setattr(ris, "_request", lambda *_a, **_k: PING)
+        assert port.can_stage
+    return port
+
+
+@pytest.mark.parametrize("change", [{"port": 4002}, {"token": "t2"}])
+@pytest.mark.parametrize("when", ["ping", "read_worklist_row"])
+def test_one_operation_stays_with_one_ris(env, monkeypatch, endpoint, change, when):
+    """M5: RIS restarted, or another one took the file over, between the checks and the write."""
+    used, guarded = [], []
+
+    def request(cmd, timeout=4.0, *, endpoint=None, **_kw):
+        used.append((cmd, endpoint))
+        if cmd == when:
+            write(**change)
+        return PING if cmd == "ping" else row()
+
+    write = endpoint
+    monkeypatch.setattr(ris, "_request", request)
+    monkeypatch.setattr(ris, "AGENT_PROCESS_GUARD", lambda port: guarded.append(port) or "")
+    pub = publish(env)
+    port = staging.StagingPort(staging.parse_profile(profile_doc()))
+    out = run(env, pub, port)
+    assert out.state == "failed" and "重開" in out.message
+    assert used == [("ping", (4001, "t1")), ("read_worklist_row", (4001, "t1"))]  # nothing was sent to the new one
+    # A new operation starts over with the RIS that runs now.
+    def staged(cmd, timeout=4.0, *, endpoint=None, **kw):
+        used.append((cmd, endpoint))
+        if cmd == "stage_draft":
+            return _reply(opId=kw["opId"], caseKey=kw["caseKey"], draftVersion=kw["draftVersion"])
+        return PING if cmd == "ping" else row()
+
+    monkeypatch.setattr(ris, "_request", staged)
+    del used[:]
+    assert run(env, pub, port, retry=True).state == "saved"
+    now = (change.get("port", 4001), change.get("token", "t1"))
+    assert used == [(cmd, now) for cmd in ("ping", "read_worklist_row", "stage_draft")] and guarded == [now[0]]
+
+
+def test_port_without_a_chosen_ris_sends_nothing(monkeypatch, endpoint, tmp_path):
+    monkeypatch.setattr(ris, "_request", lambda *a, **k: pytest.fail("nothing may be sent"))
+    port = staging.StagingPort(staging.parse_profile(profile_doc()))
+    assert port.stage_once(_order()) == pipeline.StageAnswer("not_executed", "RIS_INSTANCE_CHANGED")
+    monkeypatch.setattr(ris, "STATE_FILE", str(tmp_path / "none.json"))
+    assert port.stage_once(_order()) == pipeline.StageAnswer("not_executed", "BRIDGE_NOT_RUNNING")
+
+
+def test_port_sends_exact_identity_and_respects_the_process_guard(monkeypatch, endpoint):
+    calls = []
+    port = _port(monkeypatch)
+    monkeypatch.setattr(ris, "_request", lambda cmd, **kw: calls.append((cmd, kw)) or _reply())
     assert port.stage_once(_order()).outcome == "staged"
     cmd, sent = calls.pop()
     assert cmd == "stage_draft" and sent["target"]["patientId"] == "0012345" and sent["target"]["accessionNo"] == "Mg-0001"
     assert sent["opId"] == "1" * 32 and sent["draftVersion"] == 3 and sent["timeout"] > 30
     assert sent["orderName"] == ORDER and sent["report"] == _order().report and "comparison" not in sent
+    assert sent["profile"]["editor"] == profile_doc()["editor"] and sent["endpoint"] == (4001, "t1")
     assert "templateSha256" not in sent["profile"] and sent["profile"]["verified"] is True and sent["patientPath"] and sent["reportPath"]
-    monkeypatch.setattr(ris, "STATE_FILE", "no-such-file")
     monkeypatch.setattr(ris, "AGENT_PROCESS_GUARD", lambda _port: "other RIS")
     assert port.stage_once(_order()) == pipeline.StageAnswer("not_executed", "RIS_PROCESS_UNCERTAIN")
     assert calls == []

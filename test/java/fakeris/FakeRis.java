@@ -14,6 +14,7 @@ import java.io.PrintStream;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JDialog;
 import javax.swing.JFrame;
@@ -78,6 +79,7 @@ public class FakeRis {
     private static final PohaiUndoableTextArea EDITOR = new PohaiUndoableTextArea();
     private static final JPanel TOOLBAR = new JPanel();
     private static final DefaultTableModel ORDERS = new DefaultTableModel(new Object[] { "醫令清單" }, 0);
+    private static JPanel editorHolder;
     private static JFrame frame;
     private static PohaiButton stage;
     private static PohaiButton twin;
@@ -149,7 +151,7 @@ public class FakeRis {
             patient.add(FIELDS[i]);
         }
         JSplitPane inner = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, new JScrollPane(EDITOR), new JLabel("Impression"));
-        JPanel editorHolder = new JPanel(new BorderLayout());
+        editorHolder = new JPanel(new BorderLayout());
         editorHolder.add(inner);
         ReportMainPanel.ReportPanel report = new ReportMainPanel.ReportPanel();
         report.setLayout(new BorderLayout());
@@ -241,6 +243,7 @@ public class FakeRis {
         }
         if ("1".equals(opt("twin", "0"))) {
             twin = stageButton();
+            twin.setActionCommand(opt("twinCommand", twin.getActionCommand()));
             TOOLBAR.add(twin);
         }
         TOOLBAR.add(button("存檔(F2)", FORMAL));
@@ -264,6 +267,7 @@ public class FakeRis {
         if ("1".equals(opt("noRow", "0"))) {
             LIST.current = null;
         }
+        editorHolder.setBorder(BorderFactory.createTitledBorder(opt("caption", "Exam")));
         EDITOR.setEditable(!"0".equals(opt("editable", "1")));
         stageClicks = formalClicks = inputEvents = focusEvents = caretEvents = edits = 0;
         armed = true;
@@ -272,7 +276,8 @@ public class FakeRis {
     private static PohaiButton stageButton() {
         PohaiButton b = button(opt("stageText", "暫存"), STAGE);
         b.setActionCommand(opt("stageCommand", "tempSave"));
-        b.setName("btnTempSave");
+        b.setName(opt("stageName", "btnTempSave"));
+        b.setToolTipText(OPTIONS.get("stageTooltip"));
         return b;
     }
 
@@ -394,6 +399,13 @@ public class FakeRis {
                     listOrders("高風險乳房攝影");
                 } else if ("dialog".equals(how)) {
                     openDialog();
+                } else if ("twin".equals(how)) {
+                    twin = stageButton();
+                    twin.setActionCommand("other");
+                    TOOLBAR.add(twin);
+                    frame.validate();
+                } else if ("caption".equals(how)) {
+                    editorHolder.setBorder(BorderFactory.createTitledBorder("History"));
                 } else if ("rebuild".equals(how)) {
                     TOOLBAR.remove(stage);
                     stage = stageButton();

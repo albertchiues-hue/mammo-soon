@@ -51,21 +51,23 @@ py -3.11 $p diff before.json after.json          # 哪個狀態欄位改變、�
 py -3.11 $p skeleton before.json after.json -o ris_staging_profile.draft.json
 ```
 
+兩份結構必須在同一次開啟的 RIS 內取得，中途不可重開 RIS。重開後檢單序號會重新計算，工具會回報無法判斷，也不會推導狀態值。畫面與清單的病歷號、檢單號、攝影日未核對一致時也一樣。
+
 `snapshot` 與 `skeleton` 不覆寫既有檔案。草稿固定為 `"verified": false`、`"checks": []`，`todo` 列出仍要人工核對的項目，草稿本身不會開啟自動暫存。
 
 ### 院內驗證與啟用
 
 | 項目 | 要確認的事 |
 | --- | --- |
-| `probe` | 暫存按鈕唯一，與「存檔」「存檔發送」「簽核」不同；知道暫存前後的狀態值，以及鎖定、完成時的狀態值 |
+| `probe` | `editor` 就是 Exam 欄；按鈕的文字、提示與指令都沒有被遮蔽（`<len:長度>`），否則不能使用；暫存按鈕唯一，與「存檔」「存檔發送」「簽核」不同；知道暫存前後的狀態值，以及鎖定、完成時的狀態值 |
 | `step2` | 測試檢單上手動暫存後，重新開啟檢單內容仍在，且狀態不是已完成或已簽核；確認 RIS 會不會跳到下一張 |
 | `step3` | 測試檢單上由程式暫存一筆，回執為已暫存；重新開啟後內容與畫面寫入的完全相同（開頭句、technique、比較段、density、兩句 benign），前導零正確。自費、高風險、一般乳篩、Mammography 各確認一次標題與技術，並確認 Exam 有內容時不會寫入 |
 | 醫囑名稱 | 報告畫面的「醫令清單」只列目前這張檢單的醫囑，切換檢單時會一起更新。有多個不同名稱的檢單一律留給人工 |
 | 正式報告 | 測試檢單暫存後，由醫師端注入正式報告，確認沒有重複的開頭句、technique、比較段或 density |
 
-後兩項併入 `step3` 一起確認。設定檔為 `"schema": 2`。舊版（`"schema": 1` 或含 `templateSha256`）只驗證過寫比較段，會被拒絕，須重新產生並驗證。
+後兩項併入 `step3` 一起確認。設定檔為 `"schema": 3`。`"schema": 1` 或含 `templateSha256` 的只驗證過寫比較段，`"schema": 2` 沒有記錄 Exam 欄，都會被拒絕，須重新產生並驗證。
 
-`step3` 需要支援 `stage_full_draft` 的橋接，並且只在測試環境先把三項填入 `checks`、`verified` 改為 `true`。若結果不符，立即把 `verified` 改回 `false`。三項都通過後，才把設定檔放到正式電腦的 `%LOCALAPPDATA%\MammoSoon\ris_staging_profile.json`，並在該電腦設定 `ris_auto_stage` 為 `true`。RIS 更新後請重新驗證。
+`step3` 需要支援 `stage_full_draft` 與 `stage_verified_editor` 的橋接（agent v15 起），並且只在測試環境先把三項填入 `checks`、`verified` 改為 `true`。若結果不符，立即把 `verified` 改回 `false`。三項都通過後，才把設定檔放到正式電腦的 `%LOCALAPPDATA%\MammoSoon\ris_staging_profile.json`，並在該電腦設定 `ris_auto_stage` 為 `true`。RIS 更新後請重新驗證。
 
 ## 資料界線
 

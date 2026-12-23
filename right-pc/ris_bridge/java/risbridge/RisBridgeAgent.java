@@ -70,7 +70,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 14;
+    private static final int AGENT_VERSION = 15;
     /** The worklist row may carry the PACS image form: the screen accession with this suffix. */
     private static final String PACS_SUFFIX = "001";
     private static boolean started = false;
@@ -2058,7 +2058,7 @@ public class RisBridgeAgent {
     // -----------------------------------------------------------------------
     // Staging probe (read-only) and single-case staging (暫存)
     // -----------------------------------------------------------------------
-    private static final int PROFILE_SCHEMA = 2; // 1 was verified for the comparison only
+    private static final int PROFILE_SCHEMA = 3; // 1 was for the comparison only, 2 did not name the editor
     private static final int PROBE_SCHEMA = 1;
     private static final String[] PROFILE_CHECKS = new String[] { "probe", "step2", "step3" };
 
@@ -2100,7 +2100,12 @@ public class RisBridgeAgent {
         ">    20[0-9]{2}/[0-9]{2}/[0-9]{2}(?: : (?:BI-RADS category (?:0|1|2|3|4|4A|4B|4C|5|6)|\u5916\u9662\u7247))?"); // 外院片
 
     // The assistant's text. right-pc/app/report_generator.py (exam_protocol, staged_report) decides
-    // the wording from the order name; this side only accepts what that can produce.
+    // the wording from the order name; this side only accepts what that gives for the same name.
+    private static final String ORDER_SELF_PAID = "\u81ea\u8cbb"; // 自費
+    private static final String ORDER_HIGH_RISK = "\u9ad8\u98a8\u96aa"; // 高風險
+    private static final String[] ORDER_SCREENING = new String[] {
+        "\u4e73\u623f\u651d\u5f71", "\u5de1\u8ff4\u8eca", "\u4e73\u7be9", "\u4e73\u764c\u7be9\u6aa2" // 乳房攝影 巡迴車 乳篩 乳癌篩檢
+    };
     private static final String[] STAGE_SIDES = new String[] { "bilateral breasts", "right breast", "left breast" };
     private static final String STAGE_OPENING_TAIL =
         " on both craniocaudal and mediolateral oblique views was performed smoothly. It reveals:";
@@ -2169,6 +2174,8 @@ public class RisBridgeAgent {
     // In memory only: tells whether two probes show the same case or text without naming either.
     private final List probeCases = new ArrayList();
     private final List probeTexts = new ArrayList();
+    /** Random for each RIS start. The ordinals above mean nothing outside it. */
+    private final String probeSession = generateToken(16);
 
     // Orders and operations this RIS session already attempted to stage. Never cleared.
     private final List stageAttempts = new ArrayList();
@@ -2184,6 +2191,7 @@ public class RisBridgeAgent {
         out.add("probe_staging");
         if (!isReadOnly()) {
             out.add("stage_full_draft"); // the whole text into a blank Exam; "stage_draft" was the comparison only
+            out.add("stage_verified_editor"); // only into the editor the verified profile names
         }
         return out;
     }
@@ -2216,11 +2224,12 @@ public class RisBridgeAgent {
         result.put("ok", Boolean.TRUE);
         result.put("agentVersion", new Integer(AGENT_VERSION));
         result.put("probeSchema", new Integer(PROBE_SCHEMA));
+        result.put("probeSession", this.probeSession);
         result.put("windows", probeWindows());
         result.put("buttons", probeButtons(secrets));
         result.put("tables", probeTables(secrets));
         result.put("worklist", probeWorklist(row, panels.size(), visiblePid, visibleAcc, secrets));
-        result.put("report", probeReport(findReportEditor(comps, asString(req.get("reportPath")))));
+        result.put("report", probeReport(findReportEditor(comps, asString(req.get("reportPath"))), secrets));
     }
 
     private List probeWindows() {
@@ -2247,7 +2256,7 @@ public class RisBridgeAgent {
             m.put("enabled", Boolean.valueOf(br.button.isEnabled()));
             m.put("visible", Boolean.valueOf(br.button.isShowing()));
             m.put("menuItem", Boolean.valueOf(br.button instanceof JMenuItem));
-            m.put("stageLabel", Boolean.valueOf(isStageButton(m)));
+            m.put("stageLabel", Boolean.valueOf(isStageButton(br.button)));
             out.add(m);
         }
         return out;
@@ -2346,7 +2355,7 @@ public class RisBridgeAgent {
         return m;
     }
 
-    private Map probeReport(CompRecord editor) {
+    private Map probeReport(CompRecord editor, List secrets) {
         Map m = new HashMap();
         boolean found = editor != null && editor.comp instanceof JTextComponent;
         m.put("found", Boolean.valueOf(found));
@@ -2357,6 +2366,7 @@ public class RisBridgeAgent {
         String text = normalizeNewlines(safeGetText(tc));
         m.put("path", editor.path);
         m.put("class", tc.getClass().getName());
+        m.put("caption", safeLabel(findCaption(tc), secrets));
         m.put("editable", Boolean.valueOf(tc.isEditable()));
         m.put("enabled", Boolean.valueOf(tc.isEnabled()));
         m.put("length", new Integer(text.length()));
@@ -2645,6 +2655,31 @@ public class RisBridgeAgent {
         out.add(br);
     }
 
+    /**
+     * The same question about a real button, answered from what the RIS itself has there. The
+     * identity the probe shows is shortened to "<len:N>" where it could name somebody, which
+     * would also hide a forbidden word.
+     */
+    private static boolean isStageButton(AbstractButton b) {
+        String text = b.getText();
+        String tooltip = b.getToolTipText();
+        if (plainLabel(text).indexOf(STAGE_WORD) < 0 && plainLabel(tooltip).indexOf(STAGE_WORD) < 0) {
+            return false;
+        }
+        return !hidesForbidden(text, FORBIDDEN_LABEL) && !hidesForbidden(tooltip, FORBIDDEN_LABEL)
+            && !hidesForbidden(b.getActionCommand(), FORBIDDEN_COMMAND)
+            && !hidesForbidden(b.getName(), FORBIDDEN_COMMAND);
+    }
+
+    /** Without HTML tags and white space, which may split a word. */
+    private static String plainLabel(String raw) {
+        return raw != null ? raw.replaceAll("<[^>]*>", "").replaceAll("[\\s\u00a0\u3000]+", "") : "";
+    }
+
+    private static boolean hidesForbidden(String raw, String[] words) {
+        return raw != null && (isForbidden(raw, words) || isForbidden(plainLabel(raw), words));
+    }
+
     /** True for a label that says 暫存 and nothing that could be a formal save, send or sign-off. */
     private static boolean isStageButton(Map identity) {
         String text = asText(identity.get("text"));
@@ -2732,6 +2767,21 @@ public class RisBridgeAgent {
         return new int[] { first, second, paired ? 1 : 0 };
     }
 
+    /** report_generator.exam_protocol: the entry of STAGE_PROTOCOLS for an order name. */
+    private static int examProtocol(String orderName) {
+        String name = orderName.replaceAll("^[\\s\u00a0\u3000]+|[\\s\u00a0\u3000]+$", "");
+        if (name.indexOf(ORDER_SELF_PAID) >= 0) {
+            return 0;
+        }
+        if (name.indexOf(ORDER_HIGH_RISK) >= 0) {
+            return 1;
+        }
+        if (containsAny(name, ORDER_SCREENING)) {
+            return 2;
+        }
+        return "mammography".equalsIgnoreCase(name) ? 3 : 4;
+    }
+
     /** Exactly the checked comparison paragraph the assistant's draft may contain. */
     private static boolean isComparison(String text) {
         for (int i = 0; i < COMPARISON_NO.length; i++) {
@@ -2753,9 +2803,10 @@ public class RisBridgeAgent {
 
     /**
      * Exactly the text report_generator.staged_report builds: opening sentence, technique,
-     * comparison, density C and the two marker lines. Nothing else can be written.
+     * comparison, density C and the two marker lines, with the title and technique of this very
+     * order name. Nothing else can be written.
      */
-    private static boolean isStageReport(String text) {
+    private static boolean isStageReport(String text, String orderName) {
         String[] lines = text.split("\n", -1);
         int side = -1;
         String title = "";
@@ -2776,10 +2827,8 @@ public class RisBridgeAgent {
             technique = lines[at].substring(STAGE_TECHNIQUE.length());
             at++;
         }
-        boolean known = false;
-        for (int i = 0; i < STAGE_PROTOCOLS.length; i++) {
-            known = known || (STAGE_PROTOCOLS[i][0].equals(title) && STAGE_PROTOCOLS[i][1].equals(technique));
-        }
+        String[] protocol = STAGE_PROTOCOLS[examProtocol(orderName)];
+        boolean known = protocol[0].equals(title) && protocol[1].equals(technique);
         int density = lines.length - 3;
         if (!known || at >= density || !lines[density].equals(side == 0 ? STAGE_DENSITY_BOTH : STAGE_DENSITY_ONE)
             || !lines[density + 1].equals(MARKER_1) || !lines[density + 2].equals(MARKER_2)) {
@@ -3040,7 +3089,7 @@ public class RisBridgeAgent {
             return "ORDER_NAME_REQUIRED";
         }
         run.report = asText(req.get("report"));
-        if (!isStageReport(run.report)) {
+        if (!isStageReport(run.report, run.orderName)) {
             return "BAD_REPORT";
         }
         run.patientPath = asText(req.get("patientPath"));
@@ -3076,9 +3125,17 @@ public class RisBridgeAgent {
         Map b = (Map) p.get("button");
         String[] keys = new String[] { "class", "path", "text", "tooltip", "actionCommand", "name" };
         for (int i = 0; i < keys.length; i++) {
-            if (!(b.get(keys[i]) instanceof String) || (i < 2 && asText(b.get(keys[i])).length() == 0)) {
+            if (!isComparable(b.get(keys[i]), i < 2)) {
                 return "PROFILE_INVALID";
             }
+        }
+        if (!(p.get("editor") instanceof Map)) {
+            return "PROFILE_INVALID";
+        }
+        Map e = (Map) p.get("editor");
+        if (!isComparable(e.get("path"), true) || !isComparable(e.get("class"), true)
+            || !isComparable(e.get("caption"), false)) {
+            return "PROFILE_INVALID";
         }
         if (asList(b.get("listeners")).isEmpty()) {
             return "PROFILE_INVALID";
@@ -3109,13 +3166,18 @@ public class RisBridgeAgent {
         }
         Iterator it = ((Map) p.get("guardAttrs")).entrySet().iterator();
         while (it.hasNext()) {
-            Map.Entry e = (Map.Entry) it.next();
-            if (!isIdentifier(asText(e.getKey())) || asList(e.getValue()).isEmpty()) {
+            Map.Entry guard = (Map.Entry) it.next();
+            if (!isIdentifier(asText(guard.getKey())) || asList(guard.getValue()).isEmpty()) {
                 return "PROFILE_INVALID";
             }
         }
         // No text but a blank Exam is acceptable, so a profile that lists templates is outdated.
         return p.containsKey("templateSha256") ? "PROFILE_INVALID" : "";
+    }
+
+    /** A profile text to compare with. "<len:5>" is what the probe shows instead of a value. */
+    private static boolean isComparable(Object o, boolean required) {
+        return o instanceof String && !((String) o).startsWith("<") && (!required || ((String) o).length() > 0);
     }
 
     private static List asList(Object o) {
@@ -3187,6 +3249,14 @@ public class RisBridgeAgent {
         return true;
     }
 
+    /** The editor the hospital test wrote to, by place, class and, when it has one, caption. */
+    private static boolean editorHolds(StageRun run, CompRecord rep) {
+        Map want = (Map) run.profile.get("editor");
+        String caption = asText(want.get("caption"));
+        return rep.path.equals(want.get("path")) && rep.comp.getClass().getName().equals(want.get("class"))
+            && (caption.length() == 0 || caption.equals(safeLabel(findCaption(rep.comp), new ArrayList())));
+    }
+
     /** First EDT task: verify everything, then fill the blank Exam. "" when written. */
     private String stageWrite(StageRun run) throws BadLocationException {
         if (modalDialogShowing()) {
@@ -3211,6 +3281,9 @@ public class RisBridgeAgent {
         CompRecord rep = findReportEditor(comps, run.reportPath);
         if (rep == null || !isMultilineTextComponent(rep.comp) || !SwingUtilities.isDescendingFrom(rep.comp, run.panel)) {
             return "REPORT_EDITOR_NOT_FOUND";
+        }
+        if (!editorHolds(run, rep)) {
+            return "EDITOR_MISMATCH";
         }
         run.editor = (JTextComponent) rep.comp;
         if (!run.editor.isEnabled() || !run.editor.isEditable()) {
@@ -3266,6 +3339,9 @@ public class RisBridgeAgent {
         if (problem.length() == 0 && !orderNameHolds(run)) {
             problem = "ORDER_NAME_MISMATCH";
         }
+        if (problem.length() == 0 && !editorHolds(run, rep)) {
+            problem = "EDITOR_MISMATCH";
+        }
         if (problem.length() > 0) {
             // Same order, our own unsaved text: put the editor back as it was.
             replaceRange(run.editor, 0, run.expected.length(), run.original);
@@ -3280,25 +3356,31 @@ public class RisBridgeAgent {
         return "";
     }
 
-    /** The one showing, enabled button with exactly the profile's identity and place. */
+    /**
+     * The one showing, enabled button with exactly the profile's identity and place. Like the
+     * probe, it wants a single 暫存 button in the report window, whatever is behind another one.
+     */
     private static String findStageButton(StageRun run) {
         Map want = (Map) run.profile.get("button");
         Window window = SwingUtilities.getWindowAncestor(run.editor);
         List buttons = collectButtons();
         ButtonRecord hit = null;
+        int candidates = 0;
         for (int i = 0; i < buttons.size(); i++) {
             ButtonRecord br = (ButtonRecord) buttons.get(i);
             if (br.button instanceof JMenuItem || !br.button.isShowing() || br.window != window) {
                 continue;
             }
-            Map have = describeButton(br, new ArrayList());
-            if (!sameButton(want, have)) {
+            if (!isStageButton(br.button)) {
                 continue;
             }
-            if (hit != null) {
-                return "BUTTON_NOT_UNIQUE";
+            candidates++;
+            if (sameButton(want, describeButton(br, new ArrayList()))) {
+                hit = br;
             }
-            hit = br;
+        }
+        if (candidates > 1) {
+            return "BUTTON_NOT_UNIQUE";
         }
         if (hit == null) {
             return "BUTTON_NOT_FOUND";

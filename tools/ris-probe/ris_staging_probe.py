@@ -33,6 +33,7 @@ DIGITS = re.compile(r"[0-9]{4,}")
 KINDS = ("blank", "marker1", "marker2", "comparison", "comparison_item", "opening", "technique",
          "composition", "other")
 FORMS = ("same", "pacs", "blank", "unknown", "other")
+SESSION = re.compile(r"[0-9a-f]{32}")
 IDENTITY = ("class", "path", "text", "tooltip", "actionCommand", "name")
 
 
@@ -86,6 +87,7 @@ _status = _text(STATUS, 5)
 
 clean = _record(
     probeSchema=_count,
+    probeSession=_match(SESSION),
     agentVersion=_count,
     windows=_list(_record(**{"path": _match(PATH), "class": _match(CLASS), "modal": _flag, "active": _flag})),
     buttons=_list(_record(**{
@@ -101,7 +103,7 @@ clean = _record(
         attributeNames=_list(_match(NAME)),
         statusFields=_list(_record(name=_match(NAME), present=_flag, value=_status))),
     report=_record(**{
-        "found": _flag, "path": _match(PATH), "class": _match(CLASS), "editable": _flag, "enabled": _flag,
+        "found": _flag, "path": _match(PATH), "class": _match(CLASS), "caption": _label, "editable": _flag, "enabled": _flag,
         "length": _count, "blank": _flag, "textOrdinal": _count, "lineCount": _count,
         "marker1Line": _count, "marker2Line": _count, "markersUnique": _flag, "pureTemplate": _flag,
         "lines": _list(_record(len=_count, blank=_flag, bullet=_flag, kind=_choice(KINDS)), 60)}),
@@ -175,12 +177,29 @@ def _button_name(button: dict) -> str:
     return f"{'選單' if button['menuItem'] else '按鈕'}「{label}」"
 
 
+def _same_session(before: dict, after: dict) -> bool:
+    """The case and text numbers start at 1 again with every RIS start."""
+    return bool(before["probeSession"]) and before["probeSession"] == after["probeSession"]
+
+
+def _identified(snap: dict) -> bool:
+    """The screen and the worklist row name the same order."""
+    work = snap["worklist"]
+    forms = {work["rawAccessForm"], work["imageAccessForm"]}
+    return (work["rowFound"] and work["pidMatches"] and work["examDateValid"] and work["caseOrdinal"] > 0
+            and forms != {"blank"} and forms <= {"same", "pacs", "blank"})
+
+
 def diff(before: dict, after: dict) -> list[str]:
     """What changed between two snapshots, in structural terms only."""
     out = []
     a, b = before["worklist"], after["worklist"]
     if a["rowFound"] != b["rowFound"]:
         out.append(f"清單列：{'有' if a['rowFound'] else '無'} → {'有' if b['rowFound'] else '無'}")
+    elif a["rowFound"] and not _same_session(before, after):
+        out.append("檢單：不是同一次開啟的 RIS，無法判斷是否為同一張")
+    elif a["rowFound"] and min(a["caseOrdinal"], b["caseOrdinal"]) < 1:
+        out.append("檢單：沒有可比對的序號，無法判斷是否為同一張")
     elif a["rowFound"] and a["caseOrdinal"] != b["caseOrdinal"]:
         out.append("檢單：已換到另一張檢單（跳列）")
     elif a["rowFound"]:
@@ -206,7 +225,9 @@ def diff(before: dict, after: dict) -> list[str]:
     if sum(w["modal"] for w in after["windows"]) > sum(w["modal"] for w in before["windows"]):
         out.append("出現對話框")
     ra, rb = before["report"], after["report"]
-    if ra["textOrdinal"] != rb["textOrdinal"]:
+    if not _same_session(before, after) or min(ra["textOrdinal"], rb["textOrdinal"]) < 1:
+        out.append(f"報告內容：無法比較（{ra['lineCount']} 行、{rb['lineCount']} 行）")
+    elif ra["textOrdinal"] != rb["textOrdinal"]:
         out.append(f"報告內容已改變：{ra['lineCount']} 行 → {rb['lineCount']} 行")
     else:
         out.append("報告內容相同")
@@ -276,11 +297,27 @@ def skeleton(before: dict, after: dict) -> dict:
         button = {k: found[0][k] for k in (*IDENTITY, "listeners")}
         if not button["listeners"]:
             todo.append("暫存按鈕沒有 ActionListener，單筆暫存無法使用。")
+        hidden = [k for k in IDENTITY if REDACTED.fullmatch(button[k])]
+        if hidden:
+            todo.append(f"暫存按鈕的 {'、'.join(hidden)} 已遮蔽，無法核對，不能用於自動暫存。")
     else:
         todo.append(f"可用的暫存按鈕候選有 {len(found)} 個，須為 1 個。")
-    same_case = (before["worklist"]["rowFound"] and after["worklist"]["rowFound"]
-                 and before["worklist"]["caseOrdinal"] == after["worklist"]["caseOrdinal"] > 0)
-    if not same_case:
+    editor = {k: before["report"][k] for k in ("path", "class", "caption")}
+    if not (before["report"]["found"] and after["report"]["found"] and editor["path"] and editor["class"]
+            and all(editor[k] == after["report"][k] for k in editor)):
+        editor = dict.fromkeys(editor, "")
+        todo.append("找不到 Exam 欄，或前後不是同一個欄位。")
+    elif not editor["caption"] or REDACTED.fullmatch(editor["caption"]):
+        editor["caption"] = ""
+        todo.append("Exam 欄沒有可辨識的標題，只會核對位置與類別，請人工確認 path 就是 Exam 欄。")
+    same_session, identified = _same_session(before, after), _identified(before) and _identified(after)
+    same_case = (same_session and identified
+                 and before["worklist"]["caseOrdinal"] == after["worklist"]["caseOrdinal"])
+    if not same_session:
+        todo.append("前後不是同一次開啟的 RIS，無法確認為同一張檢單，請重新取得兩份結構。")
+    elif not identified:
+        todo.append("畫面與清單的病歷號、檢單號或攝影日未核對一致，請重新取得兩份結構。")
+    elif not same_case:
         todo.append("前後不是同一張檢單：RIS 可能會跳下一筆，自動暫存只會得到「結果待確認」。")
     old, new = _status_map(before), _status_map(after)
 
@@ -299,7 +336,7 @@ def skeleton(before: dict, after: dict) -> dict:
               if same_case and n not in changed and old.get(n) == new.get(n) and usable(old[n])}
     if not before["report"]["blank"]:
         todo.append("暫存前的報告欄不是空白：自動暫存只寫入空白的 Exam，有任何內容都會停止。")
-    return {"schema": 2, "verified": False, "checks": [], "button": button, "statusAttr": attr,
+    return {"schema": 3, "verified": False, "checks": [], "button": button, "editor": editor, "statusAttr": attr,
             "stageableStatuses": stageable, "stagedStatuses": staged, "guardAttrs": guards,
             "todo": todo}
 

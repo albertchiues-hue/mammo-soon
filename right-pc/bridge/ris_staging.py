@@ -5,13 +5,16 @@ All of these are required, otherwise the case stays "RIS 待人工暫存":
 * config ris_auto_stage is exactly true (default false);
 * %LOCALAPPDATA%\\MammoSoon\\ris_staging_profile.json is hospital-verified: "verified": true
   and "checks" holding "probe", "step2" and "step3". tools/ris-probe/ris_staging_probe.py
-  drafts it, always unverified. Schema 1 was verified for writing the comparison only and is
-  refused, and so is any list of acceptable templates: the Exam must be blank;
-* the running RisBridgeAgent reports stage_full_draft in its ping capabilities. The version
-  number is not used: Rad-Soon ships builds of the same agent under its own numbers.
+  drafts it, always unverified. Schema 1 was verified for writing the comparison only, schema 2
+  did not name the Exam editor; both are refused, and so is any list of acceptable templates:
+  the Exam must be blank;
+* the running RisBridgeAgent reports stage_full_draft and stage_verified_editor in its ping
+  capabilities. The version number is not used: Rad-Soon ships builds of the same agent under
+  its own numbers.
 
 The agent does the checking and the writing on the RIS's own event thread, and answers with a
-receipt. Only a complete receipt for exactly this case, draft revision and operation counts.
+receipt. The ping, the row, the process check and the write all go to one and the same agent; a
+RIS that restarted in between stops the operation. Only a complete receipt for exactly this case, draft revision and operation counts.
 No receipt, a timeout or a receipt that does not add up is always ambiguous.
 """
 from __future__ import annotations
@@ -26,11 +29,12 @@ from . import mammo_ris_inject as ris
 from .handoff_pipeline import AgentPort, StageAnswer, StageOrder
 
 PROFILE_NAME = "ris_staging_profile.json"
-PROFILE_SCHEMA = 2
+PROFILE_SCHEMA = 3
 PROFILE_LIMIT = 64 * 1024
 CHECKS = ("probe", "step2", "step3")
 BUTTON_KEYS = ("class", "path", "text", "tooltip", "actionCommand", "name")
-CAPABILITIES = ("stage_full_draft", "raw_accession")
+EDITOR_KEYS = ("path", "class", "caption")
+CAPABILITIES = ("stage_full_draft", "stage_verified_editor", "raw_accession")
 # Longer than the agent's own limits (write 7 s, click 10 s, receipt about 9 s).
 STAGE_TIMEOUT = 40.0
 
@@ -44,8 +48,9 @@ def profile_path() -> Path:
 
 @dataclass(frozen=True)
 class Profile:
-    """What the hospital test confirmed about the RIS's staging button and status."""
+    """What the hospital test confirmed about the RIS's staging button, Exam editor and status."""
     button: dict
+    editor: dict
     status_attr: str
     stageable: tuple[str, ...]
     staged: tuple[str, ...]
@@ -54,9 +59,19 @@ class Profile:
     def request(self) -> dict:
         """The profile as the agent expects it; it repeats every check itself."""
         return {"schema": PROFILE_SCHEMA, "verified": True, "checks": list(CHECKS), "button": dict(self.button),
+                "editor": dict(self.editor),
                 "statusAttr": self.status_attr, "stageableStatuses": list(self.stageable),
                 "stagedStatuses": list(self.staged),
                 "guardAttrs": {k: list(v) for k, v in self.guards.items()}}
+
+
+def _texts(raw, keys: tuple[str, ...], required: tuple[str, ...]) -> dict:
+    """Texts to compare with. One that the probe redacted could stand for anything."""
+    out = {k: raw[k] for k in keys}
+    if (not all(isinstance(v, str) and not v.startswith("<") for v in out.values())
+            or not all(out[k] for k in required)):
+        raise ValueError
+    return out
 
 
 def _strings(value, *, allow_blank: bool = False) -> tuple[str, ...]:
@@ -81,19 +96,18 @@ def parse_profile(doc) -> Profile:
         raise ValueError("暫存設定檔缺少院內驗證項目。")
     try:
         raw = doc["button"]
-        button = {k: raw[k] for k in BUTTON_KEYS}
-        if not all(isinstance(v, str) for v in button.values()) or not button["class"] or not button["path"]:
-            raise ValueError
+        button = _texts(raw, BUTTON_KEYS, ("class", "path"))
         button["listeners"] = list(_strings(raw["listeners"]))
         if not button["listeners"] or "暫存" not in button["text"] + button["tooltip"]:
             raise ValueError
+        editor = _texts(doc["editor"], EDITOR_KEYS, ("path", "class"))
         stageable = _strings(doc["stageableStatuses"], allow_blank=True)
         staged = _strings(doc["stagedStatuses"])
         guards = {k: _strings(v, allow_blank=True) for k, v in doc["guardAttrs"].items()}
         if (not _ATTR.fullmatch(doc["statusAttr"]) or not stageable or not staged or set(stageable) & set(staged)
                 or not all(_ATTR.fullmatch(k) and v for k, v in guards.items())):
             raise ValueError
-        return Profile(button, doc["statusAttr"], stageable, staged, guards)
+        return Profile(button, editor, doc["statusAttr"], stageable, staged, guards)
     except (KeyError, TypeError, AttributeError, ValueError):
         raise ValueError("暫存設定檔內容不完整。") from None
 
@@ -134,11 +148,14 @@ def read_answer(resp, order: StageOrder) -> StageAnswer:
     if (resp.get("opId") != order.op or resp.get("caseKey") != order.target.case.key
             or type(version) is not int or version != order.draft_revision):
         return StageAnswer("ambiguous", "RECEIPT_MISMATCH")
-    flags = tuple(resp.get(k) for k in ("written", "clicked", "rolledBack"))
+    ok, *flags = (resp.get(k) for k in ("ok", "written", "clicked", "rolledBack"))
+    flags = tuple(flags)
     outcome, reason = resp.get("outcome"), str(resp.get("reason") or "")
-    if outcome == "staged" and resp.get("ok") is True and flags == (True, True, False) and not reason:
+    if any(type(flag) is not bool for flag in (ok, *flags)):  # 0 and 1 are not an answer
+        return StageAnswer("ambiguous", "RECEIPT_INCONSISTENT")
+    if outcome == "staged" and ok and flags == (True, True, False) and not reason:
         return StageAnswer("staged")
-    if outcome == "not_executed" and flags in ((False, False, False), (True, False, True)):
+    if outcome == "not_executed" and not ok and flags in ((False, False, False), (True, False, True)):
         return StageAnswer("not_executed", reason)
     if outcome == "ambiguous":
         return StageAnswer("ambiguous", reason)
@@ -146,28 +163,39 @@ def read_answer(resp, order: StageOrder) -> StageAnswer:
 
 
 class StagingPort(AgentPort):
-    """RisBridgeAgent on this PC, for exactly one verified temp-save per call."""
+    """RisBridgeAgent on this PC, for exactly one verified temp-save per call.
+
+    can_stage chooses the agent. read_row and stage_once then talk to that one only.
+    """
 
     def __init__(self, profile: Profile):
         self.profile = profile
 
     @property
     def can_stage(self) -> bool:  # type: ignore[override]
+        self.endpoint = None
         try:
-            ping = ris._request("ping", timeout=1.5)
+            self.endpoint = ris.read_endpoint()
+            ping = ris._request("ping", timeout=1.5, endpoint=self.endpoint)
         except Exception:
             return False
         offered = ping.get("capabilities") if isinstance(ping, dict) and ping.get("ok") is True else None
         return isinstance(offered, list) and all(c in offered for c in CAPABILITIES)
 
     def stage_once(self, order: StageOrder) -> StageAnswer:
-        if ris.agent_process_problem():
+        try:
+            current = ris.read_endpoint()
+        except Exception:
+            return StageAnswer("not_executed", "BRIDGE_NOT_RUNNING")
+        if current != self.endpoint:
+            return StageAnswer("not_executed", "RIS_INSTANCE_CHANGED")
+        if ris.agent_process_problem(current[0]):
             return StageAnswer("not_executed", "RIS_PROCESS_UNCERTAIN")
         sel = ris.load_selectors()
         target = order.target
         try:
             resp = ris._request(
-                "stage_draft", timeout=STAGE_TIMEOUT,
+                "stage_draft", timeout=STAGE_TIMEOUT, endpoint=current,
                 opId=order.op, caseKey=target.case.key, draftVersion=order.draft_revision,
                 target={"patientId": target.pid, "accessionNo": target.acc, "rawAccessNo": order.raw_access,
                         "imageAccessNo": order.image_access, "examDate": target.exam},

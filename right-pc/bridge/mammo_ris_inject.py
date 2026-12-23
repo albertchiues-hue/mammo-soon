@@ -312,13 +312,21 @@ def load_selectors() -> Dict[str, str]:
     return out
 
 
-def _request(cmd: str, timeout: float = 4.0, **params: Any) -> Dict[str, Any]:
+def read_endpoint() -> Tuple[int, str]:
+    """(port, token) of the agent that wrote the state file last. Each RIS start makes new ones."""
     with open(STATE_FILE, "r", encoding="utf-8") as f:
         st = json.load(f)
-    payload: Dict[str, Any] = {"cmd": cmd, "token": st["token"]}
+    return int(st["port"]), str(st["token"])
+
+
+def _request(cmd: str, timeout: float = 4.0, *, endpoint: Optional[Tuple[int, str]] = None,
+             **params: Any) -> Dict[str, Any]:
+    """One command. `endpoint` keeps several of them with one and the same agent."""
+    port, token = endpoint or read_endpoint()
+    payload: Dict[str, Any] = {"cmd": cmd, "token": token}
     payload.update({k: v for k, v in params.items() if v is not None})
     line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    with socket.create_connection(("127.0.0.1", int(st["port"])), timeout=timeout) as s:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
         s.settimeout(timeout)
         s.sendall(line)
         buf = b""
@@ -330,13 +338,12 @@ def _request(cmd: str, timeout: float = 4.0, **params: Any) -> Dict[str, Any]:
     return json.loads(buf.decode("utf-8"))
 
 
-def agent_process_problem() -> str:
-    """Why nothing may be written through the agent that answers now, or ""."""
+def agent_process_problem(port: Optional[int] = None) -> str:
+    """Why nothing may be written through the agent on `port` (default: that answers now), or ""."""
     if AGENT_PROCESS_GUARD is None:
         return ""
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return AGENT_PROCESS_GUARD(int(json.load(f)["port"]))
+        return AGENT_PROCESS_GUARD(read_endpoint()[0] if port is None else port)
     except Exception as exc:
         return type(exc).__name__
 
