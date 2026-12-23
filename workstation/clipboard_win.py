@@ -42,7 +42,7 @@ if sys.platform == "win32":
 
 
 class ClipboardChanged(OSError):
-    """Something else was copied since the caller last looked; nothing was written."""
+    """Something else was copied: the clipboard does not hold what the caller expects."""
 
 
 def _open_clipboard_with_retry(retries: int = 8, delay_sec: float = 0.025) -> None:
@@ -73,7 +73,8 @@ def _global_text(text: str) -> int:
     return h_mem
 
 
-def _write_text(text: str, expected_seq: int | None) -> None:
+def _write_text(text: str, expected_seq: int | None) -> int:
+    """Returns the sequence number read before anybody else could write."""
     _open_clipboard_with_retry()
     try:
         # Nobody else can change the clipboard while it is open, so this check cannot race.
@@ -87,6 +88,7 @@ def _write_text(text: str, expected_seq: int | None) -> None:
         if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
             kernel32.GlobalFree(h_mem)
             raise OSError("SetClipboardData failed")
+        return clipboard_sequence()
     finally:
         user32.CloseClipboard()
 
@@ -102,9 +104,22 @@ def set_clipboard_text(text: str) -> None:
 
 
 def replace_clipboard_text(text: str, expected_seq: int) -> int:
-    """Write only if the clipboard is still at `expected_seq`; return the new sequence number."""
-    _write_text(text, expected_seq)
-    return clipboard_sequence()
+    """Write only if the clipboard is still at `expected_seq`; return the sequence number of our text.
+
+    Closing the clipboard may still raise the number, so it is read once more, together with the
+    text: the number of something copied right after ours must never pass for ours.
+    """
+    written = _write_text(text, expected_seq)
+    try:
+        _open_clipboard_with_retry()
+    except OSError:
+        return written  # at worst our own text is later taken for somebody else's
+    try:
+        if _open_text() != text:
+            raise ClipboardChanged("Something else was copied right after writing")
+        return clipboard_sequence()
+    finally:
+        user32.CloseClipboard()
 
 
 def clear_clipboard_if(text: str, expected_seq: int) -> bool:
@@ -122,15 +137,20 @@ def get_clipboard_text() -> str:
     """Read UTF-16LE text from the Windows clipboard, returning '' if unavailable."""
     _open_clipboard_with_retry()
     try:
-        handle = user32.GetClipboardData(CF_UNICODETEXT)
-        if not handle:
-            return ""
-        ptr = kernel32.GlobalLock(handle)
-        if not ptr:
-            return ""
-        try:
-            return ctypes.wstring_at(ptr)
-        finally:
-            kernel32.GlobalUnlock(handle)
+        return _open_text()
     finally:
         user32.CloseClipboard()
+
+
+def _open_text() -> str:
+    """The text on the clipboard, which this process has open."""
+    handle = user32.GetClipboardData(CF_UNICODETEXT)
+    if not handle:
+        return ""
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        return ""
+    try:
+        return ctypes.wstring_at(ptr)
+    finally:
+        kernel32.GlobalUnlock(handle)

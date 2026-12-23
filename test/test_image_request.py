@@ -331,6 +331,83 @@ def test_own_text_is_cleared_after_30_seconds_but_nobody_elses() -> None:
     assert post.clip.text == "copied by the user"
 
 
+class FakeUser32:
+    """The Win32 clipboard; `on_close` is what other programs do as soon as it is free."""
+
+    def __init__(self) -> None:
+        self.text, self.seq, self.is_open, self.refuse, self.on_close = "", 10, False, False, []
+
+    def OpenClipboard(self, _owner) -> bool:
+        if self.refuse or self.is_open:
+            return False
+        self.is_open = True
+        return True
+
+    def CloseClipboard(self) -> bool:
+        self.is_open = False
+        if self.on_close:
+            self.on_close.pop(0)()
+        return True
+
+    def EmptyClipboard(self) -> bool:
+        self.text, self.seq = "", self.seq + 1
+        return self.is_open
+
+    def SetClipboardData(self, _format: int, text: str) -> bool:
+        self.text, self.seq = text, self.seq + 1
+        return self.is_open
+
+    def GetClipboardSequenceNumber(self) -> int:
+        return self.seq
+
+    def copy(self, text: str) -> None:
+        self.text, self.seq = text, self.seq + 1
+
+
+@pytest.fixture
+def user32(monkeypatch) -> FakeUser32:
+    fake = FakeUser32()
+    monkeypatch.setattr(clipboard_win, "user32", fake)
+    monkeypatch.setattr(clipboard_win, "_global_text", lambda text: text)
+    monkeypatch.setattr(clipboard_win, "_open_text", lambda: fake.text if fake.is_open else 1 / 0)
+    monkeypatch.setattr(clipboard_win.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(clipboard_win.ctypes, "get_last_error", lambda: 5, raising=False)
+    return fake
+
+
+def test_written_text_is_known_by_its_own_sequence_number(user32) -> None:
+    assert clipboard_win.replace_clipboard_text("ours", 10) == user32.seq == 12
+    user32.on_close = [lambda: setattr(user32, "seq", 15)]  # Windows itself counts on
+    assert clipboard_win.replace_clipboard_text("next", 12) == 15 and not user32.is_open
+    with pytest.raises(clipboard_win.ClipboardChanged):
+        clipboard_win.replace_clipboard_text("late", 12)
+
+
+def test_text_copied_right_after_ours_is_not_taken_for_ours(user32) -> None:
+    user32.on_close = [lambda: user32.copy("MAMMO_HELPER_V1:{...}")]
+    with pytest.raises(clipboard_win.ClipboardChanged):
+        clipboard_win.replace_clipboard_text("ours", 10)
+    assert user32.text == "MAMMO_HELPER_V1:{...}" and not user32.is_open
+
+    # The other program is still holding it: only the number from our own write is safe
+    user32.on_close = [lambda: (user32.copy("a report"), setattr(user32, "refuse", True))]
+    ours = clipboard_win.replace_clipboard_text("ours", user32.seq)
+    assert ours != user32.seq and user32.text == "a report"
+
+
+def test_report_copied_right_after_our_request_is_not_overwritten(user32) -> None:
+    from app.image_request import WindowsClipboard
+
+    requester = ImageRequester(
+        lambda _packet: SearchSendResult("no_listener"), lambda seq: seq == 10, WindowsClipboard()
+    )
+    user32.on_close = [lambda: user32.copy("MAMMO_HELPER_V1:{...}")]
+    requester.request(confirm_row(row("1")))
+    assert requester.step(0.0).status == "waiting"
+    requester.request(confirm_row(row("2")))
+    assert requester.step(1.0).status == "waiting" and user32.text == "MAMMO_HELPER_V1:{...}"
+
+
 def test_next_order_may_replace_our_own_unread_text_and_gets_a_new_id() -> None:
     post = Post("disabled", consumed=lambda seq: seq == 10)
     post.requester.request(confirm_row(row("1")))
