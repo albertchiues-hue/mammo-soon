@@ -406,10 +406,10 @@ class ReviewWindow:
         if run.stop:
             problems.append(f"批次提前停止：{run.stop}")
         self.import_btn.configure(state="normal")
-        update_exams = bool(conflicts) and self.confirm_exams(conflicts)
-        if conflicts and not update_exams:
-            list_warning = f"{len(conflicts)} {handoff_store.LIST_EXAMS_DIFFER}"
-        if not update_exams:
+        confirmed = self.confirm_exams([c for c in conflicts if not c.locked])
+        declined = [c for c in conflicts if c not in confirmed]
+        list_warning = list_warning or handoff_store.exam_warning(declined)
+        if not confirmed:
             self.reload(force=True)
         self.import_status.set(summary + "".join(sides) + "請逐筆核對，按 Enter 傳至 NAS。")
         if list_warning:
@@ -417,32 +417,55 @@ class ReviewWindow:
             problems.append(list_warning)
         if problems:
             messagebox.showwarning("請核對匯入結果", "\n".join([summary, *problems]), parent=self.top)
-        if update_exams:
-            self.update_exams(folder, rows, day)
+        if confirmed:
+            self.update_exams(folder, rows, day, confirmed, declined)
+
+    EXAMS_PER_PAGE = 10
 
     def confirm_exams(self, conflicts):
-        """Nobody else can tell which exam day is right, so the assistant decides."""
-        shown = [f"{c.pid}　{c.acc}　{c.listed} → {c.imported}" for c in conflicts[:10]]
-        if len(conflicts) > len(shown):
-            shown.append(f"…共 {len(conflicts)} 筆")
-        return messagebox.askyesno("檢查日期與 NAS 名單不同", (
-            "下列檢單今天已在 NAS 名單內，檢查日期與本次匯入不同：\n\n" + "\n".join(shown)
-            + "\n\n是否將 NAS 名單更新為本次匯入的日期？順序和批次不變。"),
-            default="no", parent=self.top)
+        """Nobody else can tell which exam day is right, so the assistant decides. Returns the ones to
+        change: only what was shown in a question that was answered with yes."""
+        confirmed, size = [], self.EXAMS_PER_PAGE
+        pages = [conflicts[i:i + size] for i in range(0, len(conflicts), size)]
+        for number, page in enumerate(pages, 1):
+            part = f"（第 {number} / {len(pages)} 頁，共 {len(conflicts)} 筆）" if len(pages) > 1 else ""
+            if messagebox.askyesno("檢查日期與 NAS 名單不同", (
+                    f"下列檢單今天已在 NAS 名單內，檢查日期與本次匯入不同{part}：\n\n"
+                    + "\n".join(f"{c.pid}　{c.acc}　{c.listed} → {c.imported}" for c in page)
+                    + f"\n\n是否將這 {len(page)} 筆在 NAS 名單的日期更新為本次匯入的日期？順序和批次不變。"),
+                    default="no", parent=self.top):
+                confirmed += page
+        return confirmed
 
-    def update_exams(self, folder, rows, day):
+    def update_exams(self, folder, rows, day, confirmed, declined):
         """A new version of the index with the confirmed exam days; the old version stays."""
         before = self.import_status.get()
 
-        def done(warning):
-            self.reload(force=True)
-            self.import_status.set(before + "\n" + (
-                warning.splitlines()[0] if warning else "NAS 當日名單的檢查日期已更新。"))
+        def publish():
+            left = []
+            warning = handoff_store.publish_day_list(folder, rows, day, confirmed=confirmed, conflicts=left)
+            return warning, left
+
+        def done(value):
+            warning, left = value
+            # Somebody else changed these meanwhile: what was confirmed is not what the index says now
+            new = [c for c in left if c not in declined]
+            again = self.confirm_exams([c for c in new if not c.locked])
+            refused = [c for c in new if c not in again]
+            warning = warning or handoff_store.exam_warning(refused)
+            open_keys = {(c.pid, c.acc) for c in left}
+            changed = 0 if warning and not left else sum((c.pid, c.acc) not in open_keys for c in confirmed)
+            if not again:
+                self.reload(force=True)
+            said = [f"NAS 當日名單已更新 {changed} 筆檢查日期。"] if changed else []
+            self.import_status.set("\n".join([before, *said, *warning.splitlines()[:1]]))
             if warning:
                 messagebox.showwarning("請核對匯入結果", warning, parent=self.top)
+            if again:
+                self.update_exams(folder, rows, day, again, declined + refused)
 
-        self.busy.run(lambda: handoff_store.publish_day_list(folder, rows, day, update_exams=True),
-                      done, lambda message: done(handoff_store.LIST_PUBLISH_FAILED + "\n原因：" + message))
+        self.busy.run(publish, done,
+                      lambda message: done((handoff_store.LIST_PUBLISH_FAILED + "\n原因：" + message, [])))
 
     # ------------------------------------------------------------------ review
 
