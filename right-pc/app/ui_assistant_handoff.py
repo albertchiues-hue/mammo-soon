@@ -310,7 +310,7 @@ class AssistantHandoffWindow(QDialog):
             self.refresh_view()
             return
         if self._confirm("單獨重試暫存", "請先在 RIS 回查這張檢單。\n"
-                         "是否已確認目前尚未暫存，且內容為空白或未編輯的範本？"):
+                         "是否已確認目前尚未暫存，且內容為空白？"):
             self._start_stage(retry=True)
 
     def _copy_comparison(self) -> None:

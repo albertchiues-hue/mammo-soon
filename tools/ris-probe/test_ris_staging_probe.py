@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import ris_staging_probe as probe
 
-PING = {"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging", "stage_draft"]}
+PING = {"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft"]}
 PATH = "F0/JRootPane[0]/JPanel[0]/PohaiButton[0]"
 
 
@@ -21,7 +21,7 @@ def button(text="暫存", path=PATH, **changes):
 
 def raw(status="N", ordinal=1, **changes):
     doc = {
-        "ok": True, "agentVersion": 13, "probeSchema": 1,
+        "ok": True, "agentVersion": 14, "probeSchema": 1,
         "windows": [{"path": "F0", "class": "javax.swing.JFrame", "modal": False, "active": True}],
         "buttons": [button(), button("存檔(F2)", PATH.replace("n[0]", "n[1]")),
                     button("暫存", PATH.replace("PohaiButton", "JMenuItem"), menuItem=True, visible=False)],
@@ -36,7 +36,7 @@ def raw(status="N", ordinal=1, **changes):
         "report": {"found": True, "path": "F0/PohaiUndoableTextArea[0]", "class": "ui.PohaiUndoableTextArea",
                    "editable": True, "enabled": True, "length": 0, "blank": True, "textOrdinal": 1, "lineCount": 1,
                    "marker1Line": -1, "marker2Line": -1, "markersUnique": False, "pureTemplate": False,
-                   "templateSha256": "", "lines": [{"len": 0, "blank": True, "bullet": False, "kind": "blank"}]},
+                   "lines": [{"len": 0, "blank": True, "bullet": False, "kind": "blank"}]},
     }
     doc.update(changes)
     return doc
@@ -54,7 +54,7 @@ class StagingProbeTest(unittest.TestCase):
         dirty["patientId"] = "private-0012345"
         dirty["report"]["text"] = "private prose"
         dirty["report"]["lines"][0]["text"] = "private prose"
-        dirty["report"]["templateSha256"] = "private"
+        dirty["report"]["templateSha256"] = "private"  # dropped: older agents sent one
         dirty["worklist"]["attributeNames"].append("private value 0012345")
         dirty["worklist"]["statusFields"][0]["value"] = "private-0012345"
         dirty["worklist"]["caseOrdinal"] = "0012345"
@@ -108,6 +108,10 @@ class StagingProbeTest(unittest.TestCase):
         self.assertEqual((draft["statusAttr"], draft["stageableStatuses"], draft["stagedStatuses"]),
                          ("Reportstatus", ["N"], ["T"]))
         self.assertEqual(draft["guardAttrs"], {"Lockflag": ["0"]})
+        self.assertEqual((draft["schema"], "templateSha256" in draft, len(draft["todo"])), (2, False, 1))
+        filled = raw()
+        filled["report"].update(blank=False, pureTemplate=True)
+        self.assertIn("空白", probe.skeleton(probe.clean(filled), probe.clean(raw("T")))["todo"][-1])
         from bridge import ris_staging
         with self.assertRaises(ValueError):
             ris_staging.parse_profile(draft)

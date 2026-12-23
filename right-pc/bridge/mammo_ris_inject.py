@@ -160,8 +160,11 @@ def find_boilerplate_anchor(existing_text: str) -> Tuple[int, bool]:
 def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
     """Remove only recognized template lines that the new full report replaces."""
     opening = r"(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?) on both craniocaudal and mediolateral oblique views was performed smoothly\. it reveals:"
-    if not re.match(opening, report, re.I):
+    # Without a chosen side the report has no opening sentence but still its own density line.
+    full = bool(re.match(opening, report, re.I))
+    if not full and not re.search(r"^> breast composition categories: [a-d] - ", report, re.I | re.M):
         return prefix
+    technique = full or bool(re.search(r"^> technique: ", report, re.I | re.M))
     kept = []
     comparison = False
     for raw in prefix:
@@ -170,9 +173,14 @@ def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
             continue
         comparison = ("> Comparison with previous study" in report and bool(re.fullmatch(
             r"comparison with previous study(?::\s*(?:yes:?|no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片|第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:)))?", line)))
-        if (comparison or re.fullmatch(opening, line)
-                or re.fullmatch(r"technique: (?:conventional 2d \+ digital breast tomosynthesis \(3d\) \+ synthesized 2d \(s2d\)|full-field digital mammography(?: \+ digital breast tomosynthesis \(3d\))?)", line)
+        if (comparison or (full and re.fullmatch(opening, line))
+                or (technique and re.fullmatch(r"technique: (?:conventional 2d \+ digital breast tomosynthesis \(3d\) \+ synthesized 2d \(s2d\)|full-field digital mammography(?: \+ digital breast tomosynthesis \(3d\))?)", line))
                 or re.fullmatch(r"breast composition categories: [a-d] - [^.]+\.", line)
+                # The assistant's temp-saved draft (report_generator.density_line), any BI-RADS v2025 wording.
+                or re.fullmatch(r"breast density: [a-d] - (?:there are scattered areas of fibroglandular density"
+                                r"|the breasts? (?:is|are) (?:almost entirely fatty"
+                                r"|heterogeneously dense, which may obscure small masses"
+                                r"|extremely dense, which lowers the sensitivity of mammography))\.", line)
                 or (line.startswith("s/p ") and line in report.lower())):
             continue
         kept.append(raw)

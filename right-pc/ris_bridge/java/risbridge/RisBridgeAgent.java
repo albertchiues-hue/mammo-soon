@@ -70,7 +70,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 13;
+    private static final int AGENT_VERSION = 14;
     /** The worklist row may carry the PACS image form: the screen accession with this suffix. */
     private static final String PACS_SUFFIX = "001";
     private static boolean started = false;
@@ -595,6 +595,7 @@ public class RisBridgeAgent {
             result.put("examCode", examCode);
             result.put("orderName", orderName);
             result.put("orderNameAttr", orderNameAttr);
+            result.put("orderNames", orderNames(panel, row));
             result.put("doctorName", doctorName);
             result.put("techName", techName);
             result.put("orderGroup", orderGroup);
@@ -729,19 +730,24 @@ public class RisBridgeAgent {
      * its titled border reads exactly 醫令清單, and only one table may match.
      */
     private static String readOrderListTable(Component panel) {
+        return joinNames(listedOrderNames(panel));
+    }
+
+    /** The different order names in that table, or none. */
+    private static List listedOrderNames(Component panel) {
+        List names = new ArrayList();
         try {
             JTable table = findOrderListTable(panel);
             if (table == null) {
-                return "";
+                return names;
             }
             int col = orderListColumn(table);
             if (col < 0) {
                 if (table.getColumnCount() != 1) {
-                    return "";
+                    return names;
                 }
                 col = 0;
             }
-            List names = new ArrayList();
             for (int r = 0; r < table.getRowCount(); r++) {
                 Object val = table.getValueAt(r, col);
                 String s = val != null ? val.toString().trim() : "";
@@ -749,17 +755,36 @@ public class RisBridgeAgent {
                     names.add(s);
                 }
             }
-            StringBuffer sb = new StringBuffer();
-            for (int i = 0; i < names.size(); i++) {
-                if (i > 0) {
-                    sb.append('\u3001'); // 、
-                }
-                sb.append((String) names.get(i));
-            }
-            return sb.toString();
+            return names;
         } catch (Throwable ignored) {
-            return "";
+            return new ArrayList();
         }
+    }
+
+    private static String joinNames(List names) {
+        StringBuffer sb = new StringBuffer();
+        for (int i = 0; i < names.size(); i++) {
+            if (i > 0) {
+                sb.append('\u3001'); // 、
+            }
+            sb.append((String) names.get(i));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Every different order name the order list and the row's own known attributes give for the
+     * current order. Staging needs exactly one; several mean it cannot tell which exam this is.
+     */
+    private static List orderNames(Component panel, Object row) {
+        List names = listedOrderNames(panel);
+        for (int i = 0; row != null && i < ORDER_NAME_ATTRS.length; i++) {
+            String s = readRowAttr(row, ORDER_NAME_ATTRS[i]);
+            if (s.length() > 0 && !names.contains(s)) {
+                names.add(s);
+            }
+        }
+        return names;
     }
 
     private static JTable findOrderListTable(Component panel) {
@@ -2033,7 +2058,7 @@ public class RisBridgeAgent {
     // -----------------------------------------------------------------------
     // Staging probe (read-only) and single-case staging (暫存)
     // -----------------------------------------------------------------------
-    private static final int PROFILE_SCHEMA = 1;
+    private static final int PROFILE_SCHEMA = 2; // 1 was verified for the comparison only
     private static final int PROBE_SCHEMA = 1;
     private static final String[] PROFILE_CHECKS = new String[] { "probe", "step2", "step3" };
 
@@ -2074,6 +2099,24 @@ public class RisBridgeAgent {
     private static final Pattern COMPARISON_ROW = Pattern.compile(
         ">    20[0-9]{2}/[0-9]{2}/[0-9]{2}(?: : (?:BI-RADS category (?:0|1|2|3|4|4A|4B|4C|5|6)|\u5916\u9662\u7247))?"); // 外院片
 
+    // The assistant's text. right-pc/app/report_generator.py (exam_protocol, staged_report) decides
+    // the wording from the order name; this side only accepts what that can produce.
+    private static final String[] STAGE_SIDES = new String[] { "bilateral breasts", "right breast", "left breast" };
+    private static final String STAGE_OPENING_TAIL =
+        " on both craniocaudal and mediolateral oblique views was performed smoothly. It reveals:";
+    private static final String STAGE_TECHNIQUE = "> technique: ";
+    private static final String[][] STAGE_PROTOCOLS = new String[][] {
+        { "Mammography", "Full-Field Digital Mammography + digital breast tomosynthesis (3D)" },
+        { "Screening mammography", "conventional 2D + digital breast tomosynthesis (3D) + synthesized 2D (s2D)" },
+        { "Screening mammography", "Full-Field Digital Mammography" },
+        { "Diagnostic mammography", "" },
+        { "Mammography", "" }
+    };
+    private static final String STAGE_DENSITY_BOTH =
+        "> Breast density: C - The breasts are heterogeneously dense, which may obscure small masses.";
+    private static final String STAGE_DENSITY_ONE =
+        "> Breast density: C - The breast is heterogeneously dense, which may obscure small masses.";
+
     // Recognised lines of the mammography template, compared in lower case without ">".
     private static final Pattern LINE_OPENING = Pattern.compile(
         "(?:screening |diagnostic )?mammography of (?:the )?(?:left breast|right breast|bilateral breasts?)"
@@ -2082,7 +2125,7 @@ public class RisBridgeAgent {
         "technique: (?:conventional 2d \\+ digital breast tomosynthesis \\(3d\\) \\+ synthesized 2d \\(s2d\\)"
         + "|full-field digital mammography(?: \\+ digital breast tomosynthesis \\(3d\\))?)");
     private static final Pattern LINE_COMPOSITION = Pattern.compile(
-        "breast composition categories: [a-d] - [a-z ,]+\\.");
+        "breast (?:composition categories|density): [a-d] - [a-z ,]+\\.");
     private static final Pattern LINE_COMPARISON = Pattern.compile(
         "comparison with previous study(?::\\s*(?:yes:?|no (?:\u7b2c\u4e00\u6b21\u7be9\u6aa2|\u7121\u6cd5\u53d6\u5f97\u820a\u7247|\u7121\u6cd5\u7372\u77e5\u662f\u5426\u6709\u820a\u7247" // 第一次篩檢無法取得舊片無法獲知是否有舊片
         + "|\u7b2c\u4e00\u6b21\u7be9\u6aa2/\u7121\u6cd5\u53d6\u5f97\u820a\u7247/\u7121\u6cd5\u7372\u77e5\u662f\u5426\u6709\u820a\u7247yes:)))?"); // 第一次篩檢無法取得舊片無法獲知是否有舊片
@@ -2140,7 +2183,7 @@ public class RisBridgeAgent {
         out.add("raw_accession");
         out.add("probe_staging");
         if (!isReadOnly()) {
-            out.add("stage_draft");
+            out.add("stage_full_draft"); // the whole text into a blank Exam; "stage_draft" was the comparison only
         }
         return out;
     }
@@ -2343,11 +2386,8 @@ public class RisBridgeAgent {
         m.put("marker1Line", new Integer(markers[0]));
         m.put("marker2Line", new Integer(markers[1]));
         m.put("markersUnique", Boolean.valueOf(markers[2] == 1));
-        // A fingerprint is given only for a text made of nothing but known, unanswered template
-        // lines: a comparison someone already filled in is not the untouched template.
-        boolean template = known && markers[2] == 1;
-        m.put("pureTemplate", Boolean.valueOf(template));
-        m.put("templateSha256", template ? sha256(text) : "");
+        // Nothing but known, unanswered template lines. For diagnosis only: staging needs a blank Exam.
+        m.put("pureTemplate", Boolean.valueOf(known && markers[2] == 1));
         return m;
     }
 
@@ -2711,67 +2751,45 @@ public class RisBridgeAgent {
         return true;
     }
 
-    /** One replacement in the editor: characters [start, end) become text. */
-    private static class Edit {
-        int start;
-        int end;
-        String text;
-    }
-
     /**
-     * Where the comparison goes. A blank editor receives it above the two marker lines; a
-     * verified template keeps every character outside its own comparison section.
+     * Exactly the text report_generator.staged_report builds: opening sentence, technique,
+     * comparison, density C and the two marker lines. Nothing else can be written.
      */
-    private static Edit planEdit(String current, String comparison) {
-        Edit e = new Edit();
-        if (current.trim().length() == 0) {
-            e.start = 0;
-            e.end = current.length();
-            e.text = comparison + "\n" + MARKER_1 + "\n" + MARKER_2;
-            return e;
-        }
-        String[] lines = current.split("\n", -1);
-        int[] markers = findMarkers(lines);
-        if (markers[2] != 1) {
-            return null;
-        }
-        int from = -1;
-        int to = -1;
-        boolean open = false;
-        for (int i = 0; i < lines.length; i++) {
-            String kind = lineKind(lines[i], open);
-            if (isAnswered(lines[i], kind)) {
-                return null;
-            }
-            if ("comparison".equals(kind)) {
-                if (from >= 0 || i > markers[0]) {
-                    return null;
-                }
-                from = i;
-                to = i + 1;
-                open = true;
-            } else if (open && "comparison_item".equals(kind)) {
-                to = i + 1;
-            } else {
-                open = false;
+    private static boolean isStageReport(String text) {
+        String[] lines = text.split("\n", -1);
+        int side = -1;
+        String title = "";
+        for (int i = 0; i < STAGE_SIDES.length; i++) {
+            String tail = " of " + STAGE_SIDES[i] + STAGE_OPENING_TAIL;
+            if (lines[0].endsWith(tail)) {
+                side = i;
+                title = lines[0].substring(0, lines[0].length() - tail.length());
             }
         }
-        if (from < 0) {
-            from = markers[0];
-            to = from;
+        // Opening, blank line, at least one comparison line, density and the two markers.
+        if (side < 0 || lines.length < 6 || lines[1].length() > 0) {
+            return false;
         }
-        e.start = lineStart(lines, from);
-        e.end = lineStart(lines, to);
-        e.text = comparison + "\n";
-        return e;
-    }
-
-    private static int lineStart(String[] lines, int index) {
-        int at = 0;
-        for (int i = 0; i < index; i++) {
-            at += lines[i].length() + 1;
+        int at = 2;
+        String technique = "";
+        if (lines[at].startsWith(STAGE_TECHNIQUE)) {
+            technique = lines[at].substring(STAGE_TECHNIQUE.length());
+            at++;
         }
-        return at;
+        boolean known = false;
+        for (int i = 0; i < STAGE_PROTOCOLS.length; i++) {
+            known = known || (STAGE_PROTOCOLS[i][0].equals(title) && STAGE_PROTOCOLS[i][1].equals(technique));
+        }
+        int density = lines.length - 3;
+        if (!known || at >= density || !lines[density].equals(side == 0 ? STAGE_DENSITY_BOTH : STAGE_DENSITY_ONE)
+            || !lines[density + 1].equals(MARKER_1) || !lines[density + 2].equals(MARKER_2)) {
+            return false;
+        }
+        StringBuffer comparison = new StringBuffer(lines[at]);
+        for (int i = at + 1; i < density; i++) {
+            comparison.append('\n').append(lines[i]);
+        }
+        return isComparison(comparison.toString());
     }
 
     /** The document's own characters, so offsets are exact; null when the view differs from it. */
@@ -2886,7 +2904,8 @@ public class RisBridgeAgent {
         String rawAcc;
         String imageAcc;
         String exam;
-        String comparison;
+        String orderName;
+        String report;
         String patientPath;
         String accessionPath;
         String reportPath;
@@ -2911,7 +2930,7 @@ public class RisBridgeAgent {
     }
 
     /**
-     * Stage one checked draft for one order: verify, write the comparison, verify again after
+     * Stage one checked draft for one order: verify, fill the blank Exam, verify again after
      * the RIS has handled the edit, press the one verified 暫存 button, then watch the same row
      * for its staged status. Never a formal save, send or sign-off, and never a second try.
      * The write and the click are separate EDT tasks so that a focus or row change the RIS
@@ -3016,9 +3035,13 @@ public class RisBridgeAgent {
             || run.exam.length() == 0 || (run.rawAcc.length() == 0 && run.imageAcc.length() == 0)) {
             return "TARGET_INCOMPLETE";
         }
-        run.comparison = asText(req.get("comparison"));
-        if (!isComparison(run.comparison)) {
-            return "BAD_COMPARISON";
+        run.orderName = asText(req.get("orderName"));
+        if (run.orderName.trim().length() == 0) {
+            return "ORDER_NAME_REQUIRED";
+        }
+        run.report = asText(req.get("report"));
+        if (!isStageReport(run.report)) {
+            return "BAD_REPORT";
         }
         run.patientPath = asText(req.get("patientPath"));
         run.accessionPath = asText(req.get("accessionPath"));
@@ -3091,7 +3114,8 @@ public class RisBridgeAgent {
                 return "PROFILE_INVALID";
             }
         }
-        return p.get("templateSha256") instanceof List ? "" : "PROFILE_INVALID";
+        // No text but a blank Exam is acceptable, so a profile that lists templates is outdated.
+        return p.containsKey("templateSha256") ? "PROFILE_INVALID" : "";
     }
 
     private static List asList(Object o) {
@@ -3139,6 +3163,12 @@ public class RisBridgeAgent {
         return rowAcc.length() == 0 || rowAcc.equals(acc) || rowAcc.equals(acc + PACS_SUFFIX);
     }
 
+    /** The report wording came from this name: still the only one shown for the current row. */
+    private static boolean orderNameHolds(StageRun run) {
+        List names = orderNames(run.panel, currentRow(run.panel));
+        return names.size() == 1 && run.orderName.equals(names.get(0));
+    }
+
     private static String readStatus(StageRun run) {
         Object row = currentRow(run.panel);
         return row != null ? readRowAttrStrict(row, asText(run.profile.get("statusAttr"))) : null;
@@ -3157,7 +3187,7 @@ public class RisBridgeAgent {
         return true;
     }
 
-    /** First EDT task: verify everything, then write only the comparison. "" when written. */
+    /** First EDT task: verify everything, then fill the blank Exam. "" when written. */
     private String stageWrite(StageRun run) throws BadLocationException {
         if (modalDialogShowing()) {
             return "DIALOG_OPEN";
@@ -3166,6 +3196,9 @@ public class RisBridgeAgent {
         String problem = verifyTarget(run, comps);
         if (problem.length() > 0) {
             return problem;
+        }
+        if (!orderNameHolds(run)) {
+            return "ORDER_NAME_MISMATCH";
         }
         run.statusBefore = readStatus(run);
         if (run.statusBefore == null) {
@@ -3187,13 +3220,8 @@ public class RisBridgeAgent {
         if (run.original == null) {
             return "REPORT_EDITOR_UNSUPPORTED";
         }
-        if (run.original.trim().length() > 0
-            && !asList(run.profile.get("templateSha256")).contains(sha256(run.original))) {
-            return "EXISTING_TEXT";
-        }
-        Edit edit = planEdit(run.original, run.comparison);
-        if (edit == null) {
-            return "TEMPLATE_UNSUPPORTED";
+        if (run.original.trim().length() > 0) {
+            return "EXISTING_TEXT"; // an unedited template too: never write over anything
         }
         problem = findStageButton(run);
         if (problem.length() > 0) {
@@ -3203,9 +3231,9 @@ public class RisBridgeAgent {
         run.focusOwner = kfm.getFocusOwner();
         run.activeWindow = kfm.getActiveWindow();
 
-        run.expected = run.original.substring(0, edit.start) + edit.text + run.original.substring(edit.end);
+        run.expected = run.report;
         run.written = true; // from here on, stopping is no longer "nothing happened"
-        replaceRange(run.editor, edit.start, edit.end, edit.text);
+        replaceRange(run.editor, 0, run.original.length(), run.report);
         return "";
     }
 
@@ -3234,6 +3262,9 @@ public class RisBridgeAgent {
         if (problem.length() == 0
             && (kfm.getFocusOwner() != run.focusOwner || kfm.getActiveWindow() != run.activeWindow)) {
             problem = "FOCUS_CHANGED";
+        }
+        if (problem.length() == 0 && !orderNameHolds(run)) {
+            problem = "ORDER_NAME_MISMATCH";
         }
         if (problem.length() > 0) {
             // Same order, our own unsaved text: put the editor back as it was.

@@ -3,6 +3,7 @@ package fakeris;
 import com.oratech.ris.client.ReportMainPanel;
 import java.awt.AWTEvent;
 import java.awt.BorderLayout;
+import java.awt.Dimension;
 import java.awt.Toolkit;
 import java.awt.event.AWTEventListener;
 import java.awt.event.ActionEvent;
@@ -33,6 +34,7 @@ import javax.swing.event.CaretEvent;
 import javax.swing.event.CaretListener;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
+import javax.swing.table.DefaultTableModel;
 import risbridge.RisBridgeAgent;
 
 /**
@@ -75,6 +77,7 @@ public class FakeRis {
     private static final PohaiTextField[] FIELDS = new PohaiTextField[4];
     private static final PohaiUndoableTextArea EDITOR = new PohaiUndoableTextArea();
     private static final JPanel TOOLBAR = new JPanel();
+    private static final DefaultTableModel ORDERS = new DefaultTableModel(new Object[] { "醫令清單" }, 0);
     private static JFrame frame;
     private static PohaiButton stage;
     private static PohaiButton twin;
@@ -161,6 +164,9 @@ public class FakeRis {
         JPanel lower = new JPanel(new BorderLayout());
         lower.add(body);
         lower.add(TOOLBAR, BorderLayout.SOUTH);
+        JScrollPane orders = new JScrollPane(new JTable(ORDERS));
+        orders.setPreferredSize(new Dimension(200, 60));
+        lower.add(orders, BorderLayout.NORTH);
         main.add(new JSplitPane(JSplitPane.VERTICAL_SPLIT, patient, lower));
 
         CloseAndMaxTabbedPane tabs = new CloseAndMaxTabbedPane();
@@ -248,6 +254,10 @@ public class FakeRis {
 
         load(opt("pid", "0012345"), opt("acc", "Mg-0001"), opt("raw", opt("acc", "Mg-0001")),
             opt("image", opt("acc", "Mg-0001") + "001"), opt("exam", "2026-12-19"), opt("status", "N"), opt("text", ""));
+        listOrders(opt("orders", "自費乳房攝影"));
+        if (OPTIONS.containsKey("orderAttr")) {
+            LIST.current.values.put("Ordername", opt("orderAttr", ""));
+        }
         if (OPTIONS.containsKey("rowPid")) {
             LIST.current.values.put("Patno", opt("rowPid", ""));
         }
@@ -292,6 +302,15 @@ public class FakeRis {
         FIELDS[3].setText("1970-01-01");
         EDITOR.setText(text);
         frame.validate();
+    }
+
+    /** The order list of the open order; several names are separated by "|". */
+    private static void listOrders(String names) {
+        ORDERS.setRowCount(0);
+        String[] all = names.split("\\|");
+        for (int i = 0; i < all.length; i++) {
+            ORDERS.addRow(new Object[] { all[i] });
+        }
     }
 
     private static void nextOrder() {
@@ -371,6 +390,8 @@ public class FakeRis {
                     stage.setEnabled(false);
                 } else if ("status".equals(how)) {
                     setStatus("L");
+                } else if ("order".equals(how)) {
+                    listOrders("高風險乳房攝影");
                 } else if ("dialog".equals(how)) {
                     openDialog();
                 } else if ("rebuild".equals(how)) {

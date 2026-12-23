@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "ris-probe"))
 
 import ris_staging_probe as probe
+from app.report_generator import staged_report
 from bridge import (
     handoff_pipeline as pipeline,
     handoff_store as store,
@@ -34,12 +35,14 @@ AGENT = ROOT / "right-pc" / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgen
 FAKE = [ROOT / "test/java/com/oratech/ris/client/ReportMainPanel.java", ROOT / "test/java/fakeris/FakeRis.java"]
 BUILD = ROOT / "right-pc" / "ris_bridge" / "Build-RisBridge.ps1"
 JDK = Path(os.environ.get("MAMMO_TEST_JDK") or "/workspace/cloud-dev/tools-jdk/jdk8u514-b01")
+ORDER = "自費乳房攝影"  # what the fake order list shows unless a test says otherwise
 NO_PRIOR = "> Comparison with previous study: No 第一次篩檢"
 MARKERS = ("> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
            "> Small lymph nodes in the bilateral axilla, benign finding is considered.")
 TEMPLATE = ("Mammography of bilateral breasts on both craniocaudal and mediolateral oblique views was performed "
             "smoothly. It reveals:\n"
             "Comparison with previous study: Yes:\n20// :\n\n" + MARKERS)
+DRAFT = staged_report(ORDER, "B", NO_PRIOR)
 PRIVATE = ("0012345", "合成測試病人甲", "合成醫師", "合成備註", "A100000001", "1970-01-01", "T0001", "TESTMG01")
 
 needs_jdk = pytest.mark.skipif(not (JDK / "bin" / "javac").is_file(), reason="JDK 8 not available")
@@ -173,9 +176,9 @@ def agent(fake, monkeypatch):
 @pytest.fixture
 def profile(agent) -> dict:
     """The way the hospital makes one: probe before and after a manual 暫存, draft, then verify."""
-    agent.reset(acc="Mg-PROFILE", text=TEMPLATE)
+    agent.reset(acc="Mg-PROFILE")
     before = probe.read_live()
-    agent.reset(acc="Mg-PROFILE", status="T", text=TEMPLATE)
+    agent.reset(acc="Mg-PROFILE", status="T", text=DRAFT)
     doc = probe.skeleton(before, probe.read_live())
     assert doc["verified"] is False and doc["checks"] == []
     with pytest.raises(ValueError):
@@ -184,10 +187,11 @@ def profile(agent) -> dict:
     return doc
 
 
-def stage(profile: dict, shown: ris_follow.Target, comparison=NO_PRIOR, **changes) -> dict:
+def stage(profile: dict, shown: ris_follow.Target, report=DRAFT, **changes) -> dict:
     sel = ris.load_selectors()
     request = dict(
-        opId=store.new_op(), caseKey=shown.case.key, draftVersion=1, comparison=comparison, profile=profile,
+        opId=store.new_op(), caseKey=shown.case.key, draftVersion=1, orderName=ORDER, report=report,
+        profile=profile,
         target={"patientId": shown.pid, "accessionNo": shown.acc, "rawAccessNo": shown.acc,
                 "imageAccessNo": shown.acc + "001", "examDate": shown.exam},
         patientPath=sel["patientPath"], accessionPath=sel["accessionPath"], reportPath=sel["reportPath"])
@@ -206,7 +210,8 @@ def untouched(state: dict, text: str = "") -> bool:
 def test_ping_and_raw_accession_fields(agent):
     ping = ris._request("ping")
     source = int(re.search(r"AGENT_VERSION = (\d+);", AGENT.read_text(encoding="utf-8"))[1])
-    assert ping["agentVersion"] == source and "stage_draft" in ping["capabilities"]
+    assert ping["agentVersion"] == source and "stage_full_draft" in ping["capabilities"]
+    assert "stage_draft" not in ping["capabilities"]  # that promised a comparison-only write
     target = agent.reset(raw="Mg-RAW", image="Mg-IMG")
     row = pipeline.AgentPort().read_row()
     assert row["rawAccessNo"] == "Mg-RAW" and row["imageAccessNo"] == "Mg-IMG"
@@ -227,7 +232,7 @@ def test_probe_changes_nothing_and_leaks_nothing(agent):
     text = json.dumps(raw, ensure_ascii=False)
     for secret in (*PRIVATE, "private prose", "合成報告內文", "Mg-0", "2024/01/02", "2026-12-19"):
         assert secret not in text, secret
-    assert raw["report"]["templateSha256"] == "" and raw["report"]["pureTemplate"] is False
+    assert raw["report"]["pureTemplate"] is False and "templateSha256" not in raw["report"]
     assert [line["kind"] for line in raw["report"]["lines"]] == ["other", "comparison", "marker1", "marker2"]
     assert raw["report"]["lines"][0] == {"len": len("合成報告內文 private prose"), "blank": False, "bullet": False, "kind": "other"}
     labels = {b["text"]: b for b in raw["buttons"] if not b["menuItem"]}
@@ -239,13 +244,15 @@ def test_probe_changes_nothing_and_leaks_nothing(agent):
     assert raw["tables"][0]["status"] == [{"column": 1, "name": "報告狀態", "value": "已完成"}]
 
 
-def test_probe_fingerprints_only_an_unanswered_template(agent):
+def test_probe_tells_an_unanswered_template(agent):
     for text, pure in ((TEMPLATE, True), (MARKERS, True), ("", False), (NO_PRIOR + "\n" + MARKERS, False),
                        (TEMPLATE.replace("20// :", "2024/05/01 :"), False), (MARKERS + "\nextra", False),
                        (MARKERS + "\n" + MARKERS, False)):
         agent.reset(text=text)
-        report = probe.read_live()["report"]
-        assert report["pureTemplate"] is pure and bool(report["templateSha256"]) is pure, text
+        assert probe.read_live()["report"]["pureTemplate"] is pure, text
+    agent.reset(text=DRAFT)
+    assert [line["kind"] for line in probe.read_live()["report"]["lines"]] == [
+        "opening", "blank", "technique", "comparison", "composition", "marker1", "marker2"]
 
 
 def test_probe_pair_shows_a_row_jump_without_naming_it(agent):
@@ -260,29 +267,48 @@ def test_probe_pair_shows_a_row_jump_without_naming_it(agent):
 # ------------------------------------------------------------------ staging
 
 
-def test_blank_editor_gets_the_comparison_above_the_markers(agent, profile):
+def test_blank_exam_gets_the_whole_text(agent, profile):
     target = agent.reset()
     block = prior.comparison_block(sync.Result("found", (
         sync.Prior("2024-05-01", "internal", "reported", "4A"), sync.Prior("2023-02-15", "external", "image_only"),
         sync.Prior("2022-02-15", "internal", "unknown"))))
-    receipt = stage(profile, target, block, draftVersion=7)
+    text = staged_report(ORDER, "B", block)
+    receipt = stage(profile, target, text, draftVersion=7)
     assert receipt["outcome"] == "staged" and receipt["ok"] is True and receipt["reason"] == ""
     assert receipt["draftVersion"] == 7 and receipt["caseKey"] == target.case.key
     state = agent.state()
-    assert state["text"] == block + "\n" + MARKERS
+    assert state["text"] == text and block in text and text.endswith("\n" + MARKERS)
     assert (state["stageClicks"], state["formalClicks"], state["inputEvents"], state["status"]) == ("1", "0", "0", "T")
     assert not any(secret in json.dumps(receipt, ensure_ascii=False) for secret in (*PRIVATE, target.acc))
 
 
-def test_template_keeps_everything_but_its_comparison(agent, profile):
-    target = agent.reset(text=TEMPLATE)
+@pytest.mark.parametrize("order", [
+    "自費乳房攝影", "高風險族群篩檢(40-74歲)", "乳房攝影", "巡迴車篩檢", "乳篩", "乳癌篩檢", "Mammography", " mammography",
+    "合成其他檢查"])
+def test_agent_accepts_what_python_builds_for_every_order(agent, profile, order):
+    for side in "BRL":
+        for block in (NO_PRIOR, "> Comparison with previous study: No 無法取得舊片",
+                      "> Comparison with previous study: Yes:\n>    2024/05/01 : BI-RADS category 2\n>    2023/02/15"):
+            # Refused later, for the profile, only when the text itself was accepted.
+            assert stage({}, agent.reset(), staged_report(order, side, block))["reason"] == "PROFILE_INVALID"
+    target = agent.reset(orders=order)
+    text = staged_report(order, "L", NO_PRIOR)
+    assert stage(profile, target, text, orderName=order.strip())["outcome"] == "staged"
+    assert agent.state()["text"] == text
+
+
+def test_exam_with_only_blank_space_counts_as_blank(agent, profile):
+    assert stage(profile, agent.reset(text=" \n\n"))["outcome"] == "staged"
+    assert agent.state()["text"] == DRAFT
+
+
+def test_order_name_from_the_row_itself(agent, profile):
+    target = agent.reset(orders="", orderAttr=ORDER)
+    row = pipeline.AgentPort().read_row()
+    assert (row["orderName"], row["orderNameAttr"], row["orderNames"]) == (ORDER, "Ordername", [ORDER])
     assert stage(profile, target)["outcome"] == "staged"
-    assert agent.state()["text"] == TEMPLATE.replace("Comparison with previous study: Yes:\n20// :", NO_PRIOR)
-    # A verified template without a comparison section receives one right above the markers.
-    target = agent.reset(text="\n" + MARKERS)
-    plain = dict(profile, templateSha256=[probe.read_live()["report"]["templateSha256"]])
-    assert stage(plain, target)["outcome"] == "staged"
-    assert agent.state()["text"] == "\n" + NO_PRIOR + "\n" + MARKERS
+    agent.reset(orders="乳房攝影|乳房攝影", orderAttr="乳房攝影")  # the same name again is still one
+    assert pipeline.AgentPort().read_row()["orderNames"] == ["乳房攝影"]
 
 
 def test_late_status_is_waited_for(agent, profile):
@@ -292,7 +318,14 @@ def test_late_status_is_waited_for(agent, profile):
 @pytest.mark.parametrize("options, reason", [
     ({"text": "existing"}, "EXISTING_TEXT"),
     ({"text": NO_PRIOR + "\n" + MARKERS}, "EXISTING_TEXT"),
-    ({"text": TEMPLATE + " "}, "EXISTING_TEXT"),
+    ({"text": TEMPLATE}, "EXISTING_TEXT"),
+    ({"text": MARKERS}, "EXISTING_TEXT"),
+    ({"text": DRAFT}, "EXISTING_TEXT"),
+    ({"text": "\u3000"}, "EXISTING_TEXT"),
+    ({"orders": ""}, "ORDER_NAME_MISMATCH"),
+    ({"orders": "乳房攝影"}, "ORDER_NAME_MISMATCH"),
+    ({"orders": ORDER + "|乳房超音波"}, "ORDER_NAME_MISMATCH"),
+    ({"orderAttr": "乳房攝影"}, "ORDER_NAME_MISMATCH"),
     ({"status": "T"}, "STATUS_NOT_STAGEABLE"),
     ({"status": "F"}, "STATUS_NOT_STAGEABLE"),
     ({"status": ""}, "STATUS_NOT_STAGEABLE"),
@@ -334,7 +367,8 @@ def test_identity_is_exact(agent, profile, field, value, reason):
 
 @pytest.mark.parametrize("change, reason", [
     ({"verified": False}, "PROFILE_NOT_VERIFIED"), ({"verified": "true"}, "PROFILE_NOT_VERIFIED"),
-    ({"checks": ["probe", "step2"]}, "PROFILE_NOT_VERIFIED"), ({"schema": 2}, "PROFILE_INVALID"),
+    ({"checks": ["probe", "step2"]}, "PROFILE_NOT_VERIFIED"), ({"schema": 1}, "PROFILE_INVALID"),
+    ({"templateSha256": ["a" * 64]}, "PROFILE_INVALID"), ({"templateSha256": []}, "PROFILE_INVALID"),
     ({"statusAttr": ""}, "PROFILE_INVALID"), ({"statusAttr": "Nosuchattr"}, "STATUS_UNREADABLE"),
     ({"stagedStatuses": []}, "PROFILE_INVALID"), ({"stagedStatuses": ["N"]}, "PROFILE_INVALID"),
     ({"guardAttrs": {"Lockflag": ["1"]}}, "STATUS_NOT_STAGEABLE"), ({"button": {}}, "PROFILE_INVALID"),
@@ -365,26 +399,42 @@ def test_button_must_be_where_it_was_verified(agent, profile):
 
 
 @pytest.mark.parametrize("text", [
-    "", "free text", NO_PRIOR + "\nOP site: Rt", NO_PRIOR + "\n", "> Comparison with previous study: Yes:",
-    "> Comparison with previous study: Yes:\n>    1999/05/01 : BI-RADS category 2",
-    "> Comparison with previous study: Yes:\n>    2024/05/01 : BI-RADS category 2 note",
-    "> Comparison with previous study: No 無法獲知是否有舊片",
-    "> Comparison with previous study: Yes:" + "\n>    2024/05/01" * 4,
+    "", "free text", NO_PRIOR, NO_PRIOR + "\n" + MARKERS, DRAFT + "\n", DRAFT + "\nextra", " " + DRAFT,
+    DRAFT.replace("\n\n", "\n"), DRAFT.replace("Mammography of", "Mammogram of", 1),
+    DRAFT.replace("Mammography of", "Diagnostic mammography of", 1),  # not that title's technique
+    DRAFT.replace("bilateral breasts", "both breasts"), DRAFT.replace("bilateral breasts", "left breast"),
+    DRAFT.replace("density: C", "density: B"), DRAFT.replace("(3D)", "(3D) note"),
+    DRAFT.replace(MARKERS, "> S/p right mastectomy, which is not included in the current study.\n" + MARKERS),
+    DRAFT.replace(NO_PRIOR + "\n", ""), DRAFT.replace(NO_PRIOR, NO_PRIOR + "\nOP site: Rt"),
+    *(DRAFT.replace(NO_PRIOR, block) for block in (
+        "> Comparison with previous study: Yes:",
+        "> Comparison with previous study: Yes:\n>    1999/05/01 : BI-RADS category 2",
+        "> Comparison with previous study: Yes:\n>    2024/05/01 : BI-RADS category 2 note",
+        "> Comparison with previous study: No 無法獲知是否有舊片",
+        "> Comparison with previous study: Yes:" + "\n>    2024/05/01" * 4)),
 ])
-def test_only_a_plain_comparison_may_be_written(agent, profile, text):
+def test_only_the_agreed_text_may_be_written(agent, profile, text):
+    assert text != DRAFT
     receipt = stage(profile, agent.reset(), text)
-    assert (receipt["outcome"], receipt["reason"]) == ("not_executed", "BAD_COMPARISON")
+    assert (receipt["outcome"], receipt["reason"]) == ("not_executed", "BAD_REPORT")
+    assert untouched(agent.state())
+
+
+def test_order_name_is_required(agent, profile):
+    for name in ("", "  ", None):
+        assert stage(profile, agent.reset(), orderName=name)["reason"] == "ORDER_NAME_REQUIRED"
     assert untouched(agent.state())
 
 
 @pytest.mark.parametrize("reaction, reason", [
-    ("focus", "FOCUS_CHANGED"), ("disable", "BUTTON_DISABLED"), ("rebuild", "BUTTON_CHANGED")])
+    ("focus", "FOCUS_CHANGED"), ("disable", "BUTTON_DISABLED"), ("rebuild", "BUTTON_CHANGED"),
+    ("order", "ORDER_NAME_MISMATCH")])
 def test_change_after_the_write_stops_and_restores(agent, profile, reaction, reason):
-    receipt = stage(profile, agent.reset(text=TEMPLATE, onEdit=reaction))
+    receipt = stage(profile, agent.reset(onEdit=reaction))
     assert (receipt["outcome"], receipt["reason"]) == ("not_executed", reason)
     assert receipt["written"] and receipt["rolledBack"] and not receipt["clicked"]
     state = agent.state()
-    assert state["text"] == TEMPLATE and state["stageClicks"] == state["formalClicks"] == "0"
+    assert state["text"] == "" and state["stageClicks"] == state["formalClicks"] == "0"
 
 
 @pytest.mark.parametrize("reaction, reason", [
@@ -440,11 +490,11 @@ def test_from_published_draft_to_receipt_through_the_production_port(agent, prof
         return pipeline.publish(tmp_path, prepared, prior_base=sync.Snapshot(target.case), draft_base=0,
                                 assistant=sync.ASSISTANTS[0])
 
-    target = agent.reset(text=TEMPLATE)
+    target = agent.reset()
     pub = publish(target)
     assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True).state == "saved"
     state = agent.state()
-    assert NO_PRIOR in state["text"] and "only_screen" not in state["text"] and "Rt UOQ" not in state["text"]
+    assert state["text"] == DRAFT and "only_screen" not in state["text"] and "Rt UOQ" not in state["text"]
     assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True, retry=True).state == "refused"
     assert agent.state()["stageClicks"] == "1"
 
@@ -453,10 +503,19 @@ def test_from_published_draft_to_receipt_through_the_production_port(agent, prof
     assert pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True).state == "unknown"
     assert store.receipts(tmp_path, pub.case)[-1].reason == "ROW_MOVED"
 
-    target = agent.reset(text="existing")
-    pub = publish(target)
-    out = pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True)
-    assert out.state == "failed" and "人工處理" in out.message and agent.state()["text"] == "existing"
+    for text in ("existing", TEMPLATE):
+        target = agent.reset(text=text)
+        pub = publish(target)
+        out = pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True)
+        assert out.state == "failed" and "不是空白" in out.message and untouched(agent.state(), text)
+
+    # No order name, or several: nothing is recorded or sent, the case stays manual.
+    for orders in ("", "自費乳房攝影|乳房超音波"):
+        target = agent.reset(orders=orders)
+        pub = publish(target)
+        out = pipeline.verify_and_stage(tmp_path, pub, target, port, auto=True)
+        assert out.state == "manual" and "醫囑名稱" in out.message
+        assert untouched(agent.state()) and store.receipts(tmp_path, pub.case) == []
 
     # RIS moved to another order before the write: nothing is sent at all.
     target = agent.reset()

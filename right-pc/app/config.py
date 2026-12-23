@@ -37,7 +37,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_ris_inject": True,
     "replace_on_paste": False,
     # Assistant side: temp-save one checked draft in RIS after 完成備稿. Works only together
-    # with a verified ris_staging_profile.json and an agent that offers stage_draft.
+    # with a verified ris_staging_profile.json and an agent that offers stage_full_draft.
     "ris_auto_stage": False,
 }
 

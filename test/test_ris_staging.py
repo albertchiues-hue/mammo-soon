@@ -1,6 +1,7 @@
 """RIS 暫存的安全條件、版本化回執與助理畫面。全部使用虛構資料，不連線 RIS。"""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app import config as rp_config
-from app.report_generator import screening_report
+from app.report_generator import DENSITIES_2025, density_line, exam_protocol, report_header, screening_report, staged_report
 from app.ui_assistant_handoff import AssistantHandoffWindow
 from bridge import (
     assistant_session as session_mod,
@@ -31,17 +32,18 @@ TARGET = ris_follow.Target("0012345", "Mg-0001", "2026-12-19")
 WHO = sync.ASSISTANTS[0]
 FOUND = sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),
                               sync.Prior("2023-02-15", "external", "image_only")))
+ORDER = "乳房攝影"
 MARKERS = ("> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
            "> Small lymph nodes in the bilateral axilla, benign finding is considered.")
 
 
 def profile_doc(**changes) -> dict:
     doc = {
-        "schema": 1, "verified": True, "checks": ["probe", "step2", "step3"],
+        "schema": 2, "verified": True, "checks": ["probe", "step2", "step3"],
         "button": {"class": "ui.PohaiButton", "path": "F0/JPanel[0]/PohaiButton[0]", "text": "暫存", "tooltip": "",
                    "actionCommand": "暫存", "name": "", "listeners": ["ui.Panel$1"]},
         "statusAttr": "Reportstatus", "stageableStatuses": ["", "N"], "stagedStatuses": ["T"],
-        "guardAttrs": {"Lockflag": ["0"]}, "templateSha256": ["a" * 64],
+        "guardAttrs": {"Lockflag": ["0"]},
     }
     doc.update(changes)
     return doc
@@ -51,7 +53,8 @@ def row(target=TARGET, **extra) -> dict:
     return {"ok": True, "panelFound": True, "rowFound": True, "rowMatchesVisible": True,
             "visiblePatientId": target.pid, "visibleAccessionNo": target.acc, "patientId": target.pid,
             "accessionNo": target.acc + "001", "rawAccessNo": target.acc, "imageAccessNo": target.acc + "001",
-            "examDate": target.exam, **extra}
+            "examDate": target.exam,
+            "orderName": ORDER, "orderNameAttr": "table:醫令清單", "orderNames": [ORDER], **extra}
 
 
 class Port:
@@ -120,11 +123,11 @@ def test_profile_path_is_next_to_the_app_config(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("change", [
-    {"verified": False}, {"verified": "true"}, {"verified": 1}, {"schema": 2}, {"schema": True}, {"checks": []},
+    {"verified": False}, {"verified": "true"}, {"verified": 1}, {"schema": 1}, {"schema": 3}, {"schema": True}, {"checks": []},
     {"checks": ["probe", "step2"]}, {"checks": ["probe", "step3"]}, {"checks": ["step2", "step3"]},
     {"checks": "probe step2 step3"}, {"button": None}, {"statusAttr": ""}, {"stageableStatuses": []},
     {"stagedStatuses": []}, {"stagedStatuses": [""]}, {"stagedStatuses": ["N"]}, {"stagedStatuses": ["<len:3>"]},
-    {"stageableStatuses": ["<excluded>"]}, {"templateSha256": ["abc"]}, {"templateSha256": None},
+    {"stageableStatuses": ["<excluded>"]}, {"templateSha256": ["a" * 64]}, {"templateSha256": []},
     {"guardAttrs": None}, {"guardAttrs": {"Lockflag": []}},
     {"button": {**profile_doc()["button"], "listeners": []}}, {"button": {**profile_doc()["button"], "path": ""}},
     {"button": {**profile_doc()["button"], "text": "存檔"}}, {"button": {"text": "暫存"}},
@@ -143,12 +146,14 @@ def test_damaged_profile_files_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize("ping, ready", [
-    ({"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging", "stage_draft"]}, True),
+    ({"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft"]}, True),
+    # Agent 13 could only write the comparison.
+    ({"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging", "stage_draft"]}, False),
     # A high version number means nothing: Rad-Soon numbers its own builds.
     ({"ok": True, "agentVersion": 99}, False),
-    ({"ok": True, "agentVersion": 13, "capabilities": ["raw_accession", "probe_staging"]}, False),
-    ({"ok": True, "capabilities": "stage_draft raw_accession"}, False),
-    ({"ok": False, "capabilities": ["raw_accession", "stage_draft"]}, False),
+    ({"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging"]}, False),
+    ({"ok": True, "capabilities": "stage_full_draft raw_accession"}, False),
+    ({"ok": False, "capabilities": ["raw_accession", "stage_full_draft"]}, False),
     (OSError(), False),
 ])
 def test_agent_support_comes_from_ping_capabilities(monkeypatch, ping, ready):
@@ -177,7 +182,7 @@ def test_each_closed_gate_leaves_the_case_manual_and_writes_nothing(env):
 # ------------------------------------------------------------------ one write
 
 
-def test_staged_once_with_only_the_comparison(env):
+def test_staged_once_with_the_whole_text_and_no_reference_fields(env):
     pub = publish(env, FOUND, op_site="Rt UOQ", surgery="excision", mass="Rt 2cm", note="screen_only")
     port = Port()
     out = run(env, pub, port)
@@ -185,8 +190,9 @@ def test_staged_once_with_only_the_comparison(env):
     order = port.orders[0]
     assert order.target == TARGET and order.draft_revision == 1
     assert (order.raw_access, order.image_access) == ("Mg-0001", "Mg-0001001")
-    assert order.comparison == prior.comparison_block(FOUND)
-    assert not any(word in order.comparison for word in ("Rt", "excision", "screen_only"))
+    assert order.order_name == ORDER
+    assert order.report == staged_report(ORDER, "B", prior.comparison_block(FOUND))
+    assert not any(word in order.report for word in ("Rt", "excision", "screen_only"))
     receipts = store.receipts(env, pub.case)
     assert [(r.state, r.op, r.reason) for r in receipts] == [("staging", order.op, ""), ("saved", order.op, "")]
     # Same version again, with or without retry: refused, nothing reaches the RIS.
@@ -336,11 +342,114 @@ def test_old_prior_dates_stay_manual(env):
         pipeline.stage_comparison(sync.Result("failed"))
 
 
+# ------------------------------------------------------------------ the staged text
+
+
+DENSITY_C = "> Breast density: C - The breasts are heterogeneously dense, which may obscure small masses."
+FFDM = "> technique: Full-Field Digital Mammography"
+
+
+@pytest.mark.parametrize("order, title, technique", [
+    ("自費乳房攝影", "Mammography", FFDM + " + digital breast tomosynthesis (3D)"),
+    ("高風險族群篩檢(40-74歲)", "Screening mammography",
+     "> technique: conventional 2D + digital breast tomosynthesis (3D) + synthesized 2D (s2D)"),
+    ("乳房攝影", "Screening mammography", FFDM), ("巡迴車", "Screening mammography", FFDM),
+    ("乳篩", "Screening mammography", FFDM), ("乳癌篩檢", "Screening mammography", FFDM),
+    ("Mammography", "Diagnostic mammography", ""), (" MAMMOGRAPHY ", "Diagnostic mammography", ""),
+    ("合成其他檢查", "Mammography", ""),
+])
+def test_staged_text_for_each_order_name(env, order, title, technique):
+    pub = publish(env)
+    port = Port(reply=row(orderName=order, orderNames=[order]))
+    assert run(env, pub, port).state == "saved"
+    assert port.orders[0].order_name == order
+    assert port.orders[0].report.split("\n") == [
+        f"{title} of bilateral breasts on both craniocaudal and mediolateral oblique views was performed "
+        "smoothly. It reveals:", "", *([technique] if technique else []),
+        "> Comparison with previous study: No 第一次篩檢", DENSITY_C, *MARKERS.split("\n")]
+
+
+@pytest.mark.parametrize("result, lines", [
+    (FOUND, ["Yes:", ">    2024/05/01 : BI-RADS category 2", ">    2023/02/15 : 外院片"]),
+    (sync.Result("found", tuple(sync.Prior(f"20{y}-01-02", "internal", "unknown") for y in (18, 24, 20, 22))),
+     ["Yes:", ">    2024/01/02", ">    2022/01/02", ">    2020/01/02"]),
+    (sync.Result("first"), ["No 第一次篩檢"]), (sync.Result("none"), ["No 無法取得舊片"]),
+])
+def test_staged_comparison_variants(env, result, lines):
+    port = Port()
+    assert run(env, publish(env, result), port).state == "saved"
+    block = "> Comparison with previous study: " + "\n".join(lines)
+    assert f"{FFDM}\n{block}\n{DENSITY_C}\n" in port.orders[0].report
+
+
+def test_failed_lookup_is_not_staged(env):
+    # publish() refuses a failed lookup; a draft that says so anyway stays manual.
+    pub = publish(env)
+    failed = dataclasses.replace(pub, prior=dataclasses.replace(pub.prior, result=sync.Result("failed")))
+    port = Port()
+    assert run(env, failed, port).state == "manual" and port.orders == []
+
+
+@pytest.mark.parametrize("removed, breast", [("R", "left breast"), ("L", "right breast")])
+def test_one_breast_is_singular_and_leaves_the_mastectomy_to_the_formal_report(env, removed, breast):
+    port = Port()
+    assert run(env, publish(env, sync.Result("first", mastectomy=(removed,))), port).state == "saved"
+    text = port.orders[0].report
+    assert f"mammography of {breast} on both" in text and "mastectomy" not in text
+    assert "> Breast density: C - The breast is heterogeneously dense, which may obscure small masses.\n" in text
+
+
+def test_unknown_side_stays_manual(env):
+    port = Port()
+    out = run(env, publish(env, sync.Result("first", mastectomy=("L", "R"))), port)
+    assert out.state == "manual" and "側別" in out.message and port.orders == []
+    assert store.receipts(env, TARGET.case) == []
+
+
+@pytest.mark.parametrize("extra", [
+    {"orderNames": []}, {"orderNames": None}, {"orderName": "", "orderNames": [""]}, {"orderNames": [None]},
+    {"orderName": "\u3000", "orderNames": ["\u3000"]}, {"orderName": "-", "orderNames": ["-"]},
+    {"orderName": "乳房攝影、乳房超音波", "orderNames": ["乳房攝影", "乳房超音波"]},
+    {"orderName": "自費乳房攝影"}, {"orderName": ""}, {"orderNames": ORDER},
+])
+def test_missing_or_unclear_order_name_stays_manual(env, extra):
+    port = Port(reply=row(**extra))
+    out = run(env, publish(env), port)
+    assert out.state == "manual" and "醫囑名稱" in out.message and port.orders == []
+    assert store.receipts(env, TARGET.case) == []
+    assert status.case_state(env, TARGET.case).state == status.READY_MANUAL
+
+
+def test_order_name_of_an_agent_without_order_names_is_not_trusted(env):
+    reply = row()
+    del reply["orderNames"]
+    assert run(env, publish(env), Port(reply=reply)).state == "manual"
+
+
+def test_staged_report_needs_every_part():
+    good = (ORDER, "B", "> Comparison with previous study: No 第一次篩檢")
+    assert staged_report(*good)
+    for i, bad in ((0, ""), (0, " "), (0, None), (1, ""), (1, "X"), (2, " ")):
+        with pytest.raises(ValueError):
+            staged_report(*(bad if n == i else value for n, value in enumerate(good)))
+
+
+def test_staged_text_shares_the_formal_header():
+    """Same title, technique and comparison as the formal report; only the density line differs."""
+    block = prior.comparison_block(FOUND)
+    for order in ("自費", "高風險", ORDER, "Mammography", "other"):
+        for side in "BRL":
+            formal = report_header(order, side, block, "c").split("\n")[:-1]
+            assert staged_report(order, side, block).split("\n")[:-3] == formal
+            assert formal[0].startswith(exam_protocol(order)[0] + " of ")
+
+
 # ------------------------------------------------------------------ receipts
 
 
 def _order(op="1" * 32):
-    return pipeline.StageOrder(TARGET, TARGET.acc, "", "> Comparison with previous study: No 第一次篩檢", 3, op)
+    return pipeline.StageOrder(
+        TARGET, TARGET.acc, "", ORDER, staged_report(ORDER, "B", "> Comparison with previous study: No 第一次篩檢"), 3, op)
 
 
 def _reply(**changes):
@@ -387,7 +496,8 @@ def test_port_sends_exact_identity_and_respects_the_process_guard(monkeypatch):
     cmd, sent = calls.pop()
     assert cmd == "stage_draft" and sent["target"]["patientId"] == "0012345" and sent["target"]["accessionNo"] == "Mg-0001"
     assert sent["opId"] == "1" * 32 and sent["draftVersion"] == 3 and sent["timeout"] > 30
-    assert sent["profile"]["verified"] is True and sent["patientPath"] and sent["reportPath"]
+    assert sent["orderName"] == ORDER and sent["report"] == _order().report and "comparison" not in sent
+    assert "templateSha256" not in sent["profile"] and sent["profile"]["verified"] is True and sent["patientPath"] and sent["reportPath"]
     monkeypatch.setattr(ris, "STATE_FILE", "no-such-file")
     monkeypatch.setattr(ris, "AGENT_PROCESS_GUARD", lambda _port: "other RIS")
     assert port.stage_once(_order()) == pipeline.StageAnswer("not_executed", "RIS_PROCESS_UNCERTAIN")
@@ -447,14 +557,41 @@ def test_follow_accepts_raw_access_no_and_its_alias():
     assert ris_follow.verify(row(rawAccessNo="Mg-0001", rowAccessNo="Mg-0002")).error == "ACC_MISMATCH"
 
 
+FORMAL_COMPARISON = "> Comparison with previous study: Yes:\n>    2025/01/02 : BI-RADS category 1"
+
+
 @pytest.mark.parametrize("result", [FOUND, sync.Result("first"), sync.Result("none")])
-def test_formal_report_replaces_the_staged_draft_completely(result):
-    staged = pipeline.stage_comparison(result) + "\n" + MARKERS
-    formal = screening_report("B", "", "> Comparison with previous study: Yes:\n>    2025/01/02 : BI-RADS category 1",
-                              order_name="高風險")
-    merged, action, _idx, _line1 = ris.replace_mammo_boilerplate(staged, formal)
-    assert action == "replaced_boilerplate" and merged == formal
-    assert merged.count("Comparison with previous study") == 1 and "2024/05/01" not in merged
+@pytest.mark.parametrize("order", ["自費", "高風險", "乳房攝影", "Mammography", "other"])
+@pytest.mark.parametrize("side, removed", [("B", ()), ("L", ("R",)), ("R", ("L",))])
+def test_formal_report_replaces_the_staged_draft_completely(result, order, side, removed):
+    staged = staged_report(order, side, pipeline.stage_comparison(result))
+    for formal_side in ("B", side):  # the physician may correct the side
+        formal = screening_report(formal_side, "", FORMAL_COMPARISON, order_name="Mammography", density="b",
+                                  mastectomy=removed)
+        merged, action, _idx, _line1 = ris.replace_mammo_boilerplate(staged, formal)
+        assert action == "replaced_boilerplate" and merged == formal
+        assert ris.replace_from_line1(staged, formal) == formal
+
+
+@pytest.mark.parametrize("density", list(DENSITIES_2025))
+def test_every_v2025_density_line_is_replaced(density):
+    formal = screening_report("B", "", FORMAL_COMPARISON, order_name=ORDER)
+    for side in "BRL":
+        staged = f"{density_line(side, density)}\n{MARKERS}"
+        assert ris.replace_mammo_boilerplate(staged, formal)[0] == formal
+    # Words a person added are not a template line and stay.
+    note = density_line("B", density)[:-1] + "; implant."
+    assert ris.replace_mammo_boilerplate(f"{note}\n{MARKERS}", formal)[0] == f"{note}\n{formal}"
+
+
+def test_formal_report_without_a_side_leaves_no_second_density():
+    """It has no opening sentence, so the staged one stays, but each other line only once."""
+    staged = staged_report("自費", "B", "> Comparison with previous study: No 第一次篩檢")
+    formal = report_header("自費", "", FORMAL_COMPARISON, "b") + "\n> Left breast: synthetic finding."
+    merged = ris.replace_mammo_boilerplate(staged, formal)[0]
+    assert merged == staged.split("\n")[0] + "\n" + formal
+    # A pasted note without a header still removes nothing above the marker lines.
+    assert ris.replace_mammo_boilerplate(staged, "> note")[0] == staged.split(MARKERS)[0] + "> note"
 
 
 # ------------------------------------------------------------------ session and window

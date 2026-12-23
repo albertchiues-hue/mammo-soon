@@ -70,10 +70,6 @@ def _text(pattern: re.Pattern | None, limit: int):
     return check
 
 
-def _sha(value) -> str:
-    return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) else ""
-
-
 def _list(check, limit: int = 2000):
     return lambda value: [check(v) for v in value[:limit]] if isinstance(value, list) else []
 
@@ -108,7 +104,6 @@ clean = _record(
         "found": _flag, "path": _match(PATH), "class": _match(CLASS), "editable": _flag, "enabled": _flag,
         "length": _count, "blank": _flag, "textOrdinal": _count, "lineCount": _count,
         "marker1Line": _count, "marker2Line": _count, "markersUnique": _flag, "pureTemplate": _flag,
-        "templateSha256": _sha,
         "lines": _list(_record(len=_count, blank=_flag, bullet=_flag, kind=_choice(KINDS)), 60)}),
 )
 
@@ -302,12 +297,11 @@ def skeleton(before: dict, after: dict) -> dict:
         todo.append(f"暫存前後改變且可比對的狀態欄有 {len(changed)} 個（{'、'.join(changed) or '無'}），須人工選定 1 個。")
     guards = {n: [old[n][1]] for n in sorted(old)
               if same_case and n not in changed and old.get(n) == new.get(n) and usable(old[n])}
-    templates = [before["report"]["templateSha256"]] if before["report"]["templateSha256"] else []
-    if not templates and not before["report"]["blank"]:
-        todo.append("暫存前的報告欄不是空白，也不是已知範本，未列入可接受範本。")
-    return {"schema": 1, "verified": False, "checks": [], "button": button, "statusAttr": attr,
+    if not before["report"]["blank"]:
+        todo.append("暫存前的報告欄不是空白：自動暫存只寫入空白的 Exam，有任何內容都會停止。")
+    return {"schema": 2, "verified": False, "checks": [], "button": button, "statusAttr": attr,
             "stageableStatuses": stageable, "stagedStatuses": staged, "guardAttrs": guards,
-            "templateSha256": templates, "todo": todo}
+            "todo": todo}
 
 
 # ------------------------------------------------------------------ command line

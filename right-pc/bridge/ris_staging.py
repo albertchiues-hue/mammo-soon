@@ -5,9 +5,10 @@ All of these are required, otherwise the case stays "RIS 待人工暫存":
 * config ris_auto_stage is exactly true (default false);
 * %LOCALAPPDATA%\\MammoSoon\\ris_staging_profile.json is hospital-verified: "verified": true
   and "checks" holding "probe", "step2" and "step3". tools/ris-probe/ris_staging_probe.py
-  drafts it, always unverified;
-* the running RisBridgeAgent reports stage_draft in its ping capabilities. The version number
-  is not used: Rad-Soon ships builds of the same agent under its own numbers.
+  drafts it, always unverified. Schema 1 was verified for writing the comparison only and is
+  refused, and so is any list of acceptable templates: the Exam must be blank;
+* the running RisBridgeAgent reports stage_full_draft in its ping capabilities. The version
+  number is not used: Rad-Soon ships builds of the same agent under its own numbers.
 
 The agent does the checking and the writing on the RIS's own event thread, and answers with a
 receipt. Only a complete receipt for exactly this case, draft revision and operation counts.
@@ -25,16 +26,15 @@ from . import mammo_ris_inject as ris
 from .handoff_pipeline import AgentPort, StageAnswer, StageOrder
 
 PROFILE_NAME = "ris_staging_profile.json"
-PROFILE_SCHEMA = 1
+PROFILE_SCHEMA = 2
 PROFILE_LIMIT = 64 * 1024
 CHECKS = ("probe", "step2", "step3")
 BUTTON_KEYS = ("class", "path", "text", "tooltip", "actionCommand", "name")
-CAPABILITIES = ("stage_draft", "raw_accession")
+CAPABILITIES = ("stage_full_draft", "raw_accession")
 # Longer than the agent's own limits (write 7 s, click 10 s, receipt about 9 s).
 STAGE_TIMEOUT = 40.0
 
 _ATTR = re.compile(r"[A-Za-z_][A-Za-z0-9_.$-]{0,60}")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def profile_path() -> Path:
@@ -49,14 +49,13 @@ class Profile:
     status_attr: str
     stageable: tuple[str, ...]
     staged: tuple[str, ...]
-    templates: tuple[str, ...] = ()
     guards: dict = field(default_factory=dict)
 
     def request(self) -> dict:
         """The profile as the agent expects it; it repeats every check itself."""
         return {"schema": PROFILE_SCHEMA, "verified": True, "checks": list(CHECKS), "button": dict(self.button),
                 "statusAttr": self.status_attr, "stageableStatuses": list(self.stageable),
-                "stagedStatuses": list(self.staged), "templateSha256": list(self.templates),
+                "stagedStatuses": list(self.staged),
                 "guardAttrs": {k: list(v) for k, v in self.guards.items()}}
 
 
@@ -75,6 +74,8 @@ def parse_profile(doc) -> Profile:
         raise ValueError("暫存設定檔格式不符。")
     if doc.get("verified") is not True:
         raise ValueError("暫存設定檔尚未經院內驗證。")
+    if "templateSha256" in doc:
+        raise ValueError("暫存設定檔含舊版範本欄位，請重新驗證。")
     checks = doc.get("checks")
     if not isinstance(checks, list) or any(c not in checks for c in CHECKS):
         raise ValueError("暫存設定檔缺少院內驗證項目。")
@@ -88,13 +89,11 @@ def parse_profile(doc) -> Profile:
             raise ValueError
         stageable = _strings(doc["stageableStatuses"], allow_blank=True)
         staged = _strings(doc["stagedStatuses"])
-        templates = _strings(doc["templateSha256"])
         guards = {k: _strings(v, allow_blank=True) for k, v in doc["guardAttrs"].items()}
         if (not _ATTR.fullmatch(doc["statusAttr"]) or not stageable or not staged or set(stageable) & set(staged)
-                or not all(_SHA256.fullmatch(t) for t in templates)
                 or not all(_ATTR.fullmatch(k) and v for k, v in guards.items())):
             raise ValueError
-        return Profile(button, doc["statusAttr"], stageable, staged, templates, guards)
+        return Profile(button, doc["statusAttr"], stageable, staged, guards)
     except (KeyError, TypeError, AttributeError, ValueError):
         raise ValueError("暫存設定檔內容不完整。") from None
 
@@ -172,7 +171,7 @@ class StagingPort(AgentPort):
                 opId=order.op, caseKey=target.case.key, draftVersion=order.draft_revision,
                 target={"patientId": target.pid, "accessionNo": target.acc, "rawAccessNo": order.raw_access,
                         "imageAccessNo": order.image_access, "examDate": target.exam},
-                comparison=order.comparison, profile=self.profile.request(),
+                orderName=order.order_name, report=order.report, profile=self.profile.request(),
                 patientPath=sel.get("patientPath"), accessionPath=sel.get("accessionPath"),
                 reportPath=sel.get("reportPath"))
         except (FileNotFoundError, ConnectionRefusedError):

@@ -14,6 +14,18 @@ COMPOSITIONS = {
     "c": "the breast is heterogeneously dense, which may obscure small masses.",
     "d": "the breast is extremely dense, which lowers the sensitivity of mammography.",
 }
+# BI-RADS v2025 wording, both breasts imaged. density_line() gives the one-breast form.
+DENSITIES_2025 = {
+    "A": "The breasts are almost entirely fatty.",
+    "B": "There are scattered areas of fibroglandular density.",
+    "C": "The breasts are heterogeneously dense, which may obscure small masses.",
+    "D": "The breasts are extremely dense, which lowers the sensitivity of mammography.",
+}
+# RIS injection later replaces everything from these two lines down with the formal report.
+BENIGN_LINES = (
+    "> No evident mass lesion, suspicious calcification, architectural distortion are identified.",
+    "> Small lymph nodes in the bilateral axilla, benign finding is considered.",
+)
 FFDM = "Full-Field Digital Mammography"
 DBT = "digital breast tomosynthesis (3D)"
 
@@ -31,7 +43,7 @@ def exam_protocol(order_name: str) -> tuple[str, str]:
     return "Mammography", ""
 
 
-def report_header(order_name, side, comparison, density, mastectomy=()):
+def _header_top(order_name, side, comparison):
     title, technique = exam_protocol(order_name)
     lines = []
     if side in IMAGED_BREASTS:
@@ -41,12 +53,34 @@ def report_header(order_name, side, comparison, density, mastectomy=()):
         lines.append("> technique: " + technique)
     if comparison.strip():
         lines.append(comparison.strip())
+    return lines
+
+
+def report_header(order_name, side, comparison, density, mastectomy=()):
+    lines = _header_top(order_name, side, comparison)
     # Unilateral imaging alone is not evidence of previous surgery.
     if (side, mastectomy) in (("L", ("R",)), ("R", ("L",))):
         removed = "right" if side == "L" else "left"
         lines.append(f"> S/p {removed} mastectomy, which is not included in the current study.")
     lines.append(f"> Breast composition categories: {density} - {COMPOSITIONS[density]}")
     return "\n".join(lines)
+
+
+def density_line(side: str, density: str = "C") -> str:
+    text = DENSITIES_2025[density]
+    if side != "B":
+        text = text.replace("The breasts are", "The breast is")
+    return f"> Breast density: {density} - {text}"
+
+
+def staged_report(order_name: str, side: str, comparison: str) -> str:
+    """The whole text the assistant temp-saves in a blank RIS Exam, for the physician to replace.
+
+    exam_protocol gives an unknown order the plain title, so a missing name must stop here.
+    """
+    if not (order_name or "").strip() or side not in IMAGED_BREASTS or not comparison.strip():
+        raise ValueError("缺少醫囑名稱、攝影側別或比較段。")
+    return "\n".join([*_header_top(order_name, side, comparison), density_line(side), *BENIGN_LINES])
 
 
 def comparison_from_report(text: str) -> str:

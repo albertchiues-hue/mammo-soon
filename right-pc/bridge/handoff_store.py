@@ -54,8 +54,8 @@ RIS_SOURCES = ("agent", "manual")
 RIS_REASON = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
 RIS_REASON_SCHEMA = 2
 RIS_REASON_TEXT = {
-    "EXISTING_TEXT": "RIS 已有內容，請人工處理",
-    "TEMPLATE_UNSUPPORTED": "RIS 範本格式未經確認，請人工處理",
+    "EXISTING_TEXT": "RIS 不是空白，未寫入，請人工處理",
+    "ORDER_NAME_MISMATCH": "RIS 目前醫囑名稱不符或不唯一",
     "STATUS_NOT_STAGEABLE": "RIS 狀態為既有暫存、完成、鎖定或未知，請人工處理",
     "PATIENT_MISMATCH": "RIS 目前病歷號不符",
     "ACCESSION_MISMATCH": "RIS 目前檢單號不符",

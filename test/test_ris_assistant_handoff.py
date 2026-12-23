@@ -273,7 +273,8 @@ def test_pipeline_single_write_partial_success_and_manual_default(tmp_path, monk
     class _TimeoutPort:
         can_stage = True
         def read_row(self):
-            return _row_reply(target.pid, target.acc, target.exam, extra={"rawAccessNo": target.acc})
+            return _row_reply(target.pid, target.acc, target.exam, extra={
+                "rawAccessNo": target.acc, "orderName": "乳房攝影", "orderNames": ["乳房攝影"]})
         def stage_once(self, _order):
             return pipeline.StageAnswer("ambiguous", "NO_RECEIPT")
 

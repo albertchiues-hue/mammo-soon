@@ -17,9 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from app.report_generator import staged_report
+
 from . import handoff_store as store
 from . import prior_sync as sync
-from .prior_comparison import comparison_block, comparison_rows
+from .prior_comparison import comparison_block, comparison_rows, imaged_side
 from .ris_follow import Target, verify
 
 MANUAL = "manual"
@@ -79,7 +81,7 @@ def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draf
 
 
 def stage_comparison(result: sync.Result) -> str:
-    """The checked comparison paragraph: the only text an automatic temp-save may write."""
+    """The checked comparison paragraph of an automatic temp-save."""
     if result.state not in ("found", "first", "none"):
         raise ValueError("查詢失敗須人工補核。")
     if any(taken < "2000" for taken, _label in comparison_rows(result)):
@@ -88,13 +90,35 @@ def stage_comparison(result: sync.Result) -> str:
     return comparison_block(result)
 
 
+def stage_side(prior: sync.Snapshot) -> str:
+    """The imaged side the published draft states. Never a guess."""
+    side = imaged_side(prior)
+    if not side:
+        raise ValueError("備稿無法確認攝影側別。")
+    return side
+
+
+def stage_order_name(row: dict) -> str:
+    """The one order name the agent read for exactly this row.
+
+    The report wording depends on it and an unknown name has a default wording, so a missing
+    name, or several different ones, must stop here instead of being classified.
+    """
+    names = row.get("orderNames")
+    if (not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str)
+            or not any(ch.isalpha() for ch in names[0]) or row.get("orderName") != names[0]):
+        raise ValueError("RIS 未提供這張檢單唯一的醫囑名稱。")
+    return names[0]
+
+
 @dataclass(frozen=True)
 class StageOrder:
     """Everything one temp-save may use. Immutable, for one draft revision and one operation."""
     target: Target
     raw_access: str       # the worklist row's own accessions, exactly as read
     image_access: str
-    comparison: str
+    order_name: str       # as read from this row; the agent reads it again before writing
+    report: str           # the whole text, for a blank Exam only
     draft_revision: int
     op: str
 
@@ -156,7 +180,7 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     if auto is not True or port is None or getattr(port, "can_stage", False) is not True:
         return Outcome(MANUAL, MANUAL_MESSAGE)
     try:
-        comparison = stage_comparison(published.result)
+        comparison, side = stage_comparison(published.result), stage_side(published.prior)
     except ValueError as exc:
         return Outcome(MANUAL, f"{exc}{MANUAL_MESSAGE}")
     try:
@@ -169,6 +193,11 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     raw, image = str(row.get("rawAccessNo") or ""), str(row.get("imageAccessNo") or "")
     if not raw and not image:
         return Outcome("refused", "RIS 橋接未提供清單檢單號，無法核對，未寫入 RIS。")
+    try:
+        order_name = stage_order_name(row)
+        report = staged_report(order_name, side, comparison)
+    except ValueError as exc:
+        return Outcome(MANUAL, f"{exc}{MANUAL_MESSAGE}")
     op = store.new_op()
     try:  # intent first: a crash or timeout can never look unwritten
         store.add_receipt(folder, published.case, published.draft.revision, "staging", op, base=base)
@@ -182,7 +211,8 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         stopped = confirm(folder, published, "failed", op, source="agent", reason="STOPPED_BEFORE_WRITE")
         return Outcome(stopped.state, f"{reason}未寫入 RIS。", stopped.receipt)
     try:
-        answer = port.stage_once(StageOrder(target, raw, image, comparison, published.draft.revision, op))
+        answer = port.stage_once(StageOrder(target, raw, image, order_name, report,
+                                            published.draft.revision, op))
         outcome, code = answer.outcome, answer.reason
     except Exception:
         outcome, code = "ambiguous", "NO_RECEIPT"

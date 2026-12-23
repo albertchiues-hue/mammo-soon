@@ -546,7 +546,7 @@ def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.Monkey
 def test_agent_version_matches_java_source() -> None:
     assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
-    assert "AGENT_VERSION = 13;" in java
+    assert "AGENT_VERSION = 14;" in java
     # Raw row accessions under the same names as Rad-Soon's agent v12.
     assert 'result.put("rawAccessNo", accessNo)' in java and 'result.put("imageAccessNo", imgAcc)' in java
     assert '"row_attributes".equals(cmd)' in java
