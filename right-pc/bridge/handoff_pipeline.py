@@ -21,7 +21,7 @@ from app.report_generator import staged_report
 
 from . import handoff_store as store
 from . import prior_sync as sync
-from .handoff_status import unsettled
+from .handoff_status import STAGING_LIMIT, open_operations, running
 from .prior_comparison import comparison_block, comparison_rows, imaged_side
 from .ris_follow import Target, verify
 
@@ -70,11 +70,21 @@ def prepare(target: Target, result: sync.Result, reference: store.Reference,
 
 
 def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draft_base: int,
-            assistant: str) -> store.Published:
-    """Step 3: prior version first, then the draft that makes it ready."""
+            assistant: str, alias_base: sync.Snapshot | None = None,
+            imaged: str | None = None) -> store.Published:
+    """Step 3: prior version first, then the draft that makes it ready.
+
+    `alias_base` is the result under the PACS accession that the assistant started from, if any.
+    `imaged` is the side counted in this examination's images, None without a PACS query here.
+    """
     alias = prepared.target.alias
+    store.refuse_alias(prepared.case, store.listing(folder))
     if alias is not None:
+        if alias_base is not None and sync.read(folder, alias) != alias_base:
+            raise sync.Conflict("PACS 單號下的舊片資料已更新，請重新核對。")
         store.link(folder, alias, prepared.case)
+    if imaged is not None:
+        store.record_side(folder, prepared.case, imaged)
     published = store.publish_draft(
         folder, prepared.case, prior_base=prior_base, draft_base=draft_base, result=prepared.result,
         reference=prepared.reference, assistant=assistant, source=prepared.source,
@@ -161,6 +171,8 @@ def _write_check(folder: Path, published: store.Published, *, retry: bool = Fals
         return "備稿版本已更動，不自動寫入 RIS，請重新核對。", base
     if store.read_draft(folder, case, revision, known) != published:  # damaged files raise
         return "備稿內容與共用資料夾不一致，請重新核對。", base
+    if known.priors.get(case.key, 0) > published.prior.revision:
+        return "舊片資料另有新版，請核對並重新完成備稿。", base
     if known.revision("read", case.key):
         return "醫師已開始判讀，已凍結助理端自動寫入。", base
     receipts = [r for r in store.receipts(folder, case, known) if r.op != own_op]
@@ -220,13 +232,16 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         return Outcome(MANUAL, f"{exc}{MANUAL_MESSAGE}")
     op = store.new_op()
     try:  # intent first: a crash or timeout can never look unwritten
-        store.add_receipt(folder, published.case, published.draft.revision, "staging", op, base=base)
+        intent = store.add_receipt(folder, published.case, published.draft.revision, "staging", op, base=base)
     except (sync.Conflict, OSError, ValueError):
         return Outcome("refused", "無法記錄暫存意圖，未寫入 RIS。")
-    try:  # last look: the physician or another draft may have come in meanwhile
+    try:
+        # Without its fingerprint nobody can tell later whether somebody edited the text in RIS.
+        store.record_text(folder, intent, report)
+        # Last look: the physician or another draft may have come in meanwhile.
         reason = _write_check(folder, published, retry=retry, own_op=op)[0]
     except (OSError, ValueError):
-        reason = "無法核對共用紀錄。"
+        reason = "無法核對或寫入共用紀錄。"
     if reason:
         stopped = confirm(folder, published, "failed", op, source="agent", reason="STOPPED_BEFORE_WRITE")
         return Outcome(stopped.state, f"{reason}未寫入 RIS。", stopped.receipt)
@@ -262,22 +277,35 @@ def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
     """The assistant temp-saved in RIS by hand, or found it saved when checking the order.
 
     This is also how an unclear result or a newer draft after an earlier temp-save is settled. Once
-    the physician has started, only an unclear result can still be settled.
+    the physician has started, only an unclear result can still be settled. A write that may still
+    be under way on some computer cannot: its own answer has to come first, or enough time has to pass.
     """
     case, revision = published.case, published.draft.revision
     try:
         known = store.listing(folder)
+        base = known.revision("ris", case.key)
         if known.revision("draft", case.key) != revision:
             return Outcome("refused", "備稿版本已更動，請重新核對。")
         receipts = store.receipts(folder, case, known)
-        if known.revision("read", case.key) and not unsettled(receipts):
+        pending = open_operations(receipts)
+        if known.revision("read", case.key) and not pending:
             return Outcome("refused", "醫師已開始判讀，請人工核對。")
-        mine = [r for r in receipts if r.draft_revision == revision]
     except (OSError, ValueError):
         return Outcome("refused", "無法核對共用紀錄，未標記。")
-    if mine and mine[-1].state == "saved":
+    if running(receipts):
+        return Outcome("refused", "另一次自動暫存可能仍在進行，未標記。請等它的結果；"
+                                  f"若滿 {STAGING_LIMIT.seconds // 60} 分鐘仍無結果，回查 RIS 原單後再標記。")
+    if not pending and any(r.state == "saved" and r.draft_revision == revision for r in receipts):
         return Outcome("refused", "這一版已記錄 RIS 已暫存。")
-    return confirm(folder, published, "saved", source="manual")
+    steps = [(r.draft_revision, "unknown", r.op, "NO_RECEIPT") for r in pending if r.state == "staging"]
+    steps.append((revision, "saved", store.new_op(), ""))
+    try:  # on exactly the records checked above: a write that starts now makes this stop
+        for i, (version, state, op, reason) in enumerate(steps):
+            receipt = store.add_receipt(folder, case, version, state, op, base=base + i, source="manual",
+                                        reason=reason)
+    except (sync.Conflict, OSError, ValueError):
+        return Outcome("refused", "協作紀錄剛有更新或無法寫入，未標記，請重新核對。")
+    return Outcome("saved", "RIS 已暫存。", receipt)
 
 
 class AgentPort:

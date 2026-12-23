@@ -106,8 +106,28 @@ def reference_text(result: sync.Result, notes=()) -> str:
     return "　".join([*parts, *notes])
 
 
-def lookup(pid, accession, exam, image=""):
+SIDE_UNPROVEN = "攝影側別待確認，請自行選擇"
+SIDE_CONFLICT = "本次影像側別與備稿不符，請核對並自行選擇"
+
+
+def prefill_side(snapshot: sync.Snapshot, imaged: str) -> tuple[str, str]:
+    """(side to offer the physician or "", why not).
+
+    `imaged` is what PACS holds for exactly this examination, "" when unknown. "Nobody ticked a
+    mastectomy" alone never means both breasts were imaged. One removed breast is a checked fact and
+    leaves the other one, unless the images say otherwise.
+    """
+    side = imaged_side(snapshot)
+    if side and imaged and imaged != side:
+        return "", SIDE_CONFLICT
+    if not side or (side == "B" and not imaged):
+        return "", SIDE_UNPROVEN
+    return side, ""
+
+
+def lookup(pid, accession, exam, image="", *, screen=False):
     """`accession` is the RIS screen's. `image` is the PACS form the same RIS row gave, if any.
+    `screen` says that RIS itself shows `accession` as this order's own.
 
     Drafts are always kept under the RIS screen's accession. A result without a draft may be older
     or from a batch whose export had the PACS form, so that one is read too, but only for that pair.
@@ -119,16 +139,18 @@ def lookup(pid, accession, exam, image=""):
         alias = sync.Case.identify(pid, image, exam) if image and image != accession else None
     except ValueError:
         return Lookup("檢查資料不完整，請人工核對舊片")
-    found = _lookup(store, case, alias)
+    found = _lookup(store, case, alias, screen)
     return found if found.case_key in ("", asked.key) else replace(found, asked_key=asked.key)
 
 
-def _lookup(store, case, alias):
+def _lookup(store, case, alias, screen):
     try:
         folder = sync.configured_folder()
         if not folder:
             return Lookup("未設定舊片同步資料夾，請人工核對", case_key=case.key)
         known = store.listing(folder)
+        if screen and case.key in known.links:
+            return Lookup(store.LINK_CLASH, case_key=case.key)
         case = store.resolve(folder, case, known)
         published = store.read_draft(folder, case, known=known)
         if published is not None:
@@ -140,6 +162,10 @@ def _lookup(store, case, alias):
                 if snapshot.result and snapshot.result != other.result:
                     return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key)
                 snapshot = snapshot if snapshot.result else other
+        unlinked = alias is not None and alias.key not in known.links
+        apart = sync.read(folder, alias).result if published is not None and unlinked else None
+        proof = case if case.key in known.sides or not alias else alias
+        imaged = store.imaged_side(folder, proof, known)
     except (ValueError, OSError):
         return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key)
     result = snapshot.result
@@ -152,11 +178,16 @@ def _lookup(store, case, alias):
             message += "（舊片查詢失敗，請人工核對）"
         if known.priors.get(case.key, 0) > snapshot.revision:
             message += "；舊片資料另有未備稿的新版本，請人工核對"
+        if apart and apart != result:  # drafted before RIS showed that the two belong together
+            message += "；PACS 單號另有一份不同的舊片資料，請人工核對"
     elif result.state == "failed":
         message = "已有舊片紀錄（舊片查詢失敗，請人工核對，助理尚未完成備稿）"
     else:
         message = "已有舊片（助理尚未完成備稿），已帶入舊片資料，請人工核對"
-    return Lookup(message, block, reference_text(result, notes), imaged_side(snapshot), result.mastectomy,
+    side, unclear = prefill_side(snapshot, imaged)
+    if unclear:
+        message += "；" + unclear
+    return Lookup(message, block, reference_text(result, notes), side, result.mastectomy,
                   case.key, published.draft.revision if published else 0, snapshot.revision,
                   result.state, comparison_rows(result), published is not None)
 

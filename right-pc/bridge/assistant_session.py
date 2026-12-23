@@ -27,12 +27,13 @@ from . import handoff_status
 from . import handoff_store as store
 from . import prior_review as review
 from . import prior_sync as sync
-from .prior_comparison import comparison_block
-from .prior_images import Images
-from .ris_follow import Reading, Target, match, same
+from .prior_comparison import comparison_block, imaged_side
+from .prior_review import counted_side
+from .ris_follow import Reading, Target, match, unproven
 
 UNQUERIED = "尚未查詢"
 STAGING = "RIS 暫存進行中，請稍候，勿操作 RIS。"
+RELOADED = "本機 PACS 查詢結果已更新，請重新核對舊片資料及側別後再操作。"
 CHANGED = "確認期間個案或備稿已改變，未執行，請重新核對。"
 LOCAL_LIMIT = 256 * 1024
 
@@ -53,6 +54,8 @@ class Work:
     dirty: bool = False
     nas_error: str = ""
     imaged: str = ""                        # side counted in this examination's own images
+    origin: tuple | None = None             # evidence of the local PACS record it was opened from
+    alias_base: sync.Snapshot | None = None  # result read under the PACS accession
 
     @property
     def case(self) -> sync.Case:
@@ -71,17 +74,6 @@ class Work:
                 for p in sorted(self.record.priors, key=lambda p: p.taken, reverse=True)]
 
 
-def counted_side(record: review.Record) -> str:
-    """B, R or L from the PACS image counts of exactly this examination, or "" without proof."""
-    images = record.images
-    if (not isinstance(images, Images) or not record.study_key or not images.day or images.unknown
-            or not record.matches(images)):
-        return ""
-    if images.both or (images.right and images.left):
-        return "B"
-    return "R" if images.right else "L" if images.left else ""
-
-
 def _work_path(folder: Path, case: sync.Case) -> Path:
     return folder / f"work-{case.key}.json"
 
@@ -92,7 +84,8 @@ def save_work(work: Work, folder: Path | None = None) -> None:
     target = {"pid": work.target.pid, "acc": work.target.acc, "exam": work.target.exam}
     doc = {"target": target, "record": asdict(work.record), "unqueried": work.unqueried,
            "reference": asdict(work.reference), "draft_base": work.draft_base,
-           "prior_base": work.snapshot.revision if work.snapshot else 0, "source": work.source}
+           "prior_base": work.snapshot.revision if work.snapshot else 0, "source": work.source,
+           "batch": work.origin[3] if work.origin else ""}
     data = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8")
     if len(data) > LOCAL_LIMIT:
         raise ValueError("此筆資料超過本機儲存上限。")
@@ -156,9 +149,9 @@ class AssistantSession:
             return
         target = reading.target
         if self.work and self.work.target == target:
-            if target.image:
-                self.work.target = target
             self.pending = None
+            if target.image and not self.work.target.image:
+                self._paired(target)
             return
         if self.work and self.work.dirty:
             self.pending = target
@@ -167,34 +160,74 @@ class AssistantSession:
             return
         self.open(target)
 
+    def _paired(self, target: Target) -> None:
+        """RIS now also gives the open order's PACS accession: look again at what is stored under it."""
+        work = self.work
+        if not work.dirty:
+            self.open(target)
+            return
+        work.target = target
+        changed, note, folder = self._refresh_origin(), "", self.shared()
+        try:
+            if folder and work.snapshot is not None:
+                _known, work.alias_base, note = self._published_result(folder, target, work.snapshot)
+        except (OSError, ValueError):
+            note = "PACS 單號下的舊片資料無法讀取，請確認連線。"
+        self.message = "RIS 已提供 PACS 單號對照，修改仍保留。" + (RELOADED if changed or note else "") + note
+
+    def _local(self, target: Target) -> tuple[review.Record | None, str, str, str]:
+        """(the one local PACS record of this order, its counted side, why it stops, a hint)."""
+        records = self.records()
+        record, reason = match(records, target)
+        if record is None:
+            hint = ("本機另有 PACS 單號的查詢結果，但 RIS 未提供對照，未採用，請人工核對。"
+                    if not reason and unproven(records, target) else "")
+            return None, "", reason, hint
+        return record, counted_side(record, review.image_conflicts(records)), "", ""
+
+    def _refresh_origin(self) -> bool:
+        """Whether the local PACS record changed since the case was opened. Takes over the new one."""
+        work = self.work
+        record, imaged, _reason, _hint = self._local(work.target)
+        origin = record.evidence if record is not None else None
+        changed = (origin, imaged) != (work.origin, work.imaged)
+        work.origin, work.imaged = origin, imaged
+        return changed
+
     def open(self, target: Target) -> None:
         self.pending = None
         self.published = None
         self.ris_state, self.can_retry = ("", ""), False
-        record, reason = match(self.records(), target)
+        record, imaged, reason, hint = self._local(target)
         if reason:
             self.work = None
             self.message = reason
             return
+        origin = record.evidence if record is not None else None
         # The RIS export may give the order's PACS accession. From here on it has the RIS one.
-        imaged = counted_side(record) if record is not None else ""
         if record is not None and record.acc != target.acc:
             record = replace(record, acc=target.acc)
-        snapshot, draft, nas_error, note = None, None, "", ""
+        snapshot, alias_base, draft, nas_error, note = None, None, None, "", ""
         known = None  # the published prior result to start from
         folder = self.shared()
         if folder:
             try:
+                if target.case.key in store.listing(folder).links:
+                    self.work = None
+                    self.message = store.LINK_CLASH
+                    return
                 snapshot = sync.read(folder, target.case)
                 known = snapshot if snapshot.result else None
                 draft = store.read_draft(folder, target.case)
-                known, note = self._published_result(folder, target, snapshot)
+                known, alias_base, note = self._published_result(folder, target, snapshot)
+                if draft is not None and snapshot.revision > draft.prior.revision:
+                    note += "舊片資料另有新版，請核對並重新完成備稿。"
             except (OSError, ValueError) as exc:
                 nas_error = "共用資料夾無法讀取，完成前請確認連線。" if isinstance(exc, OSError) else str(exc)
         else:
             nas_error = "未設定共用資料夾。"
         if record is not None:
-            work = Work(target, record.for_review(known), False, snapshot=snapshot, imaged=imaged)
+            work = Work(target, record.for_review(known), False, snapshot=snapshot, imaged=imaged, origin=origin)
         elif known:
             blank = review.Record(target.pid, target.acc, target.exam, "first")
             work = Work(target, blank.for_review(known), False, snapshot=snapshot, source="manual")
@@ -205,30 +238,38 @@ class AssistantSession:
             work.reference = draft.draft.reference
             work.draft_base = draft.draft.revision
             self.published = draft
-        work.nas_error = nas_error
+        work.nas_error, work.alias_base = nas_error, alias_base
         saved = load_work(target, self.local)
         if saved:
             work.record, work.unqueried = saved["record"], saved["unqueried"]
             work.reference, work.source = saved["reference"], saved["source"]
+            if saved.get("batch", "") != (origin[3] if origin else "") and "batch" in saved:
+                hint += RELOADED
         self.work = work
         self.refresh_ris_state()
         if work.unqueried:
             self.message = f"{UNQUERIED}：本機沒有這張檢單的舊片查詢，請人工核對後填寫（可完成無舊片）。"
         else:
             self.message = "已載入本機儲存的修改。" if saved else "已選取 RIS 目前檢單。"
-        self.message += note + nas_error
+        self.message += hint + note + nas_error
 
     @staticmethod
     def _published_result(folder: Path, target: Target, snapshot: sync.Snapshot):
-        """(snapshot to start from or None, note): a result may still sit under the PACS accession."""
-        other = sync.read(folder, target.alias) if target.alias else None
-        if other is None or other.result is None:
-            return (snapshot if snapshot.result else None), ""
-        if snapshot.result is None:
-            return replace(other, case=target.case), "舊片資料原以 PACS 單號發布，完成備稿後改用 RIS 檢單號。"
-        if other.result != snapshot.result and store.resolve(folder, target.alias) == target.alias:
-            return snapshot, "PACS 單號另有一份不同的舊片資料，請核對。"
-        return snapshot, ""
+        """(snapshot to start from or None, the one under the PACS accession or None, note).
+
+        A result may still sit under the PACS accession. Once the two are linked, that is history.
+        """
+        own = snapshot if snapshot.result else None
+        if target.alias is None or store.resolve(folder, target.alias) != target.alias:
+            return own, None, ""
+        other = sync.read(folder, target.alias)
+        if other.result is None:
+            return own, other, ""
+        if own is None:
+            return replace(other, case=target.case), other, "舊片資料原以 PACS 單號發布，完成備稿後改用 RIS 檢單號。"
+        if other.result != own.result:
+            return own, other, "PACS 單號另有一份不同的舊片資料，請核對。"
+        return own, other, ""
 
     # ---------------------------------------------------------------- edits
 
@@ -326,20 +367,28 @@ class AssistantSession:
         if reason:
             raise ValueError(reason)
         work, folder = self.work, self.shared()
+        if self._refresh_origin():
+            if not work.dirty:
+                self.open(work.target)
+            self.message = RELOADED
+            raise sync.Conflict(RELOADED)
         prepared = pipeline.prepare(work.target, work.result(), work.reference, work.source)
         base = work.snapshot if work.snapshot is not None else sync.Snapshot(work.case)
         try:
             published = pipeline.publish(folder, prepared, prior_base=base, draft_base=work.draft_base,
-                                         assistant=assistant)
+                                         assistant=assistant, alias_base=work.alias_base,
+                                         imaged=work.imaged if work.origin is not None else None)
         except sync.Conflict:
             # Reload the newest versions, keep the edits, and require a fresh check.
+            note = ""
             try:
                 work.snapshot = sync.read(folder, work.case)
+                _known, work.alias_base, note = self._published_result(folder, work.target, work.snapshot)
                 newest = store.read_draft(folder, work.case)
                 work.draft_base = newest.draft.revision if newest else 0
             except (OSError, ValueError):
                 pass
-            self.message = "版本衝突：其他電腦已更新這筆，已重新載入最新版本，請重新核對後再按完成。"
+            self.message = "版本衝突：其他電腦已更新這筆，已重新載入最新版本，請重新核對後再按完成。" + note
             raise
         self.published = published
         work.snapshot, work.draft_base, work.dirty = published.prior, published.draft.revision, False
@@ -357,14 +406,19 @@ class AssistantSession:
         elif saved:
             note = (f"RIS 已暫存第 {saved[-1].draft_revision} 版，本次為第 {published.draft.revision} 版："
                     "只更新共用資料並標示差異，不自動再寫 RIS，請人工處理。")
+        if work.imaged and work.imaged != imaged_side(published.prior):
+            note = "本次影像側別與備稿不符，請核對全乳切除欄；醫師端不會預填側別。" + note
         self.message = f"已完成備稿第 {published.draft.revision} 版。" + note
         self.refresh_ris_state()
         return published
 
     def _mark_local_published(self, work: Work) -> None:
+        """Only the very record that was checked, never a newer batch nobody has looked at."""
+        if work.origin is None:
+            return
         try:
             for record in review.load_all(self.review_folder):
-                if same(work.target, record.pid, record.acc, record.exam) and record.status != "published":
+                if record.evidence == work.origin and record.status != "published":
                     review.save(replace(record, status="published",
                                         published=datetime.now().isoformat(timespec="microseconds")),
                                 self.review_folder)
@@ -388,6 +442,8 @@ class AssistantSession:
         try:
             case = handoff_status.case_state(folder, self.published.case)
             self.ris_state = case.state, case.note
+            if case.draft_revision > self.published.draft.revision:
+                self.ris_state = handoff_status.CHECK, f"共用備稿已更新為第 {case.draft_revision} 版，請重新開啟這張檢單"
             self.can_retry = bool(pipeline.blocked(folder, self.published)
                                   and not pipeline.blocked(folder, self.published, retry=True)
                                   and self.matches_published())
@@ -428,9 +484,13 @@ class AssistantSession:
             return pipeline.Outcome("refused", "請先完成備稿，且沒有未完成的修改或切換。")
         if not self.matches_published():
             return pipeline.Outcome("refused", "畫面內容與已發布的備稿不同，請核對後重新完成備稿。")
-        folder, published, target, imaged = self.shared(), self.published, self.work.target, self.work.imaged
+        folder = self.shared()
         if not folder:
             return pipeline.Outcome("refused", "未設定共用資料夾。")
+        if self._refresh_origin():  # another batch ran while this case was open
+            self.open(self.work.target)
+            return pipeline.Outcome("refused", RELOADED)
+        published, target, imaged = self.published, self.work.target, self.work.imaged
         self.staging = True
 
         def job() -> pipeline.Outcome:

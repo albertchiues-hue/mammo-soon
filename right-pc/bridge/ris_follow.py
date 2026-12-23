@@ -8,8 +8,9 @@ exam day, exactly (leading zeros and letter case kept). Anything that cannot be
 confirmed uniquely stops.
 
 The RIS screen shows the order accession; the worklist row may give its PACS
-image form (screen accession + "001"). The RIS export may use either. Both are
-accepted only as that exact pair.
+image form (screen accession + "001"). The RIS export may use either. A stored
+case under the PACS form belongs to this order only when the row on screen gave
+that very accession; the suffix alone proves nothing.
 """
 from __future__ import annotations
 
@@ -41,12 +42,9 @@ class Target:
         """The same order under its PACS accession, only when RIS itself showed the pair."""
         return sync.Case.identify(self.pid, self.image, self.exam) if self.image else None
 
-    def family(self) -> tuple[str, str]:
-        return self.acc, self.acc + PACS_SUFFIX
-
     def names(self, acc: str) -> bool:
-        """True when `acc` is exactly this order's screen or PACS accession."""
-        return acc in self.family()
+        """True when `acc` is this order's screen accession, or the PACS one this row really gave."""
+        return bool(acc) and acc in (self.acc, self.image)
 
 
 @dataclass(frozen=True)
@@ -86,10 +84,11 @@ def verify(resp: dict) -> Reading:
     # one, must name this order exactly.
     row_accs = [str(resp.get("accessionNo") or "")]
     row_accs += [str(resp[k]) for k in ("rawAccessNo", "rowAccessNo", "imageAccessNo") if str(resp.get(k) or "")]
-    if not all(row_accs) or not all(target.names(a) for a in row_accs):
+    pacs = target.acc + PACS_SUFFIX
+    if not all(a in (target.acc, pacs) for a in row_accs):
         return Reading(False, error="ACC_MISMATCH", message="RIS 畫面與檢單的檢單號無法唯一對應，已停止。")
-    if target.acc + PACS_SUFFIX in row_accs:
-        target = replace(target, image=target.acc + PACS_SUFFIX)
+    if pacs in row_accs:
+        target = replace(target, image=pacs)
     try:
         target.case, target.alias
     except ValueError:
@@ -98,7 +97,7 @@ def verify(resp: dict) -> Reading:
 
 
 def same(target: Target, pid: str, acc: str, exam: str) -> bool:
-    """Exact comparison with a stored case (RIS export), screen or PACS accession form."""
+    """Exact comparison with a stored case (RIS export): the screen's accession, or its proven PACS form."""
     return target.pid == pid and target.names(acc) and target.exam == exam
 
 
@@ -108,6 +107,17 @@ def match(records, target: Target):
     if len(hits) > 1:
         return None, "本機有多筆相同檢查，無法唯一確認，已停止。"
     return (hits[0] if hits else None), ""
+
+
+def unproven(records, target: Target) -> bool:
+    """A local record carries this accession plus the PACS suffix, but RIS never paired the two."""
+    return not target.image and any(
+        (r.pid, r.acc, r.exam) == (target.pid, target.acc + PACS_SUFFIX, target.exam) for r in records)
+
+
+def _identical(a: Reading | None, b: Reading | None) -> bool:
+    """Equal, including the PACS accession that Target leaves out of its own comparison."""
+    return a == b and (a is None or a.target is None or a.target.image == b.target.image)
 
 
 class Follower:
@@ -154,9 +164,9 @@ class Follower:
         if seq != self.seq:
             return
         previous, self.last = self.last, reading
-        if reading != previous:
+        if not _identical(reading, previous):
             return  # needs a second identical reading
-        if reading != self.stable:
+        if not _identical(reading, self.stable):
             self.stable = reading
             self.deliver(reading)
 

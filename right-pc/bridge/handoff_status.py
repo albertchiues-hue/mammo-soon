@@ -22,6 +22,7 @@ A terminal state is never rolled back: a newer draft after completion shows
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import handoff_store as store
@@ -70,12 +71,33 @@ class CaseState:
         return BUCKET_OF[self.state]
 
 
+# Far longer than one temp-save can take (ris_staging.STAGE_TIMEOUT).
+STAGING_LIMIT = timedelta(minutes=10)
+
+
+def open_operations(receipts: list[store.Receipt]) -> list[store.Receipt]:
+    """The newest receipt of every temp-save without a final result, oldest first.
+
+    A person who checked the original order in RIS settles the unclear results before that check.
+    A write that is still under way is not settled by anything but its own operation.
+    """
+    finals = {r.op: r for r in receipts}
+    checked = max((r.revision for r in receipts if r.state == "saved" and r.source == "manual"), default=0)
+    return sorted((r for r in finals.values() if r.state == "staging" or (
+        r.state == "unknown" and r.revision > checked)), key=lambda r: r.revision)
+
+
+def running(receipts: list[store.Receipt], now: datetime | None = None) -> bool:
+    """Whether a temp-save may be writing right now. An older one lost its receipt."""
+    now = now or datetime.now()
+    return any(r.state == "staging" and now - datetime.fromisoformat(r.at) < STAGING_LIMIT
+               for r in open_operations(receipts))
+
+
 def unsettled(receipts: list[store.Receipt]) -> str:
     """A temp-save nobody has settled yet: its own operation has no final result."""
-    last = receipts[-1] if receipts else None
-    if last is None or last.state not in ("staging", "unknown"):
-        return ""
-    return f"第 {last.draft_revision} 版 RIS 暫存結果待確認，請回查原單"
+    pending = open_operations(receipts)
+    return f"第 {pending[-1].draft_revision} 版 RIS 暫存結果待確認，請回查原單" if pending else ""
 
 
 def _physician(draft: int, progress: store.Progress) -> tuple[str, str, str]:
@@ -102,20 +124,22 @@ def classify(*, has_prior: bool, draft: int, receipts: list[store.Receipt],
         return (PRIOR_ONLY if has_prior else PENDING), "", ""
     if any(r.draft_revision > draft for r in receipts):
         return CHECK, "RIS 回執與備稿版本不同步，請核對", ""
-    mine = [r for r in receipts if r.draft_revision == draft]
+    pending = open_operations(receipts)
+    if pending:  # before anything recorded by another operation
+        last = pending[-1]
+        why = f"（{store.reason_text(last.reason)}）" if last.reason else ""
+        if last.draft_revision == draft:
+            return UNKNOWN, "請回查原單，勿自動重試" + why, ""
+        return UNKNOWN, f"第 {last.draft_revision} 版暫存結果待確認，請回查原單，勿自動重試", ""
+    mine = [r for r in {r.op: r for r in receipts}.values() if r.draft_revision == draft]
     older_saved = [r for r in receipts if r.draft_revision < draft and r.state == "saved"]
     note = (f"RIS 暫存為第 {older_saved[-1].draft_revision} 版，備稿已更新，請人工處理"
             if older_saved and not mine else "")
     if mine:
-        last = mine[-1].state
-        why = f"（{store.reason_text(mine[-1].reason)}）" if mine[-1].reason else ""
-        if last == "saved":
+        if any(r.state == "saved" for r in mine):
             return SAVED, "", ""
-        if last == "failed":
-            return FAILED, "確知未執行，核對後可單獨重試" + why, ""
-        return UNKNOWN, "請回查原單，勿自動重試" + why, ""
-    if receipts and receipts[-1].state in ("staging", "unknown"):
-        return UNKNOWN, f"第 {receipts[-1].draft_revision} 版暫存結果待確認，請回查原單，勿自動重試", ""
+        why = f"（{store.reason_text(mine[-1].reason)}）" if mine[-1].reason else ""
+        return FAILED, "確知未執行，核對後可單獨重試" + why, ""
     if older_saved:
         return SAVED, note, ""
     if receipts and receipts[-1].state == "failed":
@@ -129,12 +153,15 @@ def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,
     seq, batch = (entry.seq, entry.batch) if entry else (0, 0)
     try:
         draft = known.revision("draft", case.key)
-        if draft:
-            store.read_draft(folder, case, draft)  # verify, never trust a name alone
+        corrected = False
+        if draft:  # verify, never trust a name alone
+            corrected = known.priors.get(case.key, 0) > store.read_draft(folder, case, draft).prior.revision
         progress = store.latest(folder, "read", case, known)
         state, note, terminal = classify(
             has_prior=case.key in known.priors, draft=draft,
             receipts=store.receipts(folder, case, known), progress=progress, auto_stage=auto_stage)
+        if corrected:
+            note = "；".join(filter(None, ["舊片資料另有新版，請核對並重新完成備稿", note]))
     except (OSError, ValueError):
         return CaseState(case.key, case.exam, seq, batch, CHECK, 0, "協作檔無法讀取，請核對")
     return CaseState(case.key, case.exam, seq, batch, state, draft, note, terminal)

@@ -16,10 +16,12 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import handoff_store as store
 from . import prior_sync as sync
 from .prior_images import Images
 
@@ -132,6 +134,28 @@ class Record:
     def matches(self, images) -> bool:
         return (self.study_key == images.key and
                 (not images.day or self.exam.replace("-", "") == images.day))
+
+
+    @property
+    def evidence(self) -> tuple:
+        """What identifies one PACS query of one examination. A new batch gives another value."""
+        return self.pid, self.acc, self.exam, self.created, self.study_key, self.images
+
+
+def image_conflicts(records) -> set[str]:
+    """Study Keys that several records claim. Their image counts belong to nobody for certain."""
+    return {key for key, n in Counter(r.study_key for r in records).items() if key and n > 1}
+
+
+def counted_side(record: Record, conflicts=frozenset()) -> str:
+    """B, R or L from the PACS image counts of exactly this examination, or "" without proof."""
+    images = record.images
+    if (not isinstance(images, Images) or not record.study_key or record.study_key in conflicts
+            or not images.day or images.unknown or not record.matches(images)):
+        return ""
+    if images.both or (images.right and images.left):
+        return "B"
+    return "R" if images.right else "L" if images.left else ""
 
 
 def _path(folder: Path, record: Record) -> Path:
@@ -249,6 +273,38 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
     return counts
 
 
+def scan(shared: Path, records) -> tuple[dict[str, sync.Snapshot], set[str]]:
+    """({record key: its newest shared result}, record keys that cannot be read), one listing.
+
+    A record under a PACS accession that is linked to a RIS order shows that order's result: it is
+    the one everybody uses from then on.
+    """
+    known = store.listing(shared)
+    targets, errors = {}, set()
+    for record in records:
+        try:
+            targets[record.case.key] = store.resolve(shared, record.case, known)
+        except (OSError, ValueError):
+            errors.add(record.case.key)
+    found, bad = sync.scan(shared, list(set(targets.values())))
+    snapshots = {}
+    for key, case in targets.items():
+        if case.key in bad:
+            errors.add(key)
+        elif case.key in found:
+            snapshots[key] = replace(found[case.key], case=sync.Case(key, case.exam))
+    return snapshots, errors
+
+
+def draft_outdated(shared: Path, record: Record) -> bool:
+    """Whether the case's published draft still names an older prior result than the newest one."""
+    known = store.listing(shared)
+    case = store.resolve(shared, record.case, known)
+    revision = known.revision("draft", case.key)
+    return bool(revision) and store.read_record(
+        shared, "draft", case, revision).prior_revision < known.priors.get(case.key, 0)
+
+
 def publish(record: Record, shared: Path, overwrite: bool = False,
             folder: Path | None = None, *, assistant: str = "",
             expected: sync.Snapshot | None = None) -> sync.Snapshot:
@@ -257,19 +313,25 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
     Only the status changes locally: the stored record keeps the automatic
     result, whatever was edited in `record` before publishing.
 
-    A replacement must use the exact snapshot shown to the reviewer.
+    A replacement must use the exact snapshot shown to the reviewer. Once the PACS accession is
+    linked to a RIS order, the result goes to that order: a correction may not get lost under a
+    name nobody reads any more. Snapshots given and returned always carry the record's own case.
     """
     path = _path(folder or store_dir(), record)
     stored = _load(path)
     if stored is None or stored.created != record.created or stored.case != record.case:
         raise sync.Conflict("本機紀錄已更新，請重新整理並核對。")
     result = record.result()
-    base = expected or sync.read(shared, record.case)
+    case = store.resolve(shared, record.case)
+    base = expected or replace(sync.read(shared, case), case=record.case)
     if base.case != record.case:
         raise sync.Conflict("核對的個案已改變，請重新載入。")
     if base.result is not None and not overwrite:
         raise Exists(base)
-    snapshot = sync.publish(shared, base, result, assistant=assistant)
+    # What the images show goes first: the physician may not see a result with outdated evidence.
+    store.record_side(shared, case, counted_side(stored, image_conflicts(load_all(folder))))
+    snapshot = sync.publish(shared, replace(base, case=case), result, assistant=assistant)
+    snapshot = replace(snapshot, case=record.case)
     if _load(path) != stored:
         raise sync.Conflict("共用資料已發布。本機紀錄有更新，請重新整理。")
     done = replace(stored, status="published", published=_now())

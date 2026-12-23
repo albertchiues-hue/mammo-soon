@@ -432,8 +432,7 @@ class ReviewWindow:
             return
         review.purge()
         self.records = review.load_all()
-        self.image_conflicts = {key for key, n in Counter(r.study_key for r in self.records).items()
-                                if key and n > 1}
+        self.image_conflicts = review.image_conflicts(self.records)
         self.counts.set("")
         self.folder = self.shared_folder()
         self.snapshots, self.errors = {}, set()
@@ -443,7 +442,7 @@ class ReviewWindow:
             self.status.set(NO_FOLDER)
             return
         folder = self.folder
-        cases = [r.case for r in self.records]
+        records = list(self.records)
         self.status.set("正在核對 NAS 完成紀錄…")
 
         def loaded(data):
@@ -453,7 +452,7 @@ class ReviewWindow:
             self.status.set("請核對資料，按 Enter 儲存並前往下一筆。" if not self.errors else
                             "部分 NAS 紀錄無法核對，橘色異常列無法發布，請確認後重新整理。")
 
-        self.busy.run(lambda: sync.scan(folder, cases), loaded, self.status.set,
+        self.busy.run(lambda: review.scan(folder, records), loaded, self.status.set,
                       failure="無法連線 NAS，請重新整理。")
 
     def row(self, i):
@@ -790,12 +789,20 @@ class ReviewWindow:
         following = order[position+1:] + order[:position]
         self.status.set("正在發布至 NAS…")
 
-        def done(snapshot):
+        def job():
+            snapshot = review.publish(rec, folder, overwrite=True, assistant=name, expected=base)
+            try:
+                return snapshot, review.draft_outdated(folder, rec)
+            except (OSError, ValueError):
+                return snapshot, False  # published all the same; the board reports damaged files
+
+        def done(value):
+            snapshot, redraft = value
             self.snapshots[snapshot.case.key] = snapshot
             self.redraw(after=following)
             self.cases.focus_set()
             self.status.set(f"{rec.pid} 已發布第 {snapshot.revision} 版。" +
+                            ("這筆已有助理備稿，請在助理備稿視窗核對並重新完成。" if redraft else "") +
                             ("已選下一筆。" if self.current else "目前清單沒有其他可處理的個案。"))
 
-        self.busy.run(lambda: review.publish(rec, folder, overwrite=True, assistant=name, expected=base),
-                      done, self.status.set, failure="發布失敗。請確認 NAS 連線與權限，重新整理核對。")
+        self.busy.run(job, done, self.status.set, failure="發布失敗。請確認 NAS 連線與權限，重新整理核對。")

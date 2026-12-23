@@ -345,6 +345,8 @@ class AssistantHandoffWindow(QDialog):
         if not text:
             self.status_label.setText("尚未完成備稿，無比較段可複製。")
             return
+        self.session.refresh_ris_state()  # another computer may have written meanwhile
+        self.refresh_view()
         try:
             self._clipboard_writer(text)
         except Exception:
@@ -357,6 +359,7 @@ class AssistantHandoffWindow(QDialog):
     def _mark_manual_saved(self) -> None:
         if self.session.published is None or self.session.work is None:
             return
+        self.session.refresh_ris_state()
         about = self.session.token()
         if self.session.ris_state[0] != status.READY_MANUAL and not self._confirm(
                 "標記 RIS 已人工暫存", "是否已回查 RIS 原單，確認內容正確且已暫存？"):

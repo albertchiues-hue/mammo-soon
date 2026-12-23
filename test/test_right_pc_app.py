@@ -591,7 +591,7 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from PySide6.QtTest import QTest
     from app.main import RightPcController
-    from bridge import prior_sync as sync, prior_comparison as prior
+    from bridge import handoff_store as store, prior_sync as sync, prior_comparison as prior
 
     app = _get_qapp()
     monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
@@ -601,6 +601,7 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
         sync.Prior("2025-03-10", "internal", "reported", "4A"),
     ), surgery=("L",), masses=("RUO",))
     sync.publish(tmp_path, sync.Snapshot(case), data, assistant=sync.ASSISTANTS[0])
+    store.record_side(tmp_path, case, "B")  # what PACS showed for this examination
     assert not prior.lookup("12345", "MG-000001", case.exam).block
     assert not prior.lookup("0012345", "MG-000001", "2026-12-15").block
     assert prior.comparison_block(sync.Result("none")) == "> Comparison with previous study: No 無法取得舊片"
@@ -687,6 +688,7 @@ def test_physician_submission_asks_while_the_assistant_may_be_staging(tmp_path, 
     case = sync.Case.identify("0012345", "MG-000001", "2026-12-16")
     pub = store.publish_draft(shared, case, prior_base=sync.Snapshot(case), draft_base=0, result=sync.Result("first"),
                               reference=store.Reference(), assistant=sync.ASSISTANTS[0])
+    store.record_side(shared, case, "B")
     op = store.new_op()
     store.add_receipt(shared, case, 1, "staging", op, base=0)
     # The RIS row gives the PACS accession; the draft is under the one on the RIS screen.
@@ -761,13 +763,16 @@ def test_odt_order_rules(name, eligible):
     ((), "B", "bilateral breasts"), (("L","R"), "", ""),
 ])
 def test_assistant_mastectomy_all_reports(tmp_path, monkeypatch, removed, expected, word):
-    from bridge import prior_sync as sync, prior_comparison as prior
+    from bridge import handoff_store as store, prior_sync as sync, prior_comparison as prior
     from app.ui_benign import ScreeningDialog
     app = _get_qapp()
     monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
     ids = ("0012345", "MG-000001", "2026-12-16")
     sync.publish(tmp_path, sync.Snapshot(sync.Case.identify(*ids)),
                  sync.Result("first", surgery=("R",), mastectomy=removed), assistant=sync.ASSISTANTS[0])
+    if expected == "B":  # no ticked mastectomy alone never means both breasts were imaged
+        assert prior.lookup(*ids).imaged_side == "" and prior.SIDE_UNPROVEN in prior.lookup(*ids).message
+        store.record_side(tmp_path, sync.Case.identify(*ids), "B")
     result = prior.lookup(*ids)
     dlg = ScreeningDialog("light", "Test", lambda _: True)
     dlg.apply_prior(result)

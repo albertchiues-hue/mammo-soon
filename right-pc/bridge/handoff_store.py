@@ -14,6 +14,11 @@ strict schema 1-4 encoding). Next to them this module keeps:
                               do not know it still read the receipt.
 * ms-link-<key>.json          the case key of an order's PACS image accession, naming the
                               one of its RIS screen accession, which every record uses.
+* ms-side-<key>-<rev>.json    which breasts PACS holds images of for exactly this examination
+                              (B, R, L, or "" when that is unclear). Apart from the
+                              mastectomy history in the draft, which is not the same thing.
+* ms-text-<key>-<rev>.json    fingerprint of the text an automatic temp-save was about to
+                              write, next to its "staging" receipt.
 * ms-list-<day>-<rev>.json    the day's worklist index: batch, exam day, order
                               and the hashed case key for every confirmed order.
 
@@ -41,6 +46,7 @@ from . import prior_sync as sync
 RECORD = re.compile(r"ms-(draft|ris|read)-([0-9a-f]{64})-([0-9]{8})\.json")
 LIST = re.compile(r"ms-list-([0-9]{8})-([0-9]{8})\.json")
 LINK = re.compile(r"ms-link-([0-9a-f]{64})\.json")
+SIDE = re.compile(r"ms-side-([0-9a-f]{64})-([0-9]{8})\.json")
 LIMIT = 16384
 LIST_LIMIT = 1024 * 1024
 SCHEMA = 1
@@ -290,6 +296,7 @@ class Listing:
     latest: dict[str, dict[str, int]] = field(default_factory=lambda: {k: {} for k in KIND_TYPES})
     lists: dict[str, int] = field(default_factory=dict)  # YYYYMMDD -> newest revision
     links: set[str] = field(default_factory=set)         # case keys that name another one
+    sides: dict[str, int] = field(default_factory=dict)  # newest imaged-side record per case
 
     def revision(self, kind: str, key: str) -> int:
         return self.latest[kind].get(key, 0)
@@ -319,6 +326,11 @@ def listing(folder: Path) -> Listing:
             match = LINK.fullmatch(name)
             if match:
                 out.links.add(match.group(1))
+                continue
+            match = SIDE.fullmatch(name)
+            if match:
+                key, rev = match.group(1), int(match.group(2))
+                out.sides[key] = max(out.sides.get(key, 0), rev)
     return out
 
 
@@ -437,6 +449,42 @@ def receipts(folder: Path, case: sync.Case, known: Listing | None = None) -> lis
     return [_with_reason(folder, read_record(folder, "ris", case, rev)) for rev in range(1, newest + 1)]
 
 
+def text_mark(lines) -> str:
+    """"<number of lines>:<SHA-256>" of a text, blank lines and extra spaces aside."""
+    lines = [line for line in (" ".join(raw.split()) for raw in lines) if line]
+    return f"{len(lines)}:" + hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _text_doc(receipt: Receipt, mark: str) -> bytes:
+    return json.dumps({"schema": SCHEMA, "kind": "text", "case": asdict(receipt.case), "revision": receipt.revision,
+                       "op": receipt.op, "draft": receipt.draft_revision, "text": mark},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def record_text(folder: Path, intent: Receipt, text: str) -> None:
+    """Keep the fingerprint of the text the operation of `intent` is about to write. Never the text."""
+    sync._publish(_path(folder, "text", intent.case.key, intent.revision),
+                  _text_doc(intent, text_mark(text.splitlines())))
+
+
+def staged_texts(folder: Path, case: sync.Case) -> tuple[str, ...]:
+    """Fingerprints of every text a temp-save may have left in RIS. Known failures wrote nothing."""
+    every = receipts(folder, case)
+    finals = {r.op: r.state for r in every}
+    marks = []
+    for intent in every:
+        if intent.state != "staging" or finals[intent.op] == "failed":
+            continue
+        try:
+            data = _read_file(_path(folder, "text", case.key, intent.revision), LIMIT)
+            mark = json.loads(data)["text"]
+            if _text_doc(intent, mark) == data and mark not in marks:
+                marks.append(mark)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue  # from a build that did not keep it
+    return tuple(marks)
+
+
 def add_progress(folder: Path, case: sync.Case, draft_revision: int, state: str,
                  *, base: int, op: str | None = None) -> Progress:
     progress = Progress(case, base + 1, draft_revision, state, op or new_op(), _now())
@@ -448,6 +496,7 @@ def add_progress(folder: Path, case: sync.Case, draft_revision: int, state: str,
 
 
 BAD_LINK = "檢單對照檔損壞或與本次檢查不符，請人工核對。"
+LINK_CLASH = "RIS 目前檢單號已登記為另一張檢單的 PACS 單號，請人工核對，未自動對應。"
 
 
 def _link_doc(alias: str, case: sync.Case) -> bytes:
@@ -458,10 +507,15 @@ def _link_doc(alias: str, case: sync.Case) -> bytes:
 def link(folder: Path, alias: sync.Case, case: sync.Case) -> None:
     """Record that `alias`, the PACS image form, is the order `case`.
 
-    Only for a pair that was verified on one RIS row. A link is never changed.
+    Only for a pair that was verified on one RIS row. A link is never changed. An accession that
+    has a draft, receipts or physician progress of its own is an order in RIS, not a PACS form.
     """
     if alias.key == case.key or alias.exam != case.exam:
         raise ValueError("檢單對照無效。")
+    known = listing(folder)
+    refuse_alias(case, known)
+    if alias.key not in known.links and any(known.revision(kind, alias.key) for kind in KIND_TYPES):
+        raise ValueError("這張檢單的 PACS 單號另有自己的協作紀錄，請人工核對。")
     try:
         sync._publish(folder / f"ms-link-{alias.key}.json", _link_doc(alias.key, case))
     except FileExistsError:
@@ -479,6 +533,12 @@ def resolve(folder: Path, case: sync.Case, known: Listing | None = None) -> sync
     return target
 
 
+def refuse_alias(case: sync.Case, known: Listing) -> None:
+    """`case` comes from the RIS screen itself, so it may not also be another order's PACS form."""
+    if case.key in known.links:
+        raise ValueError(LINK_CLASH)
+
+
 def linked_key(folder: Path, key: str) -> str:
     return _read_link(folder, key).key
 
@@ -492,6 +552,47 @@ def _read_link(folder: Path, key: str) -> sync.Case:
         return target
     except (ValueError, TypeError, KeyError, RecursionError):
         raise ValueError(BAD_LINK) from None
+
+
+# ------------------------------------------------------------------ imaged side
+
+
+IMAGED = ("B", "R", "L", "")
+
+
+def _side_doc(case: sync.Case, revision: int, side: str) -> bytes:
+    return json.dumps({"schema": SCHEMA, "kind": "side", "case": asdict(case), "revision": revision, "side": side},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def imaged_side(folder: Path, case: sync.Case, known: Listing | None = None) -> str:
+    """B, R or L from PACS for exactly this examination. "" when nobody recorded it, or it is unusable."""
+    revision = (known or listing(folder)).sides.get(case.key, 0)
+    if not revision:
+        return ""
+    try:
+        data = _read_file(_path(folder, "side", case.key, revision), LIMIT)
+        side = json.loads(data)["side"]
+        return side if side in IMAGED and _side_doc(case, revision, side) == data else ""
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return ""
+
+
+def record_side(folder: Path, case: sync.Case, side: str, attempts: int = 3) -> None:
+    """Store what the images show, when it is not what is stored already. Raises when it cannot."""
+    if side not in IMAGED:
+        raise ValueError("攝影側別無效。")
+    for _ in range(attempts):
+        known = listing(folder)
+        if imaged_side(folder, case, known) == side:
+            return
+        revision = known.sides.get(case.key, 0) + 1
+        try:
+            sync._publish(_path(folder, "side", case.key, revision), _side_doc(case, revision, side))
+            return
+        except FileExistsError:
+            continue
+    raise Conflict("影像側別同時被更新，請重新整理並核對。")
 
 
 # ------------------------------------------------------------------ worklist index

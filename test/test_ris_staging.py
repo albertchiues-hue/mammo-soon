@@ -43,9 +43,10 @@ OTHER = ris_follow.Target("0099999", "Mg-0002", "2026-12-19")
 
 def local_record(target=TARGET, acc=None, images=(2, 2), **kw):
     """What the PACS batch leaves on the assistant's PC, with this examination's image counts."""
-    counts = Images("77", *images, day=target.exam.replace("-", "")) if images else None
+    key = "77" if target == TARGET else "78"
+    counts = Images(key, *images, day=target.exam.replace("-", "")) if images else None
     return review.Record(target.pid, acc or target.acc, target.exam, kw.pop("state", "none"),
-                         study_key="77", images=counts, **kw)
+                         study_key=key, images=counts, **kw)
 
 
 MARKERS = ("> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
@@ -917,7 +918,8 @@ def test_older_receipts_keep_their_exact_bytes(env):
     assert {k: after[k] for k in before} == before
     # M4, R12: every receipt stays readable for programs without reasons. The reason is next to it.
     assert sorted(after.keys() - before.keys()) == [
-        f"ms-ris-{key}-00000002.json", f"ms-ris-{key}-00000003.json", f"ms-why-{key}-00000003.json"]
+        f"ms-ris-{key}-00000002.json", f"ms-ris-{key}-00000003.json", f"ms-text-{key}-00000002.json",
+        f"ms-why-{key}-00000003.json"]
     for n in (2, 3):
         doc = json.loads(after[f"ms-ris-{key}-0000000{n}.json"])
         assert doc["schema"] == 1 and set(doc) == set(json.loads(old))
