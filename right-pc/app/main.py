@@ -446,7 +446,8 @@ class RightPcController:
                 order_name=demo.get("orderName", ""),
                 exam_date=demo.get("examDate", ""),
             )
-            self._benign_dialog.loader.load(demo["patientId"], demo["accessionNo"], demo.get("examDate", ""))
+            self._benign_dialog.loader.load(demo["patientId"], demo.get("orderAccession") or demo["accessionNo"],
+                                            demo.get("examDate", ""), demo.get("imageAccession", ""))
         self._benign_dialog.showNormal()
         self._benign_dialog.raise_()
         self._benign_dialog.activateWindow()
@@ -493,6 +494,9 @@ class RightPcController:
         if not is_radiologist_allowed(doctor) or not self.config.get("auto_ris_inject", True):
             self._QMessageBox.warning(dialog, APP_TITLE, "請確認醫師權限及 RIS 注入設定。尚未寫入。")
             return False
+        if not self.window._claim_ris(dialog.loader.expected, dialog.loader.exam, dialog):
+            return False
+
         def write(mode):
             self._poll_clipboard()
             if not dialog.isVisible() or self._route_structured(case):
@@ -517,6 +521,8 @@ class RightPcController:
             return False
         if getattr(dialog, "current_prior_case", None):
             dialog._handoff_recorder.mark(*dialog.current_prior_case, "sent")
+        elif dialog.loader.expected:  # claimed above, without a published draft
+            dialog._handoff_recorder.mark(dialog.loader.expected, dialog.loader.exam, 0, "sent")
         self.tray.showMessage(APP_TITLE, "已寫入 RIS，請確認後自行存檔。")
         return True
 

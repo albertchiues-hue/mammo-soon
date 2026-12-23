@@ -10,6 +10,10 @@ strict schema 1-4 encoding). Next to them this module keeps:
                               "ready" only once this file exists.
 * ms-ris-<key>-<rev>.json     RIS temp-save receipts for one draft revision.
 * ms-read-<key>-<rev>.json    physician progress (reading, sent, completed).
+* ms-why-<key>-<rev>.json     the reason code of that receipt, next to it. Programs that
+                              do not know it still read the receipt.
+* ms-link-<key>.json          the case key of an order's PACS image accession, naming the
+                              one of its RIS screen accession, which every record uses.
 * ms-list-<day>-<rev>.json    the day's worklist index: batch, exam day, order
                               and the hashed case key for every confirmed order.
 
@@ -28,7 +32,7 @@ import logging
 import os
 import re
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -36,6 +40,7 @@ from . import prior_sync as sync
 
 RECORD = re.compile(r"ms-(draft|ris|read)-([0-9a-f]{64})-([0-9]{8})\.json")
 LIST = re.compile(r"ms-list-([0-9]{8})-([0-9]{8})\.json")
+LINK = re.compile(r"ms-link-([0-9a-f]{64})\.json")
 LIMIT = 16384
 LIST_LIMIT = 1024 * 1024
 SCHEMA = 1
@@ -49,8 +54,9 @@ SOURCES = ("review", "manual")
 # crash or timeout can never be mistaken for "not yet written".
 RIS_STATES = {"staging": "結果待確認", "saved": "RIS 已暫存", "failed": "暫存失敗", "unknown": "結果待確認"}
 RIS_SOURCES = ("agent", "manual")
-# Why a write failed or stayed unclear: a fixed code, never free text. A receipt with a
-# reason is schema 2; every receipt without one keeps its exact schema 1 bytes.
+# Why a write failed or stayed unclear: a fixed code, never free text. It is written to its own
+# file, so that every receipt keeps the exact schema 1 bytes older programs insist on. Schema 2,
+# a receipt with the reason inside, is only read: builds before this one wrote it.
 RIS_REASON = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
 RIS_REASON_SCHEMA = 2
 RIS_REASON_TEXT = {
@@ -69,6 +75,9 @@ RIS_REASON_TEXT = {
     "BRIDGE_NOT_RUNNING": "RIS 未連線",
     "EDT_TIMEOUT": "RIS 忙碌中",
     "RIS_PROCESS_UNCERTAIN": "無法確認 RIS 外掛所屬程式",
+    "RIS_INSTANCE_CHANGED": "RIS 已重開或換到另一個視窗程式",
+    "BAD_REPORT": "備稿文字與醫囑名稱或範本不符",
+    "EDITOR_MISMATCH": "Exam 欄與院內驗證時不同",
     "ROW_MOVED": "暫存後 RIS 已跳到其他檢單",
     "TARGET_CHANGED": "寫入後 RIS 檢單已改變，未按暫存",
     "TEXT_CHANGED": "RIS 內容在過程中改變",
@@ -280,6 +289,7 @@ class Listing:
     priors: dict[str, int] = field(default_factory=dict)
     latest: dict[str, dict[str, int]] = field(default_factory=lambda: {k: {} for k in KIND_TYPES})
     lists: dict[str, int] = field(default_factory=dict)  # YYYYMMDD -> newest revision
+    links: set[str] = field(default_factory=set)         # case keys that name another one
 
     def revision(self, kind: str, key: str) -> int:
         return self.latest[kind].get(key, 0)
@@ -305,6 +315,10 @@ def listing(folder: Path) -> Listing:
             if match:
                 day, rev = match.group(1), int(match.group(2))
                 out.lists[day] = max(out.lists.get(day, 0), rev)
+                continue
+            match = LINK.fullmatch(name)
+            if match:
+                out.links.add(match.group(1))
     return out
 
 
@@ -386,17 +400,41 @@ def publish_draft(folder: Path, case: sync.Case, *, prior_base: sync.Snapshot, d
 # ------------------------------------------------------------------ receipts and progress
 
 
+def _why_doc(receipt: Receipt, reason: str) -> bytes:
+    return json.dumps({"schema": SCHEMA, "kind": "why", "key": receipt.case.key, "revision": receipt.revision,
+                       "op": receipt.op, "state": receipt.state, "reason": reason},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
 def add_receipt(folder: Path, case: sync.Case, draft_revision: int, state: str, op: str,
                 *, base: int, source: str = "agent", reason: str = "") -> Receipt:
     receipt = Receipt(case, base + 1, draft_revision, state, op, _now(), source, reason)
-    _append(folder, receipt)
+    plain = replace(receipt, reason="")
+    _append(folder, plain)
+    if reason:
+        try:  # only an explanation: the receipt above already counts
+            sync._publish(_path(folder, "why", case.key, receipt.revision), _why_doc(plain, reason))
+        except OSError:
+            logging.getLogger(__name__).warning("RIS receipt reason (ms-why) not stored", exc_info=True)
     return receipt
+
+
+def _with_reason(folder: Path, receipt: Receipt) -> Receipt:
+    """The receipt with the reason stored for exactly it. Without a usable one it stays as it is."""
+    if receipt.reason or receipt.state not in ("failed", "unknown"):
+        return receipt
+    try:
+        data = _read_file(_path(folder, "why", receipt.case.key, receipt.revision), LIMIT)
+        reason = json.loads(data)["reason"]
+        return replace(receipt, reason=reason) if _why_doc(receipt, reason) == data else receipt
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return receipt
 
 
 def receipts(folder: Path, case: sync.Case, known: Listing | None = None) -> list[Receipt]:
     """Every receipt, oldest first. The ledger that enforces one write per draft revision."""
     newest = (known or listing(folder)).revision("ris", case.key)
-    return [read_record(folder, "ris", case, rev) for rev in range(1, newest + 1)]
+    return [_with_reason(folder, read_record(folder, "ris", case, rev)) for rev in range(1, newest + 1)]
 
 
 def add_progress(folder: Path, case: sync.Case, draft_revision: int, state: str,
@@ -404,6 +442,56 @@ def add_progress(folder: Path, case: sync.Case, draft_revision: int, state: str,
     progress = Progress(case, base + 1, draft_revision, state, op or new_op(), _now())
     _append(folder, progress)
     return progress
+
+
+# ------------------------------------------------------------------ one order, two accessions
+
+
+BAD_LINK = "檢單對照檔損壞或與本次檢查不符，請人工核對。"
+
+
+def _link_doc(alias: str, case: sync.Case) -> bytes:
+    return json.dumps({"schema": SCHEMA, "kind": "link", "key": alias, "case": asdict(case)},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def link(folder: Path, alias: sync.Case, case: sync.Case) -> None:
+    """Record that `alias`, the PACS image form, is the order `case`.
+
+    Only for a pair that was verified on one RIS row. A link is never changed.
+    """
+    if alias.key == case.key or alias.exam != case.exam:
+        raise ValueError("檢單對照無效。")
+    try:
+        sync._publish(folder / f"ms-link-{alias.key}.json", _link_doc(alias.key, case))
+    except FileExistsError:
+        if resolve(folder, alias) != case:
+            raise ValueError("這張檢單的 PACS 單號已對應到其他檢單，請人工核對。") from None
+
+
+def resolve(folder: Path, case: sync.Case, known: Listing | None = None) -> sync.Case:
+    """The case that holds this order's records: itself unless a link names another one."""
+    if case.key not in (known or listing(folder)).links:
+        return case
+    target = _read_link(folder, case.key)
+    if target.exam != case.exam:
+        raise ValueError(BAD_LINK)
+    return target
+
+
+def linked_key(folder: Path, key: str) -> str:
+    return _read_link(folder, key).key
+
+
+def _read_link(folder: Path, key: str) -> sync.Case:
+    data = _read_file(folder / f"ms-link-{key}.json", LIMIT)
+    try:
+        target = sync.Case(**json.loads(data)["case"])
+        if _link_doc(key, target) != data:
+            raise ValueError
+        return target
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ValueError(BAD_LINK) from None
 
 
 # ------------------------------------------------------------------ worklist index

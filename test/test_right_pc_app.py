@@ -671,6 +671,80 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
     app.processEvents()
 
 
+def test_physician_submission_asks_while_the_assistant_may_be_staging(tmp_path, monkeypatch):
+    """H3: both ways of writing the formal report claim the case first; "No" writes nothing."""
+    from types import SimpleNamespace
+    from PySide6.QtTest import QTest
+    from app.main import RightPcController
+    from bridge import handoff_role, handoff_store as store, prior_sync as sync
+
+    app = _get_qapp()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    monkeypatch.setattr(sync, "settings_path", lambda: tmp_path / "settings" / "prior-folder.json")
+    monkeypatch.setattr(sync, "configured_folder", lambda: shared)
+    handoff_role.set_role("doctor")
+    case = sync.Case.identify("0012345", "MG-000001", "2026-12-16")
+    pub = store.publish_draft(shared, case, prior_base=sync.Snapshot(case), draft_base=0, result=sync.Result("first"),
+                              reference=store.Reference(), assistant=sync.ASSISTANTS[0])
+    op = store.new_op()
+    store.add_receipt(shared, case, 1, "staging", op, base=0)
+    # The RIS row gives the PACS accession; the draft is under the one on the RIS screen.
+    state = dict(ok=True, patientId="0012345", accessionNo="MG-000001001", orderAccession="MG-000001",
+                 imageAccession="MG-000001001", examDate=case.exam, orderName="Mammography",
+                 doctorName=rp_config.DEFAULT_RADIOLOGIST)
+    writes, asked, answer = [], [], [QMessageBox.StandardButton.No]
+
+    def inject(text, pid, **kw):
+        writes.append(text)
+        return mammo_ris_inject.InjectResult(True)
+
+    monkeypatch.setattr(QMessageBox, "question", lambda _p, _t, text, *_a: asked.append(text) or answer[0])
+    cfg = dict(rp_config.DEFAULT_CONFIG, auto_clipboard=False)
+    win = RightPcMainWindow(config_getter=lambda: cfg, stats_store=StatsStore(tmp_path / "stats.db"),
+                            ris_demographics_reader=lambda: dict(state), ris_injector=inject,
+                            clipboard_writer=lambda _t: None)
+
+    def wait(done):
+        for _ in range(200):
+            QTest.qWait(5)
+            if done():
+                return
+        raise AssertionError("timeout")
+
+    win.apply_ris_demographics(dict(state))
+    wait(lambda: not win._prior_loading)
+    assert win._current_prior_case == (case.key, case.exam, 1)
+    win._assoc_checks[7].setChecked(True)
+    assert not win.finish_and_submit()
+    assert writes == [] and len(asked) == 1 and "待確認" in asked[0] and "已取消注入" in win._status_banner._text_lbl.text()
+    assert store.latest(shared, "read", case).state == "reading"  # frozen although nothing was written
+
+    # The other path: the screening dialog.
+    monkeypatch.setattr(mammo_ris_inject, "read_ris_state", lambda **kw: dict(
+        ok=True, patientId="0012345", accessionNo="MG-000001", reportFound=True, existingHash="abc"))
+    monkeypatch.setattr(mammo_ris_inject, "read_ris_patient_demographics", lambda: dict(state))
+    monkeypatch.setattr(mammo_ris_inject, "inject_mammo_report", inject)
+    win.clear_form()
+    ctrl = RightPcController.__new__(RightPcController)
+    ctrl.config, ctrl.window, ctrl._benign_dialog = cfg, win, None
+    ctrl.tray = SimpleNamespace(showMessage=lambda *args: None)
+    ctrl._QMessageBox = SimpleNamespace(warning=lambda *args: None)
+    ctrl._open_benign()
+    dlg = ctrl._benign_dialog
+    wait(lambda: dlg.comparison is not None)
+    dlg.copy_button.click()
+    assert writes == [] and len(asked) == 2 and dlg.isVisible()
+    # The receipt came in: no question any more.
+    store.add_receipt(shared, case, 1, "saved", op, base=1)
+    dlg.copy_button.click()
+    assert len(writes) == 1 and len(asked) == 2
+    wait(lambda: store.latest(shared, "read", case).state == "sent")
+    assert pub.case == case
+    win.close()
+    app.processEvents()
+
+
 @pytest.mark.parametrize("name,eligible", [
     ("乳房攝影", True), ("高風險 (Mammography)", True), ("外展巡迴車", True),
     ("Mammography", False), ("mammography", False), ("乳房斷層攝影", False),

@@ -278,7 +278,7 @@ def test_pipeline_single_write_partial_success_and_manual_default(tmp_path, monk
         def stage_once(self, _order):
             return pipeline.StageAnswer("ambiguous", "NO_RECEIPT")
 
-    out1 = pipeline.verify_and_stage(shared, pub, target, _TimeoutPort(), auto=True)
+    out1 = pipeline.verify_and_stage(shared, pub, target, _TimeoutPort(), auto=True, imaged="B")
     assert out1.state == "unknown"
     out2 = pipeline.verify_and_stage(shared, pub, target, _TimeoutPort(), auto=True, retry=True)
     assert out2.state == "refused" and "不自動重試" in out2.message

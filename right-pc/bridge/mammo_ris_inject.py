@@ -584,6 +584,8 @@ def _empty_demographics(
         "agentVersion": agent_version,
         "patientId": "",
         "accessionNo": "",
+        "orderAccession": "",
+        "imageAccession": "",
         "patientName": "",
         "nationalId": "",
         "birthDate": "",
@@ -661,6 +663,9 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
                 "agentVersion": agent_ver,
                 "patientId": effective_pid,
                 "accessionNo": row_acc or vis_acc,
+                # Shared drafts are kept under the RIS screen's accession; PACS uploads use the above.
+                "orderAccession": vis_acc if same_accession(row_acc, vis_acc) else row_acc or vis_acc,
+                "imageAccession": row_acc if vis_acc and row_acc == vis_acc + PACS_ACCESSION_SUFFIX else "",
                 "orderName": str(row_resp.get("orderName") or "").strip() if same_order else "",
                 "patientName": str(row_resp.get("patientName") or "").strip(),
                 "nationalId": str(row_resp.get("nationalId") or "").strip().upper(),
@@ -684,7 +689,7 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
             message="僅讀取到 RIS 畫面病歷號（未開啟或清單未對齊該筆病人）",
         )
         out["patientId"] = vis_pid
-        out["accessionNo"] = vis_acc
+        out["accessionNo"] = out["orderAccession"] = vis_acc
         return out
 
     # Agent v6 fallback: visible Patient ID, Accession, and optional PatientBasicPanel name
@@ -720,7 +725,7 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
         message="RIS 外掛尚未重開升級（v6）：已讀取病歷號／單號，請重開 RIS 以取得身分證與生日",
     )
     out["patientId"] = str(state.get("patientId") or "").strip()
-    out["accessionNo"] = str(state.get("accessionNo") or "").strip()
+    out["accessionNo"] = out["orderAccession"] = str(state.get("accessionNo") or "").strip()
     out["patientName"] = pat_name
     out["needsRisRestartForIdDob"] = True
     return out

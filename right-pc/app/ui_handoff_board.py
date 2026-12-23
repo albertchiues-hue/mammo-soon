@@ -296,7 +296,7 @@ class HandoffBoardDialog(QDialog):
         self._visible_cases = self._board.view(self._current_filter)
         self.table.setRowCount(len(self._visible_cases))
         for r, case in enumerate(self._visible_cases):
-            local_pair = self._local_map.get(case.key)
+            local_pair = self._local_map.get(case.key) or self._local_map.get(case.list_key)
             local_acc = local_pair[1] if local_pair else ""
             vals = (str(case.seq), case.exam, str(case.batch), case.state, local_acc, case.note)
             for c, val in enumerate(vals):

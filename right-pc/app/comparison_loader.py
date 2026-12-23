@@ -28,7 +28,8 @@ class ComparisonLoader(QObject):
         self.expected = ""
         self.exam = ""
 
-    def load(self, pid, acc, exam):
+    def load(self, pid, acc, exam, image=""):
+        """`acc` as shown on the RIS screen; `image` only when the RIS row gave its PACS form."""
         self.cancel()
         generation = self.generation
         try:
@@ -39,7 +40,7 @@ class ComparisonLoader(QObject):
             self.expected = expected = ""
 
         def read():
-            result = self.lookup(pid, acc, exam)
+            result = self.lookup(pid, acc, exam, *([image] if image else []))
             try:
                 self.finished.emit(generation, expected, result)
             except RuntimeError:  # Window closed while the share was offline.
@@ -50,6 +51,6 @@ class ComparisonLoader(QObject):
     def _deliver(self, generation, expected, result):
         if generation != self.generation or expected != self.expected:
             return
-        if getattr(result, "case_key", "") not in ("", expected):
+        if (getattr(result, "asked_key", "") or getattr(result, "case_key", "")) not in ("", expected):
             return  # a reply for another examination
         self.apply(result)

@@ -1421,7 +1421,8 @@ class RightPcMainWindow(QWidget):
         self._set_ris_remark(str(demo.get("remark") or "").strip())
         self._check_order(demo)
         self._prior_loading = True
-        self._prior_loader.load(ris_pid, ris_acc, str(demo.get("examDate") or ""))
+        self._prior_loader.load(ris_pid, str(demo.get("orderAccession") or ris_acc), str(demo.get("examDate") or ""),
+                                str(demo.get("imageAccession") or ""))
 
         self._update_ris_gate_ui()
         self._refresh_ris_badge_match()
@@ -1664,6 +1665,17 @@ class RightPcMainWindow(QWidget):
             if cb is not None:
                 cb.setText(text)
 
+    def _claim_ris(self, case_key: str, exam: str, parent=None) -> bool:
+        """Freeze the assistant's automatic temp-save before writing; ask when one may be running."""
+        problem = handoff_progress.claim(case_key, exam)
+        if not problem:
+            return True
+        buttons = QMessageBox.StandardButton
+        return QMessageBox.question(
+            parent or self, "助理暫存尚未確認",
+            f"{problem}\n請先在 RIS 核對這張檢單的內容與狀態。是否仍要注入 RIS？",
+            buttons.Yes | buttons.No, buttons.No) == buttons.Yes
+
     def _prompt_anchor_not_found(self, res_dict: dict[str, Any]) -> str | None:
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
@@ -1742,7 +1754,11 @@ class RightPcMainWindow(QWidget):
         # 5. Inject into RIS Exam box if radiologist allowed & checkbox enabled
         ris_msg = ""
         ris_tone = "success"
-        if self._update_ris_gate_ui() and self._auto_ris_chk.isChecked():
+        inject = self._update_ris_gate_ui() and self._auto_ris_chk.isChecked()
+        if inject and not self._claim_ris(self._prior_loader.expected, self._prior_loader.exam):
+            ris_msg = "已取消注入 RIS"
+            ris_tone = "warning"
+        elif inject:
             inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace",
                                    expected_accession=pinfo["accessionNumber"] or None)
             if not inj.ok and inj.error in mammo_ris_inject.CHOICE_ERRORS:
@@ -1772,8 +1788,11 @@ class RightPcMainWindow(QWidget):
         else:
             ris_msg = "未勾選自動注入 RIS"
 
-        if self._current_prior_case and ((upload_res and upload_res.get("ok")) or ris_msg == "已注入 RIS Exam 欄"):
+        injected = ris_msg == "已注入 RIS Exam 欄"
+        if self._current_prior_case and ((upload_res and upload_res.get("ok")) or injected):
             self._handoff_recorder.mark(*self._current_prior_case, "sent")
+        elif injected and self._prior_loader.expected:  # claimed above, without a published draft
+            self._handoff_recorder.mark(self._prior_loader.expected, self._prior_loader.exam, 0, "sent")
 
         if not send_odt:
             reason = ("無可疑病灶" if not findings else

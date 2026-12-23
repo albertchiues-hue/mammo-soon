@@ -12,11 +12,13 @@ import pytest
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from app import config as rp_config
+from app import config as rp_config, handoff_progress
+from app.comparison_loader import ComparisonLoader
 from app.report_generator import (
     DENSITIES_2025, density_line, exam_protocol, generate_birads_report, replace_comparison_in_report, report_header,
     screening_report, staged_report)
 from app.ui_assistant_handoff import AssistantHandoffWindow
+from bridge.prior_images import Images
 from bridge import (
     assistant_session as session_mod,
     handoff_pipeline as pipeline,
@@ -25,6 +27,7 @@ from bridge import (
     handoff_store as store,
     mammo_ris_inject as ris,
     prior_comparison as prior,
+    prior_review as review,
     prior_sync as sync,
     ris_follow,
     ris_staging as staging,
@@ -35,6 +38,16 @@ WHO = sync.ASSISTANTS[0]
 FOUND = sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),
                               sync.Prior("2023-02-15", "external", "image_only")))
 ORDER = "乳房攝影"
+OTHER = ris_follow.Target("0099999", "Mg-0002", "2026-12-19")
+
+
+def local_record(target=TARGET, acc=None, images=(2, 2), **kw):
+    """What the PACS batch leaves on the assistant's PC, with this examination's image counts."""
+    counts = Images("77", *images, day=target.exam.replace("-", "")) if images else None
+    return review.Record(target.pid, acc or target.acc, target.exam, kw.pop("state", "none"),
+                         study_key="77", images=counts, **kw)
+
+
 MARKERS = ("> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
            "> Small lymph nodes in the bilateral axilla, benign finding is considered.")
 
@@ -98,7 +111,8 @@ def publish(folder, result=None, previous=None, target=TARGET, **reference):
 
 
 def run(folder, pub, port, **kw):
-    return pipeline.verify_and_stage(folder, pub, TARGET, port, **{"auto": True, **kw})
+    return pipeline.verify_and_stage(folder, pub, TARGET, port, **{
+        "auto": True, "imaged": prior.imaged_side(pub.prior), **kw})
 
 
 # ------------------------------------------------------------------ gates
@@ -344,6 +358,290 @@ def test_old_prior_dates_stay_manual(env):
         pipeline.stage_comparison(sync.Result("failed"))
 
 
+# ------------------------------------------------------------------ review findings: checks before a write
+
+
+@pytest.mark.parametrize("images, removed, expected", [
+    ((2, 2), (), "saved"), ((0, 2), ("R",), "saved"), ((2, 0), ("L",), "saved"),
+    # One breast imaged and nobody ticked a mastectomy: the draft alone reads as both breasts.
+    ((2, 0), (), "manual"), ((0, 2), (), "manual"), ((2, 2), ("R",), "manual"), ((2, 0), ("R",), "manual"),
+    ((2, 2, 0, 1), (), "manual"), ((0, 0, 2), (), "saved"), (None, (), "manual"),
+])
+def test_side_needs_the_images_of_this_examination(env, tmp_path, images, removed, expected):
+    """R01: never "bilateral" just because no box was ticked."""
+    session = session_mod.AssistantSession(lambda: env, lambda: [local_record(images=images)], local=tmp_path / "l")
+    session.on_reading(ris_follow.Reading(True, TARGET))
+    session.set_state("first")
+    session.set_sides(mastectomy=removed)
+    session.complete(WHO)
+    port = Port()
+    out = session.stage(port, auto=True)
+    assert out.state == expected and len(port.orders) == (expected == "saved")
+    if expected == "manual":
+        assert "側別" in out.message and store.receipts(env, TARGET.case) == []
+
+
+def test_image_counts_of_another_examination_prove_nothing():
+    good = local_record()
+    assert session_mod.counted_side(good) == "B"
+    for bad in (dataclasses.replace(good, study_key="78"), dataclasses.replace(good, study_key=""),
+                dataclasses.replace(good, exam="2026-12-18"),
+                dataclasses.replace(good, images=dataclasses.replace(good.images, day=""))):
+        assert session_mod.counted_side(bad) == ""
+
+
+def test_manual_draft_without_image_counts_is_not_staged(env, tmp_path):
+    session = session_mod.AssistantSession(lambda: env, lambda: [], local=tmp_path / "l")
+    session.on_reading(ris_follow.Reading(True, TARGET))
+    session.set_state("first")
+    session.complete(WHO)
+    port = Port()
+    assert session.stage(port, auto=True).state == "manual" and port.orders == []
+
+
+def test_retry_needs_a_recorded_failure(env):
+    """H1: retry=True alone may not start a first write."""
+    pub = publish(env)
+    port = Port()
+    out = run(env, pub, port, retry=True)
+    assert out.state == "refused" and "失敗紀錄" in out.message and port.orders == []
+
+
+@pytest.mark.parametrize("kind", ["draft", "prior"])
+def test_damaged_shared_draft_stops_the_retry(env, tmp_path, kind):
+    """H7: the stored draft is read again, not only its file name."""
+    session = _session(env, tmp_path)
+    pub = session.complete(WHO)
+    assert session.stage(Port(("not_executed", "DIALOG_OPEN")), auto=True).state == "failed"
+    assert session.can_retry
+    path = env / f"ms-{kind}-{pub.case.key}-00000001.json"
+    good = path.read_bytes()
+    for bad in (b"{", good.replace(b"2026-12-19", b"2026-12-18")):
+        path.write_bytes(bad)
+        session.refresh_ris_state()
+        assert not session.can_retry and session.ris_state[0] == status.CHECK
+        port = Port()
+        assert session.stage(port, auto=True, retry=True).state == "refused" and port.orders == []
+    path.write_bytes(good)
+    assert session.stage(Port(), auto=True, retry=True).state == "saved"
+
+
+def test_locally_saved_edits_are_not_the_published_draft(env, tmp_path):
+    """H6: version 1 may not go into RIS while the screen shows something else."""
+    session = _session(env, tmp_path)
+    session.complete(WHO)
+    assert session.stage(Port(("not_executed", "DIALOG_OPEN")), auto=True).state == "failed"
+    session.add_prior("2024-05-01", "BI-RADS 2")
+    session.save_local()
+    assert not session.work.dirty
+    port = Port()
+    for _ in range(2):
+        out = session.stage(port, auto=True, retry=True)
+        assert out.state == "refused" and "已發布的備稿不同" in out.message and port.orders == []
+        session.open(TARGET)  # the same edits, loaded again from this PC
+        assert not session.can_retry
+    session.discard()
+    assert session.can_retry and session.stage(port, auto=True, retry=True).state == "saved"
+
+
+def test_confirmation_counts_only_for_the_case_it_named(env, tmp_path):
+    """H1: RIS moved to another case with a failure of its own while the question was open."""
+    session = _session(env, tmp_path)
+    session.complete(WHO)
+    session.stage(Port(("not_executed", "DIALOG_OPEN")), auto=True)
+    about = session.token()
+    session.on_reading(ris_follow.Reading(True, OTHER))
+    session.set_state("first")
+    session.complete(WHO)
+    session.stage(Port(("not_executed", "DIALOG_OPEN"), reply=row(OTHER)), auto=True)
+    assert session.can_retry
+    port = Port(reply=row(OTHER))
+    assert session.stage(port, auto=True, retry=True).state == "saved"
+    refused = session.begin_stage(port, auto=True, retry=True, expected=about)
+    assert refused.state == "refused" and "已改變" in refused.message
+    assert session.mark_saved(about).state == "refused"
+    assert [r.state for r in store.receipts(env, TARGET.case)] == ["staging", "failed"]
+
+
+# ------------------------------------------------------------------ review findings: physician and assistant
+
+
+def _doctor(env, target=TARGET):
+    handoff_role.set_role("doctor")
+    try:
+        return handoff_progress.claim(target.case.key, target.exam)
+    finally:
+        handoff_role.set_role("assistant")
+
+
+def test_physician_claim_and_assistant_write_always_see_each_other(env):
+    """H3: each side stores its own record first and then reads the other's."""
+    pub = publish(env)
+    # Before the last look: the assistant stops, the physician is told to check.
+    told = []
+    port = Port(before=lambda: told.append(_doctor(env)))
+    assert run(env, pub, port).state == "failed" and port.orders == [] and told == [""]
+    # After it: the write is running, so the physician is warned before writing.
+    other = publish(env, target=OTHER)
+    port = Port(reply=row(OTHER))
+    port.stage_once = lambda _order: told.append(_doctor(env, OTHER)) or pipeline.StageAnswer("staged")
+    assert pipeline.verify_and_stage(env, other, OTHER, port, auto=True, imaged="B").state == "saved"
+    assert "待確認" in told[-1]
+    # Settled by its receipt: nothing left to ask.
+    assert _doctor(env, OTHER) == ""
+
+
+def test_physician_claim_without_a_draft_blocks_a_later_automatic_write(env):
+    assert _doctor(env) == ""
+    pub = publish(env)
+    port = Port()
+    out = run(env, pub, port)
+    assert out.state == "refused" and "醫師" in out.message and port.orders == []
+
+
+def test_physician_claim_that_cannot_be_checked_asks(env, monkeypatch):
+    publish(env)
+    monkeypatch.setattr(sync, "configured_folder", lambda: env / "gone")
+    assert "無法讀取" in _doctor(env)
+    monkeypatch.setattr(sync, "configured_folder", lambda: None)
+    assert _doctor(env) == ""
+    assert handoff_progress.claim(TARGET.case.key, TARGET.exam) == ""  # not a physician PC
+    assert store.latest(env, "read", TARGET.case) is None
+
+
+def test_new_draft_reports_a_write_that_is_still_open(env, tmp_path):
+    """H3: another computer publishes while the first one is in RIS."""
+    session = _session(env, tmp_path)
+    pub = session.complete(WHO)
+    second = _session(env, tmp_path / "second")
+    second.set_state("none")
+    port = Port()
+
+    def write(_order):
+        second.complete(WHO)
+        return pipeline.StageAnswer("staged")
+
+    port.stage_once = write
+    assert run(env, pub, port).state == "saved"
+    assert "暫存結果待確認" in second.message
+    second.refresh_ris_state()
+    assert second.ris_state[0] == status.SAVED and "第 1 版" in second.ris_state[1]
+
+
+@pytest.mark.parametrize("progress", ["reading", "sent", "done_manual"])
+def test_unsettled_write_stays_visible_and_can_be_settled(env, progress):
+    """M7: the physician's progress may not hide an unclear temp-save."""
+    pub = publish(env)
+    run(env, pub, Port(("ambiguous", "ROW_MOVED")))
+    store.add_progress(env, pub.case, 1, progress, base=0)
+    state = status.case_state(env, pub.case)
+    assert state.state in (status.READING, status.SENT, status.DONE_MANUAL) and "結果待確認" in state.note
+    port = Port()
+    assert run(env, pub, port, retry=True).state == "refused" and port.orders == []
+    assert pipeline.mark_manual_saved(env, pub).state == "saved"
+    assert status.case_state(env, pub.case).note == ""
+    assert pipeline.mark_manual_saved(env, pub).state == "refused"
+
+
+# ------------------------------------------------------------------ review findings: one order, two accessions
+
+
+WITH_PACS = dataclasses.replace(TARGET, image=TARGET.acc + "001")
+PACS_CASE = sync.Case.identify(TARGET.pid, TARGET.acc + "001", TARGET.exam)
+
+
+def test_pacs_accession_is_known_only_from_the_ris_row():
+    assert ris_follow.verify(row()).target.image == TARGET.acc + "001"
+    plain = ris_follow.verify(row(accessionNo=TARGET.acc, imageAccessNo="")).target
+    assert plain.image == "" and plain.alias is None and plain == WITH_PACS
+    odd = dataclasses.replace(TARGET, acc="Mg-0001001")  # an order number that itself ends in 001
+    assert ris_follow.verify(row(odd, accessionNo=odd.acc, imageAccessNo="")).target.case == odd.case
+
+
+def test_physician_finds_the_draft_from_a_pacs_row(env, monkeypatch):
+    """R09, H2: the row gives the PACS accession, the draft is under the RIS one."""
+    publish(env, FOUND, target=WITH_PACS)
+    reply = {**row(), "visiblePatientId": TARGET.pid}
+    monkeypatch.setattr(ris, "_request", lambda cmd, **_kw: {"ok": True, "agentVersion": 15} if cmd == "ping" else reply)
+    demo = ris.read_ris_patient_demographics()
+    assert demo["accessionNo"] == TARGET.acc + "001"  # PACS and uploads as before
+    assert (demo["orderAccession"], demo["imageAccession"]) == (TARGET.acc, TARGET.acc + "001")
+    found = prior.lookup(demo["patientId"], demo["orderAccession"], demo["examDate"], demo["imageAccession"])
+    assert found.ready and found.block == prior.comparison_block(FOUND) and found.case_key == TARGET.case.key
+    # Without the screen's accession the link that the draft left leads to the same case.
+    linked = prior.lookup(TARGET.pid, TARGET.acc + "001", TARGET.exam)
+    assert linked.ready and linked.token == found.token and linked.asked_key == PACS_CASE.key
+    # Another order whose accession merely ends in 001 is never shortened.
+    assert not prior.lookup(TARGET.pid, TARGET.acc + "002", TARGET.exam).block
+
+
+def test_loader_accepts_a_linked_case_and_no_other(env):
+    QApplication.instance() or QApplication([])
+    publish(env, FOUND, target=WITH_PACS)
+    got = []
+    loader = ComparisonLoader(None, got.append)
+    loader.load(TARGET.pid, TARGET.acc + "001", TARGET.exam)
+    for _ in range(100):
+        QTest.qWait(5)
+        if got:
+            break
+    assert got[0].ready and got[0].case_key == TARGET.case.key
+    loader._deliver(loader.generation, loader.expected, prior.Lookup("other", case_key="0" * 64))
+    assert len(got) == 1
+
+
+def test_result_published_under_the_pacs_accession(env):
+    sync.publish(env, sync.Snapshot(PACS_CASE), FOUND, assistant=WHO)
+    ask = (TARGET.pid, TARGET.acc, TARGET.exam)
+    assert not prior.lookup(*ask).block  # not verified: not used
+    old = prior.lookup(*ask, TARGET.acc + "001")
+    assert old.block == prior.comparison_block(FOUND) and not old.ready and old.case_key == TARGET.case.key
+    sync.publish(env, sync.Snapshot(TARGET.case), sync.Result("first"), assistant=WHO)
+    both = prior.lookup(*ask, TARGET.acc + "001")
+    assert not both.block and "人工核對" in both.message
+
+
+def test_assistant_uses_one_case_for_both_accessions(env, tmp_path):
+    """The export had the PACS accession; the draft, receipts and board all use the RIS one."""
+    record = local_record(acc=TARGET.acc + "001")
+    folder = tmp_path / "review"
+    review.save(record, folder)
+    sync.publish(env, sync.Snapshot(PACS_CASE), FOUND, assistant=WHO)
+    store.publish_day_list(env, [record], "2026-12-19")
+    session = session_mod.AssistantSession(lambda: env, lambda: review.load_all(folder), local=tmp_path / "l",
+                                           review_folder=folder)
+    session.on_reading(ris_follow.Reading(True, WITH_PACS))
+    assert session.work.result().priors == FOUND.priors and "PACS 單號" in session.message
+    pub = session.complete(WHO)
+    assert pub.case == TARGET.case and store.resolve(env, PACS_CASE) == TARGET.case
+    assert [r.status for r in review.load_all(folder)] == ["published"]
+    assert session.stage(Port(), auto=True).state == "saved"
+    shown, = status.board(env, "2026-12-19").cases
+    assert (shown.state, shown.key, shown.list_key) == (status.SAVED, TARGET.case.key, PACS_CASE.key)
+    # The export may come again with the other form: still one order.
+    store.publish_list(env, "2026-12-19", [TARGET.case])
+    assert len(status.board(env, "2026-12-19").cases) == 1
+    for path in env.iterdir():
+        assert b"0012345" not in path.read_bytes() and b"Mg-0001" not in path.read_bytes()
+
+
+def test_link_is_never_changed_and_damage_is_not_ignored(env):
+    store.link(env, PACS_CASE, TARGET.case)
+    store.link(env, PACS_CASE, TARGET.case)
+    with pytest.raises(ValueError):
+        store.link(env, PACS_CASE, OTHER.case)
+    with pytest.raises(ValueError):
+        store.link(env, TARGET.case, TARGET.case)
+    store.publish_list(env, "2026-12-19", [PACS_CASE])
+    path = env / f"ms-link-{PACS_CASE.key}.json"
+    for bad in (b"{", b"[]", path.read_bytes().replace(b"2026-12-19", b"2026-12-18")):
+        path.write_bytes(bad)
+        with pytest.raises(ValueError):
+            store.resolve(env, PACS_CASE)
+        assert status.board(env, "2026-12-19").cases[0].state == status.CHECK
+        assert not prior.lookup(TARGET.pid, TARGET.acc + "001", TARGET.exam).block
+
+
 # ------------------------------------------------------------------ the staged text
 
 
@@ -385,11 +683,11 @@ def test_staged_comparison_variants(env, result, lines):
 
 
 def test_failed_lookup_is_not_staged(env):
-    # publish() refuses a failed lookup; a draft that says so anyway stays manual.
+    # publish() refuses a failed lookup; a draft that says so anyway is not the stored one.
     pub = publish(env)
     failed = dataclasses.replace(pub, prior=dataclasses.replace(pub.prior, result=sync.Result("failed")))
     port = Port()
-    assert run(env, failed, port).state == "manual" and port.orders == []
+    assert run(env, failed, port, imaged="B").state == "refused" and port.orders == []
 
 
 @pytest.mark.parametrize("removed, breast", [("R", "left breast"), ("L", "right breast")])
@@ -519,10 +817,13 @@ def test_older_receipts_keep_their_exact_bytes(env):
     assert run(env, pub, Port(("not_executed", "DIALOG_OPEN")), retry=True).state == "failed"
     after = {p.name: p.read_bytes() for p in env.iterdir()}
     assert {k: after[k] for k in before} == before
-    assert sorted(after.keys() - before.keys()) == [f"ms-ris-{key}-00000002.json", f"ms-ris-{key}-00000003.json"]
-    newest = json.loads(after[f"ms-ris-{key}-00000003.json"])
-    assert newest["schema"] == 2 and newest["reason"] == "DIALOG_OPEN"
-    assert json.loads(after[f"ms-ris-{key}-00000002.json"])["schema"] == 1
+    # M4, R12: every receipt stays readable for programs without reasons. The reason is next to it.
+    assert sorted(after.keys() - before.keys()) == [
+        f"ms-ris-{key}-00000002.json", f"ms-ris-{key}-00000003.json", f"ms-why-{key}-00000003.json"]
+    for n in (2, 3):
+        doc = json.loads(after[f"ms-ris-{key}-0000000{n}.json"])
+        assert doc["schema"] == 1 and set(doc) == set(json.loads(old))
+    assert store.receipts(env, pub.case)[-1].reason == "DIALOG_OPEN"
     with pytest.raises(sync.Conflict):
         store.add_receipt(env, pub.case, 1, "saved", op, base=0)
     assert path.read_bytes() == old
@@ -537,7 +838,30 @@ def test_receipt_reason_is_only_a_code(state, reason):
         store.Receipt(TARGET.case, 1, 1, state, "a" * 32, "2026-12-19T09:00:00", "agent", reason)
 
 
+def test_unusable_reason_file_never_hides_the_receipt(env):
+    pub = publish(env)
+    run(env, pub, Port(("not_executed", "DIALOG_OPEN")))
+    path = env / f"ms-why-{pub.case.key}-00000002.json"
+    good = path.read_bytes()
+    for bad in (b"", b"{", b"[]", good.replace(b"DIALOG_OPEN", b"free text"), good.replace(b'"failed"', b'"unknown"'),
+                good.replace(store.receipts(env, pub.case)[-1].op.encode(), b"0" * 32)):
+        path.write_bytes(bad)
+        assert [(r.state, r.reason) for r in store.receipts(env, pub.case)][-1] == ("failed", "")
+    path.unlink()
+    assert run(env, pub, Port(), retry=True).state == "saved"
+
+
+def test_reason_that_cannot_be_stored_still_leaves_the_receipt(env, monkeypatch):
+    pub = publish(env)
+    real = sync._publish
+    monkeypatch.setattr(sync, "_publish", lambda path, *a, **k: (_ for _ in ()).throw(OSError())
+                        if path.name.startswith("ms-why-") else real(path, *a, **k))
+    assert run(env, pub, Port(("ambiguous", "ROW_MOVED"))).state == "unknown"
+    assert status.case_state(env, pub.case).state == status.UNKNOWN
+
+
 def test_schema_and_reason_must_agree(env):
+    """Receipts with the reason inside, from builds before the separate file, are still read."""
     record = store.Receipt(TARGET.case, 1, 1, "failed", "a" * 32, "2026-12-19T09:00:00", "agent", "X1")
     good = store._encode(record)
     assert store._decode("ris", good, TARGET.case.key, 1, TARGET.case) == record
@@ -716,7 +1040,8 @@ def test_density_without_a_chosen_side_uses_the_general_sentence():
 
 
 def _session(env, tmp_path):
-    session = session_mod.AssistantSession(lambda: env, lambda: [], local=tmp_path / "local")
+    session = session_mod.AssistantSession(lambda: env, lambda: [local_record(), local_record(OTHER)],
+                                           local=tmp_path / "local")
     session.on_reading(ris_follow.Reading(True, TARGET))
     session.set_state("first")
     return session
@@ -727,8 +1052,7 @@ def test_session_freezes_the_case_while_staging(env, tmp_path):
     pub = session.complete(WHO)
     job = session.begin_stage(Port(), auto=True)
     assert callable(job) and session.staging
-    other = ris_follow.Target("0099999", "Mg-0002", "2026-12-19")
-    session.on_reading(ris_follow.Reading(True, other))
+    session.on_reading(ris_follow.Reading(True, OTHER))
     assert session.work.target == TARGET and session.published is pub
     assert session.blocked() == session_mod.STAGING
     with pytest.raises(ValueError):
@@ -768,7 +1092,7 @@ def window(env, tmp_path):
 
     def make(port, *, auto=True, profile=path, run_stage=lambda job: job()):
         win = AssistantHandoffWindow(
-            shared=lambda: env, records=lambda: [], read_row=row, local=tmp_path / "local",
+            shared=lambda: env, records=lambda: [local_record(), local_record(OTHER)], read_row=row, local=tmp_path / "local",
             clipboard_writer=lambda _t: None, auto_poll=False, config_getter=lambda: {"ris_auto_stage": auto},
             stage_profile=profile, stage_port=lambda _profile: port, run_stage=run_stage)
         win._on_stable_reading(ris_follow.Reading(True, TARGET))
@@ -867,6 +1191,54 @@ def test_window_unclear_result_offers_no_retry_only_a_checked_mark(window):
     win._confirm = lambda *_a: True
     win._mark_manual_saved()
     assert "RIS 已暫存" in win.ris_mode_label.text() and len(port.orders) == 1
+
+
+def test_window_question_names_the_case_and_stops_following_ris(window, monkeypatch):
+    """H1: the case on screen cannot change behind an open question."""
+    from app import ui_assistant_handoff as ui
+    port = Port(("not_executed", "DIALOG_OPEN"))
+    win = window(port)
+    win._set_state("first")
+    win._complete()
+    _finish(win)
+    win._poll_timer.start()
+    seen = []
+
+    def question(_parent, _title, text, *_a):
+        seen.append((text, win._poll_timer.isActive(), win.poller.stable))
+        win.session.open(OTHER)  # even if something else moved it
+        return ui.QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(ui.QMessageBox, "question", question)
+    win._retry_stage()
+    text, polling, stable = seen[0]
+    assert "0012345" in text and "Mg-0001" in text and "2026-12-19" in text and not polling and stable is None
+    assert win._poll_timer.isActive() and len(port.orders) == 1 and "已改變" in win.status_label.text()
+    win._poll_timer.stop()
+    win.session.open(TARGET)
+    win._mark_manual_saved()
+    assert "已改變" in win.status_label.text() and store.receipts(win.session.shared(), TARGET.case)[-1].state == "failed"
+
+
+def test_window_copy_follows_the_ris_state(window):
+    """M6: no paste instruction while a temp-save runs, is unclear or is already there."""
+    jobs, copied = [], []
+    port = Port(("ambiguous", "ROW_MOVED"))
+    win = window(port, run_stage=jobs.append)
+    win._clipboard_writer = copied.append
+    win._set_state("first")
+    win._complete()
+    assert not win.btn_copy_comp.isEnabled()
+    win._copy_comparison()
+    assert copied == [] and win.status_label.text() == session_mod.STAGING
+    jobs.pop()()
+    _finish(win)
+    win._copy_comparison()
+    assert len(copied) == 1 and "回查" in win.status_label.text() and "勿再貼上" in win.status_label.text()
+    win._confirm = lambda *_a: True
+    win._mark_manual_saved()
+    win._copy_comparison()
+    assert "勿重複貼上" in win.status_label.text()
 
 
 def test_window_has_no_formal_action(window):

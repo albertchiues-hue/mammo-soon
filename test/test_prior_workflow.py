@@ -8,7 +8,7 @@ import time
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "right-pc"))
-from bridge import prior_batch as batch, prior_progress as progress
+from bridge import handoff_store as store, prior_batch as batch, prior_progress as progress
 from bridge import prior_review as review, prior_review_window as ui, prior_sync as sync
 
 
@@ -70,6 +70,27 @@ def test_first_completion_across_months_and_stations(tmp_path, monkeypatch):
     next(tmp_path.glob("*-00000003.json")).write_bytes(b"{")
     data, errors = sync.scan(tmp_path)
     assert errors == {one.case.key} and one.case.key not in data
+
+
+def test_one_order_under_two_accessions_counts_once(tmp_path):
+    a, b = sync.ASSISTANTS
+    order = sync.Case.identify("0012345", "Mg-0001", "2026-12-19")
+    pacs = sync.Case.identify("0012345", "Mg-0001001", "2026-12-19")
+
+    def snap(case, who, at):
+        return sync.Snapshot(case, 1, sync.Result("first"), sync.Completion(who, at) if who else None)
+
+    first, later = snap(pacs, a, "2026-11-28T15:30:00"), snap(order, b, "2026-12-01T08:00:00")
+    store.link(tmp_path, pacs, order)
+    data = {pacs.key: first, order.key: later}
+    totals, rows = progress.one_per_order(tmp_path, data)
+    assert progress.monthly(totals) == {"2026-11": {a: 1, b: 0}} and rows == data
+    # The list has the PACS accession, only the draft is signed.
+    for data in ({order.key: later}, {order.key: later, pacs.key: snap(pacs, "", "")}):
+        totals, rows = progress.one_per_order(tmp_path, data)
+        assert progress.monthly(totals) == {"2026-12": {a: 0, b: 1}}
+        listed = [batch.Row("0012345", "Mg-0001001", "20261219"), batch.Row("0012345", "Mg-0001", "20261219")]
+        assert [r[3] for r in progress.match_rows(listed, rows, set())] == ["已完成", "已完成"]
 
 
 @pytest.mark.parametrize("sites", [("RUO", "RUO"), ("bad",)])

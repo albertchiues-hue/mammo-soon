@@ -14,7 +14,7 @@ accepted only as that exact pair.
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from . import prior_sync as sync
@@ -28,10 +28,18 @@ class Target:
     pid: str
     acc: str     # the RIS screen's accession
     exam: str    # YYYY-MM-DD
+    # The PACS image accession this very row gave, when it did: acc + PACS_SUFFIX. Not an identity.
+    image: str = field(default="", compare=False)
 
     @property
     def case(self) -> sync.Case:
+        """Every shared record uses the RIS screen's accession."""
         return sync.Case.identify(self.pid, self.acc, self.exam)
+
+    @property
+    def alias(self) -> sync.Case | None:
+        """The same order under its PACS accession, only when RIS itself showed the pair."""
+        return sync.Case.identify(self.pid, self.image, self.exam) if self.image else None
 
     def family(self) -> tuple[str, str]:
         return self.acc, self.acc + PACS_SUFFIX
@@ -80,8 +88,10 @@ def verify(resp: dict) -> Reading:
     row_accs += [str(resp[k]) for k in ("rawAccessNo", "rowAccessNo", "imageAccessNo") if str(resp.get(k) or "")]
     if not all(row_accs) or not all(target.names(a) for a in row_accs):
         return Reading(False, error="ACC_MISMATCH", message="RIS 畫面與檢單的檢單號無法唯一對應，已停止。")
+    if target.acc + PACS_SUFFIX in row_accs:
+        target = replace(target, image=target.acc + PACS_SUFFIX)
     try:
-        target.case
+        target.case, target.alias
     except ValueError:
         return Reading(False, error="INVALID", message="RIS 病歷號或檢單號格式無法核對，已停止。")
     return Reading(True, target)

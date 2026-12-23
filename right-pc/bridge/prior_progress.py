@@ -5,10 +5,12 @@ comparison here.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 import tkinter as tk
 from tkinter import ttk
 
+from . import handoff_store as store
 from . import prior_theme as theme
 from . import prior_review as review
 from . import prior_sync as sync
@@ -23,6 +25,29 @@ def monthly(snapshots):
             counts = totals.setdefault(done.at[:7], dict.fromkeys(sync.ASSISTANTS, 0))
             counts[done.assistant] += 1
     return totals
+
+
+def one_per_order(folder, snapshots):
+    """(for the totals, for the list) when one order has results under both of its accessions.
+
+    The totals count it once, by its first completion. The list may show either accession.
+    """
+    known = store.listing(folder)
+    totals, rows = dict(snapshots), dict(snapshots)
+    for key in known.links:
+        old = snapshots.get(key)
+        try:
+            new = snapshots.get(store.linked_key(folder, key))
+        except (OSError, ValueError):
+            continue
+        if new is None or not new.completion:
+            continue
+        if old is None or not old.completion:
+            rows[key] = replace(new, case=sync.Case(key, new.case.exam))
+        else:
+            later = key if old.completion.at >= new.completion.at else new.case.key
+            totals.pop(later, None)
+    return totals, rows
 
 
 def match_rows(rows, snapshots, errors):
@@ -114,7 +139,8 @@ class ProgressWindow:
         def load():
             records = review.load_all()
             snapshots, errors = sync.scan(self.folder)
-            return monthly(snapshots), list(match_rows(records, snapshots, errors)), len(errors)
+            totals, listed = one_per_order(self.folder, snapshots)
+            return monthly(totals), list(match_rows(records, listed, errors)), len(errors)
 
         def show(data):
             self.totals, self.rows, invalid = data

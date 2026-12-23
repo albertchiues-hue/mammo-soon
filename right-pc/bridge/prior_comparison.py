@@ -11,7 +11,7 @@ masses, mastectomy, note) are for the screen only and never part of `block`.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import prior_sync as sync
 
@@ -29,6 +29,7 @@ class Lookup:
     state: str = ""             # sync.STATES key of the prior result
     rows: tuple[tuple[str, str], ...] = ()  # (YYYY/MM/DD, grade label or "")
     ready: bool = False         # a complete published draft
+    asked_key: str = ""         # the key looked up, when a link named case_key instead
 
     @property
     def token(self) -> tuple[str, int, int]:
@@ -105,23 +106,40 @@ def reference_text(result: sync.Result, notes=()) -> str:
     return "　".join([*parts, *notes])
 
 
-def lookup(pid, accession, exam):
+def lookup(pid, accession, exam, image=""):
+    """`accession` is the RIS screen's. `image` is the PACS form the same RIS row gave, if any.
+
+    Drafts are always kept under the RIS screen's accession. A result without a draft may be older
+    or from a batch whose export had the PACS form, so that one is read too, but only for that pair.
+    """
     from . import handoff_store as store
 
     try:
-        case = sync.Case.identify(pid, accession, exam)
+        case = asked = sync.Case.identify(pid, accession, exam)
+        alias = sync.Case.identify(pid, image, exam) if image and image != accession else None
     except ValueError:
         return Lookup("檢查資料不完整，請人工核對舊片")
+    found = _lookup(store, case, alias)
+    return found if found.case_key in ("", asked.key) else replace(found, asked_key=asked.key)
+
+
+def _lookup(store, case, alias):
     try:
         folder = sync.configured_folder()
         if not folder:
             return Lookup("未設定舊片同步資料夾，請人工核對", case_key=case.key)
         known = store.listing(folder)
+        case = store.resolve(folder, case, known)
         published = store.read_draft(folder, case, known=known)
         if published is not None:
             snapshot, notes = published.prior, published.draft.reference.lines()
         else:
             snapshot, notes = sync.read(folder, case), ()
+            other = sync.read(folder, alias) if alias else None
+            if other and other.result:
+                if snapshot.result and snapshot.result != other.result:
+                    return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key)
+                snapshot = snapshot if snapshot.result else other
     except (ValueError, OSError):
         return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key)
     result = snapshot.result

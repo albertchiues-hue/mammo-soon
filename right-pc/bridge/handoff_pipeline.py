@@ -21,6 +21,7 @@ from app.report_generator import staged_report
 
 from . import handoff_store as store
 from . import prior_sync as sync
+from .handoff_status import unsettled
 from .prior_comparison import comparison_block, comparison_rows, imaged_side
 from .ris_follow import Target, verify
 
@@ -60,7 +61,7 @@ def acquire(read_row) -> Target:
 def prepare(target: Target, result: sync.Result, reference: store.Reference,
             source: str = "review") -> Prepared:
     """Step 2: one checked, immutable draft for exactly this target."""
-    case = target.case
+    case = target.case  # always the RIS screen's accession, never its PACS form
     if result.state == "failed":
         raise ValueError("查詢失敗須人工補核，請補登舊片或選擇首篩／無舊片。")
     result.validate(case)
@@ -71,6 +72,9 @@ def prepare(target: Target, result: sync.Result, reference: store.Reference,
 def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draft_base: int,
             assistant: str) -> store.Published:
     """Step 3: prior version first, then the draft that makes it ready."""
+    alias = prepared.target.alias
+    if alias is not None:
+        store.link(folder, alias, prepared.case)
     published = store.publish_draft(
         folder, prepared.case, prior_base=prior_base, draft_base=draft_base, result=prepared.result,
         reference=prepared.reference, assistant=assistant, source=prepared.source,
@@ -90,11 +94,20 @@ def stage_comparison(result: sync.Result) -> str:
     return comparison_block(result)
 
 
-def stage_side(prior: sync.Snapshot) -> str:
-    """The imaged side the published draft states. Never a guess."""
+def stage_side(prior: sync.Snapshot, imaged: str) -> str:
+    """The imaged side, when the draft and this examination's own images agree. Never a guess.
+
+    The draft only has the total-mastectomy checkboxes, and without one it reads as both breasts,
+    which is also what a one-breast examination without that note looks like. So `imaged`, the side
+    counted in PACS for exactly this examination, has to say the same.
+    """
     side = imaged_side(prior)
     if not side:
         raise ValueError("備稿無法確認攝影側別。")
+    if imaged not in ("B", "R", "L"):
+        raise ValueError("沒有本次影像張數可核對攝影側別。")
+    if imaged != side:
+        raise ValueError("本次影像的側別與備稿不符。")
     return side
 
 
@@ -146,6 +159,8 @@ def _write_check(folder: Path, published: store.Published, *, retry: bool = Fals
     base = known.revision("ris", case.key)
     if known.revision("draft", case.key) != revision:
         return "備稿版本已更動，不自動寫入 RIS，請重新核對。", base
+    if store.read_draft(folder, case, revision, known) != published:  # damaged files raise
+        return "備稿內容與共用資料夾不一致，請重新核對。", base
     if known.revision("read", case.key):
         return "醫師已開始判讀，已凍結助理端自動寫入。", base
     receipts = [r for r in store.receipts(folder, case, known) if r.op != own_op]
@@ -158,6 +173,8 @@ def _write_check(folder: Path, published: store.Published, *, retry: bool = Fals
         return "這張檢單已寫過或結果待確認，請回查原單，不自動重試。", base
     if finals and not retry:
         return "上次確知未執行，請核對後再單獨重試。", base
+    if retry and not finals:
+        return "沒有可重試的暫存失敗紀錄，請重新核對。", base
     return "", base
 
 
@@ -167,8 +184,11 @@ def blocked(folder: Path, published: store.Published, *, retry: bool = False) ->
 
 
 def verify_and_stage(folder: Path, published: store.Published, target: Target, port: RisPort | None,
-                     *, auto: bool = False, retry: bool = False) -> Outcome:
-    """Step 4: re-check everything, then temp-save once (or leave it to the user)."""
+                     *, auto: bool = False, retry: bool = False, imaged: str = "") -> Outcome:
+    """Step 4: re-check everything, then temp-save once (or leave it to the user).
+
+    `imaged` is the side counted in this examination's own images: B, R, L or "" when unknown.
+    """
     if target.case != published.case:
         return Outcome("refused", "RIS 目前檢單與備稿不符，已停止。")
     try:
@@ -180,7 +200,7 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     if auto is not True or port is None or getattr(port, "can_stage", False) is not True:
         return Outcome(MANUAL, MANUAL_MESSAGE)
     try:
-        comparison, side = stage_comparison(published.result), stage_side(published.prior)
+        comparison, side = stage_comparison(published.result), stage_side(published.prior, imaged)
     except ValueError as exc:
         return Outcome(MANUAL, f"{exc}{MANUAL_MESSAGE}")
     try:
@@ -241,16 +261,18 @@ def confirm(folder: Path, published: store.Published, state: str, op: str | None
 def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
     """The assistant temp-saved in RIS by hand, or found it saved when checking the order.
 
-    This is also how an unclear result or a newer draft after an earlier temp-save is settled.
+    This is also how an unclear result or a newer draft after an earlier temp-save is settled. Once
+    the physician has started, only an unclear result can still be settled.
     """
     case, revision = published.case, published.draft.revision
     try:
         known = store.listing(folder)
         if known.revision("draft", case.key) != revision:
             return Outcome("refused", "備稿版本已更動，請重新核對。")
-        if known.revision("read", case.key):
+        receipts = store.receipts(folder, case, known)
+        if known.revision("read", case.key) and not unsettled(receipts):
             return Outcome("refused", "醫師已開始判讀，請人工核對。")
-        mine = [r for r in store.receipts(folder, case, known) if r.draft_revision == revision]
+        mine = [r for r in receipts if r.draft_revision == revision]
     except (OSError, ValueError):
         return Outcome("refused", "無法核對共用紀錄，未標記。")
     if mine and mine[-1].state == "saved":

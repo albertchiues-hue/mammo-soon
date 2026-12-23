@@ -14,12 +14,14 @@
 | physician marked it by hand            | 人工確認完成             | 已完成        |
 | records disagree or cannot be read     | 需核對                   | 需處理        |
 
+An unsettled temp-save stays visible as a note next to the physician's state.
+
 A terminal state is never rolled back: a newer draft after completion shows
 需核對 while the completion record stays.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import handoff_store as store
@@ -61,27 +63,41 @@ class CaseState:
     draft_revision: int = 0
     note: str = ""          # e.g. why it needs checking, or a draft/RIS difference
     terminal: str = ""      # kept completion when CHECK is shown
+    list_key: str = ""      # the key in the day's list, when that is the order's PACS form
 
     @property
     def bucket(self) -> str:
         return BUCKET_OF[self.state]
 
 
+def unsettled(receipts: list[store.Receipt]) -> str:
+    """A temp-save nobody has settled yet: its own operation has no final result."""
+    last = receipts[-1] if receipts else None
+    if last is None or last.state not in ("staging", "unknown"):
+        return ""
+    return f"第 {last.draft_revision} 版 RIS 暫存結果待確認，請回查原單"
+
+
+def _physician(draft: int, progress: store.Progress) -> tuple[str, str, str]:
+    if progress.state in store.DONE:
+        terminal = DONE if progress.state == "done_ris" else DONE_MANUAL
+        if draft > progress.draft_revision:
+            return CHECK, f"完成後備稿更新為第 {draft} 版，請核對", terminal
+        if progress.draft_revision > draft:
+            return CHECK, "完成紀錄與備稿版本不同步，請核對", terminal
+        return terminal, "", ""
+    if progress.draft_revision > draft:
+        return CHECK, "醫師進度與備稿版本不同步，請核對", ""
+    note = f"判讀開始後備稿更新為第 {draft} 版" if draft > progress.draft_revision else ""
+    return (READING if progress.state == "reading" else SENT), note, ""
+
+
 def classify(*, has_prior: bool, draft: int, receipts: list[store.Receipt],
              progress: store.Progress | None, auto_stage: bool = False) -> tuple[str, str, str]:
     """(state, note, kept terminal state) for one case."""
     if progress is not None:
-        if progress.state in store.DONE:
-            terminal = DONE if progress.state == "done_ris" else DONE_MANUAL
-            if draft > progress.draft_revision:
-                return CHECK, f"完成後備稿更新為第 {draft} 版，請核對", terminal
-            if progress.draft_revision > draft:
-                return CHECK, "完成紀錄與備稿版本不同步，請核對", terminal
-            return terminal, "", ""
-        if progress.draft_revision > draft:
-            return CHECK, "醫師進度與備稿版本不同步，請核對", ""
-        note = f"判讀開始後備稿更新為第 {draft} 版" if draft > progress.draft_revision else ""
-        return (READING if progress.state == "reading" else SENT), note, ""
+        state, note, terminal = _physician(draft, progress)
+        return state, "；".join(filter(None, [note, unsettled(receipts)])), terminal
     if not draft:
         return (PRIOR_ONLY if has_prior else PENDING), "", ""
     if any(r.draft_revision > draft for r in receipts):
@@ -155,8 +171,18 @@ def board(folder: Path, day: str, auto_stage: bool = False) -> Board:
     work = store.read_list(folder, day, known)
     if work is None:
         return Board(sync.day(day), False, ())
-    cases = tuple(case_state(folder, sync.Case(e.key, e.exam), e, known, auto_stage) for e in work.entries)
-    return Board(work.day, True, cases)
+    cases: dict[str, CaseState] = {}
+    for entry in work.entries:
+        listed = sync.Case(entry.key, entry.exam)
+        try:
+            case = store.resolve(folder, listed, known)
+        except (OSError, ValueError):
+            cases[entry.key] = CaseState(entry.key, entry.exam, entry.seq, entry.batch, CHECK, 0, "檢單對照無法讀取，請核對")
+            continue
+        if case.key not in cases:  # both forms of one order may be listed
+            cases[case.key] = replace(case_state(folder, case, entry, known, auto_stage),
+                                      list_key="" if case == listed else entry.key)
+    return Board(work.day, True, tuple(cases.values()))
 
 
 def summary(counts: dict[str, int]) -> str:
