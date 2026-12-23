@@ -28,7 +28,7 @@ import logging
 import os
 import re
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -433,10 +433,17 @@ def read_list(folder: Path, day: str, known: Listing | None = None) -> WorkList 
         raise ValueError("名單索引損壞，已停止載入。") from None
 
 
-def merge_list(base: WorkList | None, day: str, cases: list[sync.Case]) -> WorkList:
-    """Merge by order: existing orders keep their number and batch; new ones go last."""
+def merge_list(base: WorkList | None, day: str, cases: list[sync.Case], *,
+               update_exams: bool = False) -> WorkList:
+    """Merge by order: existing orders keep their number and batch; new ones go last.
+
+    An existing order also keeps its exam day, unless the assistant confirmed the
+    corrected one (`update_exams`); see `exam_conflicts`."""
     day = sync.day(day)
     entries = list(base.entries) if base else []
+    if update_exams:
+        exams = {case.key: case.exam for case in cases}
+        entries = [replace(e, exam=exams.get(e.key, e.exam)) for e in entries]
     known = {e.key for e in entries}
     batches = base.batches if base else 0
     seq = max((e.seq for e in entries), default=0)
@@ -452,6 +459,32 @@ def merge_list(base: WorkList | None, day: str, cases: list[sync.Case]) -> WorkL
     return WorkList(day, (base.revision if base else 0) + 1, tuple(entries + fresh), batches)
 
 
+@dataclass(frozen=True)
+class ExamConflict:
+    """A worklist row whose exam day differs from the published index. Screen only."""
+    pid: str
+    acc: str
+    listed: str
+    imported: str
+
+
+def exam_conflicts(work: WorkList, rows) -> list[ExamConflict]:
+    listed, out = work.by_key(), {}
+    for r in rows:
+        case = sync.Case.identify(r.pid, r.acc, r.exam)
+        if case.key in listed and listed[case.key].exam != case.exam:
+            out[case.key] = ExamConflict(r.pid, r.acc, listed[case.key].exam, case.exam)
+    return list(out.values())
+
+
+LIST_EXAMS_DIFFER = (
+    "筆檢單已在 NAS 當日名單內，但檢查日期與本次匯入不同。NAS 名單仍為原日期，醫師端可能看到舊日期。"
+    "請核對檢查日期後重新匯入名單，並確認更新。"
+)
+LIST_NOT_CONNECTED = (
+    "未連線至 NAS 共用資料夾，當日名單索引尚未發布，醫師端協作清單看不到今天匯入的名單。"
+    "PACS 查詢結果已保存在本機。請重新選擇資料夾，連線後重新匯入名單。"
+)
 LIST_PUBLISH_FAILED = (
     "當日名單索引寫入 NAS 共用資料夾失敗，醫師端協作清單可能看不到今天匯入的名單。"
     "PACS 查詢結果已保存在本機，逐筆核對不受影響。"
@@ -459,27 +492,37 @@ LIST_PUBLISH_FAILED = (
 )
 
 
-def publish_day_list(folder: Path | None, rows, day: str) -> str:
+def publish_day_list(folder: Path | None, rows, day: str, *, update_exams: bool = False,
+                     conflicts: list[ExamConflict] | None = None) -> str:
     """Publish the day's index right after the PACS batch query.
 
     Returns "" on success, or when no shared folder is configured. On failure
     the error is logged and a Traditional Chinese warning for the assistant is
     returned instead of being swallowed, so the window can show it.
+
+    Orders listed with another exam day are added to `conflicts` for the caller
+    to ask about; without `conflicts` they are part of the warning.
     """
     if not folder:
         return ""
     try:
         cases = [sync.Case.identify(r.pid, r.acc, r.exam) for r in rows]
-        publish_list(Path(folder), day, cases)
+        work = publish_list(Path(folder), day, cases, update_exams=update_exams)
+        found = exam_conflicts(work, rows)
     except Exception as exc:  # never let the index break the PACS review result
         logging.getLogger(__name__).warning(
             "daily list index (ms-list) publish failed: %s", exc, exc_info=True)
         detail = str(exc).strip()
         return LIST_PUBLISH_FAILED + (f"\n原因：{detail}" if detail else "")
+    if conflicts is not None:
+        conflicts.extend(found)
+    elif found:
+        return f"{len(found)} {LIST_EXAMS_DIFFER}"
     return ""
 
 
-def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int = 3) -> WorkList:
+def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int = 3, *,
+                 update_exams: bool = False) -> WorkList:
     """Publish the day's index after the assistant confirmed the checked orders.
 
     A peer's concurrent publish is merged, never overwritten. Returns the
@@ -487,7 +530,7 @@ def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int =
     """
     for _ in range(attempts):
         base = read_list(folder, day)
-        merged = merge_list(base, day, cases)
+        merged = merge_list(base, day, cases, update_exams=update_exams)
         if base and merged.entries == base.entries:
             return base
         data = _encode_list(merged)

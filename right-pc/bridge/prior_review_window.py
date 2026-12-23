@@ -99,6 +99,9 @@ class ReviewWindow:
 
     COLS = ("檢查日", "病歷號", "檢查單號", "狀態", "打字員", "完成時間")
     PCOLS = ("舊片日期", "檢查結果")
+    # Set by the window around this one: a shared folder is wanted but could not be
+    # opened. Without a folder the assistant switched sharing off on purpose.
+    folder_failed = False
 
     def __init__(self, master: tk.Misc, shared_folder, busy: Busy | None = None):
         self.win = ttk.Frame(master, style="Page.TFrame")
@@ -363,12 +366,15 @@ class ReviewWindow:
             counts = review.save_batch(rows, people, run.outcomes, batch.why)
             # The day's index is still published right after the batch query;
             # a failure is reported to the assistant instead of ignored.
-            list_warning = handoff_store.publish_day_list(
-                self.folder, rows, date.today().isoformat())
+            day, conflicts = date.today().isoformat(), []
+            if not self.folder and self.folder_failed:
+                list_warning = handoff_store.LIST_NOT_CONNECTED
+            else:
+                list_warning = handoff_store.publish_day_list(self.folder, rows, day, conflicts=conflicts)
             index = {pid: i for i, (pid, _) in enumerate(people)}
             results = [run.outcomes[index[r.pid]].sides(r) for r in rows
                        if run.outcomes[index[r.pid]].state]
-            return run, counts, results, list_warning
+            return run, counts, results, list_warning, (self.folder, rows, day, conflicts)
 
         def poll_progress():
             try:
@@ -386,7 +392,7 @@ class ReviewWindow:
                       failure="查詢中斷，本機只保存了已完成的部分，請核對清單。")
 
     def finished(self, value):
-        run, counts, results, list_warning = value
+        run, counts, results, list_warning, (folder, rows, day, conflicts) = value
         summary = (f"本次匯入：有舊片 {counts['found']}、查無舊片 {counts['none']}、"
                    f"查詢失敗 {counts['failed']}（以名單筆數計）。")
         matched = sum(1 for image, _ in results if image and not image.unknown)
@@ -400,13 +406,43 @@ class ReviewWindow:
         if run.stop:
             problems.append(f"批次提前停止：{run.stop}")
         self.import_btn.configure(state="normal")
-        self.reload(force=True)
+        update_exams = bool(conflicts) and self.confirm_exams(conflicts)
+        if conflicts and not update_exams:
+            list_warning = f"{len(conflicts)} {handoff_store.LIST_EXAMS_DIFFER}"
+        if not update_exams:
+            self.reload(force=True)
         self.import_status.set(summary + "".join(sides) + "請逐筆核對，按 Enter 傳至 NAS。")
         if list_warning:
             self.import_status.set(self.import_status.get() + "\n" + list_warning.splitlines()[0])
             problems.append(list_warning)
         if problems:
             messagebox.showwarning("請核對匯入結果", "\n".join([summary, *problems]), parent=self.top)
+        if update_exams:
+            self.update_exams(folder, rows, day)
+
+    def confirm_exams(self, conflicts):
+        """Nobody else can tell which exam day is right, so the assistant decides."""
+        shown = [f"{c.pid}　{c.acc}　{c.listed} → {c.imported}" for c in conflicts[:10]]
+        if len(conflicts) > len(shown):
+            shown.append(f"…共 {len(conflicts)} 筆")
+        return messagebox.askyesno("檢查日期與 NAS 名單不同", (
+            "下列檢單今天已在 NAS 名單內，檢查日期與本次匯入不同：\n\n" + "\n".join(shown)
+            + "\n\n是否將 NAS 名單更新為本次匯入的日期？順序和批次不變。"),
+            default="no", parent=self.top)
+
+    def update_exams(self, folder, rows, day):
+        """A new version of the index with the confirmed exam days; the old version stays."""
+        before = self.import_status.get()
+
+        def done(warning):
+            self.reload(force=True)
+            self.import_status.set(before + "\n" + (
+                warning.splitlines()[0] if warning else "NAS 當日名單的檢查日期已更新。"))
+            if warning:
+                messagebox.showwarning("請核對匯入結果", warning, parent=self.top)
+
+        self.busy.run(lambda: handoff_store.publish_day_list(folder, rows, day, update_exams=True),
+                      done, lambda message: done(handoff_store.LIST_PUBLISH_FAILED + "\n原因：" + message))
 
     # ------------------------------------------------------------------ review
 
