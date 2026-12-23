@@ -152,3 +152,63 @@ def test_other_accession_or_patient_still_clears_the_draft(window):
     assert "2022/03/03" in window._comparison and "2024/05/01" not in window._comparison
     window._pid_field.setText("0099999")
     assert window._comparison == "" and window._ris_exam_day == ""
+
+
+def _status(win):
+    return win._status_banner._text_lbl.text()
+
+
+def test_failed_reload_keeps_the_draft_that_was_read_before(window, monkeypatch):
+    result = sync.Result("found", (sync.Prior("2024-05-01", "internal", "reported", "2"),), mastectomy=("L",))
+    case = sync.Case.identify(*IDS)
+    folder = sync.configured_folder()
+    sync.publish(folder, sync.read(folder, case), result, assistant=sync.ASSISTANTS[0])
+    window.apply_ris_demographics(window.demo)
+    _wait_prior(window)
+    before = (window._comparison, window._mastectomy, window._imaged_side, window._exam_side.currentData())
+    assert "2024/05/01" in before[0] and before[1:] == (("L",), "R", "R")
+
+    def offline():
+        raise OSError("NAS offline")
+
+    monkeypatch.setattr(sync, "configured_folder", offline)
+    assert window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True) is True
+    assert "正在核對助理備稿" in _status(window) and "已保留" not in _status(window)  # not known yet
+    _wait_prior(window)
+    assert (window._comparison, window._mastectomy, window._imaged_side, window._exam_side.currentData()) == before
+    assert "2024/05/01 : BI-RADS category 2" in window._report_edit.toPlainText()
+    assert "2026-12-15" in _status(window) and "無法重新核對" in _status(window)
+    assert "人工核對" in window._prior_note.text() and "全乳切除" in window._prior_note.text()
+
+    # Another accession never inherits it
+    window.apply_ris_demographics({**window.demo, "accessionNo": "MG-000002"})
+    _wait_prior(window)
+    assert window._comparison == "" and window._mastectomy == ()
+
+
+def test_date_warning_tells_what_became_of_the_draft(window, monkeypatch):
+    window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True)
+    _wait_prior(window)
+    assert "已帶入助理備稿" in _status(window) and "2026-12-15" in _status(window)
+    window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True)
+    _wait_prior(window)
+    assert "助理備稿已保留" in _status(window)
+
+    folder, case = sync.configured_folder(), sync.Case.identify(*IDS)
+    newer = sync.Result("found", (sync.Prior("2025-05-01", "internal", "reported", "1"),))
+    sync.publish(folder, sync.read(folder, case), newer, assistant=sync.ASSISTANTS[0])
+    window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True)
+    _wait_prior(window)
+    assert "助理備稿已更新" in _status(window) and "2025/05/01" in window._comparison
+
+    window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True)
+    window._set_status("other", "danger")  # said meanwhile: not replaced by the older notice
+    _wait_prior(window)
+    assert _status(window) == "other"
+
+
+def test_date_warning_without_a_draft_does_not_claim_one(window, monkeypatch):
+    monkeypatch.setattr(sync, "configured_folder", lambda: None)
+    window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True)
+    _wait_prior(window)
+    assert "已保留" not in _status(window) and "未設定舊片同步資料夾" in _status(window)

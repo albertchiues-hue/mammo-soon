@@ -450,6 +450,8 @@ class RightPcMainWindow(QWidget):
         self._imaged_side = ""
         self._mastectomy = ()
         self._prior_loading = False
+        self._prior_verified = None  # the last draft actually read for this patient and accession
+        self._date_notice = ""  # shown while the draft is read again; the result completes it
         self._order_name = ""
         self._ris_exam_day = ""  # RIS date of the exam in the fields; the date field may show another
         self._prior_loader = ComparisonLoader(self, self._apply_prior)
@@ -1058,6 +1060,8 @@ class RightPcMainWindow(QWidget):
         self._ris_exam_day = ""
         self._prior_loader.cancel()
         self._prior_loading = False
+        self._prior_verified = None
+        self._date_notice = ""
         self._prior_note.hide()
         self._order_name = ""
         self._mastectomy = ()
@@ -1087,6 +1091,20 @@ class RightPcMainWindow(QWidget):
 
     def _apply_prior(self, result):
         self._prior_loading = False
+        notice, self._date_notice = self._date_notice, ""
+        kept = self._prior_verified
+        if not result.verified and kept is not None and kept.block:
+            # Reading the same case again failed. That says nothing against what was read before
+            self._prior_note.setText("　".join(filter(None, [
+                "無法重新核對助理資料，保留先前讀到的備稿，請人工核對", kept.reference])))
+            self._prior_note.show()
+            if notice:
+                self._set_status(f"{notice}無法重新核對助理資料，保留先前讀到的備稿，請人工核對。", "warning")
+            return
+        if result.verified:
+            self._prior_verified = result
+        if notice:
+            self._set_status(notice + self._draft_outcome(result, kept), "warning")
         message = result.message
         if self._report_manual_override:
             message = "保留現有報告，請確認比較段"
@@ -1097,6 +1115,12 @@ class RightPcMainWindow(QWidget):
         self._imaged_side = result.imaged_side or self._exam_side.currentData()
         self._exam_side.setCurrentIndex(self._exam_side.findData(self._imaged_side))
         self._regenerate_report()
+
+    @staticmethod
+    def _draft_outcome(result, before=None) -> str:
+        if not result.verified or not result.block or before is None:
+            return result.message + "。"
+        return "助理備稿已保留。" if result == before else "助理備稿已更新，請重新核對。"
 
     def _regenerate_report(self) -> None:
         self._refresh_odt_route()
@@ -1115,6 +1139,7 @@ class RightPcMainWindow(QWidget):
             self._suppress_report_dirty = False
 
     def _set_status(self, msg: str, tone: str = "success") -> None:
+        self._date_notice = ""  # a newer message must not be replaced by the older notice
         self._status_banner.set_message(msg, tone=tone)
 
     def _set_ris_remark(self, remark: str) -> None:
@@ -1508,11 +1533,15 @@ class RightPcMainWindow(QWidget):
         applied = f"已套用左側工作站 {n} 筆病灶{pid_note}。"
         study_day = mammo_ris_inject.normalize_ris_date(str(meta.get("studyDate") or ""))
         if study_day and self._ris_exam_day and study_day != self._ris_exam_day:
-            self._set_status(
-                f"{applied}左機影像日期 {study_day} 與 RIS 檢查日期 {self._ris_exam_day} 不同，"
-                "請確認攝影日期；助理備稿已保留。",
-                "warning",
+            notice = (
+                f"{applied}左機影像日期 {study_day} 與 RIS 檢查日期 {self._ris_exam_day} 不同，請確認攝影日期；"
             )
+            if self._prior_loading:
+                self._set_status(notice + "正在核對助理備稿。", "warning")
+                self._date_notice = notice
+            else:
+                draft = "助理備稿已保留。" if self._comparison else "目前沒有助理備稿。"
+                self._set_status(notice + draft, "warning")
         else:
             self._set_status(applied, "success")
         return True

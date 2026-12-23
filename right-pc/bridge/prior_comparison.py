@@ -10,6 +10,7 @@ class Lookup:
     reference: str = ""
     imaged_side: str = ""
     mastectomy: tuple[str, ...] = ()
+    verified: bool = True  # False: the shared folder gave no usable answer, not even "no draft"
 
 
 NO_PRIOR_REASONS = {"first": "第一次篩檢", "none": "無法取得舊片", "failed": "無法獲知是否有舊片"}
@@ -47,14 +48,14 @@ def lookup(pid, accession, exam):
     try:
         case = sync.Case.identify(pid, accession, exam)
     except ValueError:
-        return Lookup("檢查資料不完整，請人工核對舊片")
+        return Lookup("檢查資料不完整，請人工核對舊片", verified=False)
     try:
         folder = sync.configured_folder()
         if not folder:
-            return Lookup("未設定舊片同步資料夾，請人工核對")
+            return Lookup("未設定舊片同步資料夾，請人工核對", verified=False)
         snapshot = sync.read(folder, case)
     except (ValueError, OSError):
-        return Lookup("無法核對助理資料，請人工核對舊片")
+        return Lookup("無法核對助理資料，請人工核對舊片", verified=False)
     result = snapshot.result
     if not result:
         return Lookup("尚無助理備稿，請人工核對舊片")
