@@ -1,8 +1,8 @@
 """Takes search requests from COM and the clipboard and runs them one at a time.
 
 Both routes share one lock and one memory of request ids, so a request that arrives twice
-(a lost COM reply followed by the clipboard fallback) is searched once. They also share the time
-of the newest message, so an older order still on the clipboard cannot replace a newer one.
+(a lost COM reply followed by the clipboard fallback) is searched once. They also share the place of
+the newest message, so an older order still on the clipboard cannot replace a newer one.
 """
 
 from __future__ import annotations
@@ -19,11 +19,14 @@ from workstation.search_packet import (
     PacketError,
     SearchRequest,
     decode_request,
+    origin_of,
     request_id_of,
     utc_ticks,
 )
 
-_REMEMBERED_IDS = 256
+# Far more than one run of the program sees; after that nobody can say any more what never arrived
+_REMEMBERED_IDS = 20_000
+_REMEMBERED_SENDERS = 64
 
 
 class ReceiverEvent(NamedTuple):
@@ -44,13 +47,14 @@ class SearchControl:
         self._lock = lock
         self.cancelled = False  # both are written with the lock held
         self.opening = False
+        self.only_find = False  # the user changed "open the images" during this search; final too
 
     def __call__(self) -> bool:
         return self.cancelled
 
     def begin_opening(self) -> bool:
         with self._lock:
-            if self.cancelled:
+            if self.cancelled or self.only_find:
                 return False
             self.opening = True
             return True
@@ -96,8 +100,11 @@ class SearchReceiver:
         self._control = SearchControl(self._lock)  # of the running search; every search has its own
         # Kept while receiving is off: an older order may still arrive after it is on again
         self._newest_ticks = 0
+        # The newest request number of every sender; the last one is the right PC that is running now
+        self._newest_numbers: OrderedDict[str, int] = OrderedDict()
         # False: this request has certainly not opened anything and will not
         self._seen: OrderedDict[str, bool] = OrderedDict()
+        self._forgot = False  # an id had to be dropped from _seen
         self._last_bad = ""
         self._clip_seq = 0
 
@@ -144,10 +151,17 @@ class SearchReceiver:
             if blocked:
                 self._call_off()
 
+    def forbid_opening(self) -> None:
+        """The search running now may only find the patient, whatever is allowed again later."""
+        with self._lock:
+            self._control.only_find = True
+
     def _call_off(self) -> None:
         """Under the lock: the waiting request is dropped and the running search ends early."""
         self._drop_waiting()
         self._control.cancelled = True
+        if self._running is not None and not self._control.opening:
+            self._remember(self._running.request_id, False)
 
     def _drop_waiting(self) -> None:
         dropped, self._waiting = self._waiting, None
@@ -156,18 +170,22 @@ class SearchReceiver:
 
     # --- requests ---
     def submit(self, packet: str) -> str:
-        """A request from COM. Never blocks; returns the search_ack status."""
+        """A request from COM. Never blocks; returns the search_ack status. For an id that was here
+        before: "duplicate" when it is being searched for or was, "cancelled" when it was given up
+        without opening anything and will not be searched for under this id."""
         return self._take(packet)
 
     def cancel(self, request_id: str) -> str:
         """RIS left this order without a new one to open. Never blocks; returns the cancel_ack status:
 
-        "cancelled"  it had not clicked on the patient yet and will not
-        "unknown"    it never got that far, or never arrived
-        "opening"    too late: it is clicking, or checking the images it just opened
-        "finished"   too late: the search is over
+        "cancelled"     it had not clicked on the patient and will not
+        "not_received"  it never arrived since this program was started, and is refused from now on
+        "unknown"       not remembered, which proves nothing
+        "opening"       too late: it is clicking, or checking the images it just opened
+        "finished"      too late: the search is over
 
-        Only after the first two may the right PC send the same order again by itself.
+        Only after the first two may the right PC send the same order again by itself. It has to
+        check itself that this is still the program it sent the request to.
         """
         with self._lock:
             if self._waiting is not None and self._waiting.request_id == request_id:
@@ -179,10 +197,11 @@ class SearchReceiver:
                     return "opening"
                 self._remember(request_id, False)
                 return "cancelled"
-            if self._seen.get(request_id, False):
-                return "finished"
+            if request_id in self._seen:
+                return "finished" if self._seen[request_id] else "cancelled"
             self._remember(request_id, False)  # a late copy from the clipboard is not wanted
-            return "unknown"
+            self._note_number(request_id)
+            return "unknown" if self._forgot else "not_received"
 
     def poll_clipboard(self) -> None:
         """Call regularly from one thread while enabled."""
@@ -216,11 +235,11 @@ class SearchReceiver:
 
         with self._lock:
             if request.request_id in self._seen:
-                return "duplicate"
-            # A newest time that could not even be accepted now is from before the clock was set back
-            if request.ticks < self._newest_ticks <= utc_ticks() + MAX_CLOCK_SKEW_TICKS:
+                return "duplicate" if self._seen[request.request_id] else "cancelled"
+            if self._outdated(request):
                 return "stale"
             self._newest_ticks = request.ticks
+            self._note_number(request.request_id)
             if not self._enabled:
                 return "disabled"
             if self._paused:
@@ -236,6 +255,30 @@ class SearchReceiver:
         self._spawn(lambda: self._work(request, control))
         return "accepted"
 
+    def _outdated(self, request: SearchRequest) -> bool:
+        """Under the lock: is this about an order RIS has left?"""
+        origin = origin_of(request.request_id)
+        if origin is not None and origin.sender in self._newest_numbers:
+            if origin.sender != next(reversed(self._newest_numbers)):
+                return True  # the right PC has been restarted since
+            return origin.number < self._newest_numbers[origin.sender]
+        # A sender not heard of yet, or none given: only the time tells. A newest time that could not
+        # even be accepted now is from before the clock was set back
+        return request.ticks < self._newest_ticks <= utc_ticks() + MAX_CLOCK_SKEW_TICKS
+
+    def _note_number(self, request_id: str) -> None:
+        """Under the lock: nothing older than this request is wanted any more."""
+        origin = origin_of(request_id)
+        if origin is None:
+            return
+        newest = self._newest_numbers
+        if origin.sender not in newest:
+            newest[origin.sender] = origin.number
+            while len(newest) > _REMEMBERED_SENDERS:
+                newest.popitem(last=False)
+        elif origin.number > newest[origin.sender]:
+            newest[origin.sender] = origin.number
+
     def _begin(self, request: SearchRequest) -> SearchControl:
         """Under the lock: `request` is now the running one."""
         self._running, self._control = request, SearchControl(self._lock)
@@ -246,6 +289,7 @@ class SearchReceiver:
         self._seen.move_to_end(rid)
         while len(self._seen) > _REMEMBERED_IDS:
             self._seen.popitem(last=False)
+            self._forgot = True
 
     def _skip_clipboard(self) -> None:
         """Whatever is on the clipboard now was not meant for this moment."""

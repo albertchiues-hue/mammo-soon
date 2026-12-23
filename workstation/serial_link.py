@@ -3,19 +3,21 @@
 Protocol (NDJSON lines terminated by '\\n' at 115200 bps, 8N1). Reports go left to right and
 search requests right to left over the same cable at the same time:
 
-  Left -> Right ping:       {"mammo_serial": 1, "type": "ping", "listening": true|false}
+  Left -> Right ping:       {"mammo_serial": 1, "type": "ping", "listening": true|false, "session": "<hex>"}
   Right -> Left pong:       {"mammo_serial": 1, "type": "pong", "app": "MammoSoonRight"}
   Left -> Right payload:    {"mammo_serial": 1, "type": "payload", "id": "<id>", "payload": "MAMMO_HELPER_V1:..."}
   Right -> Left ack:        {"mammo_serial": 1, "type": "ack", "id": "<id>", "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
   Right -> Left search:     {"mammo_serial": 1, "type": "search", "id": "<request id>", "packet": "MAMMO_SEARCH_V1:..."}
-  Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>",
-                             "status": "accepted|duplicate|stale|busy|paused|disabled|invalid|error"}
+  Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>", "session": "<hex>",
+                             "status": "accepted|duplicate|cancelled|stale|busy|paused|disabled|invalid|error"}
   Right -> Left cancel:     {"mammo_serial": 1, "type": "search_cancel", "id": "<request id>"}
-  Left -> Right cancel_ack: {"mammo_serial": 1, "type": "cancel_ack", "id": "<request id>",
-                             "status": "cancelled|unknown|opening|finished|disabled|error"}
+  Left -> Right cancel_ack: {"mammo_serial": 1, "type": "cancel_ack", "id": "<request id>", "session": "<hex>",
+                             "status": "cancelled|not_received|unknown|opening|finished|disabled|error"}
 
 "listening" is the workstation's offer to take searches. It is repeated as a heartbeat, so the
 right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
+"session" is new for every run of the workstation program, which remembers searches only that long:
+"I never received it" says nothing when it comes from another session than the search was sent to.
 Either side may be an older version: unknown fields and frame types are ignored.
 """
 
@@ -31,6 +33,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Callable, Iterator
 
 from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
@@ -480,6 +483,7 @@ class WorkstationComLink:
         self._listener_lock = threading.Lock()
         self._listener: _Listener | None = None
         self._closed = False
+        self.session = uuid.uuid4().hex  # one link per run of the program, like the searches it remembers
 
     # --- port handling (callers hold _port_lock) ---
     def _candidate_ports(self, port_setting: str) -> list[str]:
@@ -534,7 +538,7 @@ class WorkstationComLink:
     def _ping(self, channel: SerialChannel, listening: bool | None = None) -> bool:
         offer = self._listener is not None if listening is None else listening
         reply = channel.request(
-            {"mammo_serial": 1, "type": "ping", "listening": offer},
+            {"mammo_serial": 1, "type": "ping", "listening": offer, "session": self.session},
             lambda m: m.get("type") == "pong" and m.get("app") == APP_RIGHT_ID,
             self._ping_timeout_s,
         )
@@ -567,16 +571,19 @@ class WorkstationComLink:
                 status = listener.handle(str(msg.get("packet") or ""))
             except Exception:
                 status = "error"
-        channel.send({"mammo_serial": 1, "type": "search_ack", "id": str(msg.get("id") or ""), "status": status})
+        self._answer(channel, "search_ack", str(msg.get("id") or ""), status)
 
     def _answer_cancel(self, channel: SerialChannel, msg: dict[str, Any]) -> None:
         listener, rid = self._listener, str(msg.get("id") or "")
-        # Never "unknown" from here: that would say for certain that nothing was opened
+        # Never "not_received" from here: that would say for certain that nothing was opened
         try:
             status = listener.cancel(rid) if listener is not None and listener.cancel is not None else "disabled"
         except Exception:
             status = "error"
-        channel.send({"mammo_serial": 1, "type": "cancel_ack", "id": rid, "status": status})
+        self._answer(channel, "cancel_ack", rid, status)
+
+    def _answer(self, channel: SerialChannel, kind: str, rid: str, status: str) -> None:
+        channel.send({"mammo_serial": 1, "type": kind, "id": rid, "status": status, "session": self.session})
 
     # --- taking searches ---
     def start_listening(
@@ -791,6 +798,8 @@ class SearchSendResult:
 
     status: str  # a search_ack status, or "no_listener" | "write_failed" | "ack_timeout"
     port: str = ""
+    # Some port, not necessarily `port`, may have taken this search without us seeing its answer
+    uncertain: bool = False
 
     @property
     def ok(self) -> bool:
@@ -803,11 +812,30 @@ class _RightPort:
     def __init__(self, channel: SerialChannel) -> None:
         self.channel = channel
         self.listening_until = 0.0
+        self.session = ""  # of the workstation program there; an older one does not tell
         self.payloads: queue.Queue[tuple[str, str] | None] = queue.Queue()
 
     @property
     def listening(self) -> bool:
         return self.channel.is_open and time.monotonic() < self.listening_until
+
+
+# Answers that also settle an earlier, unanswered attempt with the same id: the workstation looks
+# the id up before it says any of these
+NOT_TAKEN = frozenset({"cancelled", "stale", "busy", "paused"})
+# Answers that at least say that this very message was not taken
+REFUSED = NOT_TAKEN | {"disabled", "invalid"}
+# Of several answers to a cancel the first of these counts; all others say that nobody can tell
+_CANCEL_ORDER = ("opening", "", "finished", "cancelled", "not_received")
+
+
+@dataclass
+class _SentSearch:
+    """One search on one port."""
+
+    port: _RightPort
+    session: str  # of the program that was there then
+    uncertain: bool = False
 
 
 class SerialReceiverManager:
@@ -845,7 +873,7 @@ class SerialReceiverManager:
         self._active_ports: dict[str, threading.Thread] = {}
         self._open_ports: dict[str, _RightPort] = {}
         # Where each recent search was sent, whether or not it was answered
-        self._search_ports: OrderedDict[str, list[_RightPort]] = OrderedDict()
+        self._sent: OrderedDict[str, list[_SentSearch]] = OrderedDict()
 
     def active_ports(self) -> list[str]:
         with self._ctl_lock:
@@ -966,6 +994,7 @@ class SerialReceiverManager:
             return
         mtype = msg.get("type")
         if mtype == "ping":
+            rp.session = str(msg.get("session") or "")
             rp.listening_until = time.monotonic() + LISTENING_TTL_S if msg.get("listening") is True else 0.0
             rp.channel.send({"mammo_serial": 1, "type": "pong", "app": APP_RIGHT_ID})
         elif mtype == "payload":
@@ -1008,53 +1037,113 @@ class SerialReceiverManager:
         return [rp.channel.port for rp in self._listening()]
 
     def send_search(self, packet: str) -> SearchSendResult:
-        """Send a MAMMO_SEARCH_V1 packet to the listening workstation and wait for its answer."""
+        """Send a MAMMO_SEARCH_V1 packet to the listening workstation and wait for its answer.
+
+        When a port does not answer the next one is tried. The unanswered one may have taken the
+        search all the same, which the result says, however the next one answers."""
         rid = request_id_of(packet)
-        result = SearchSendResult("no_listener")
+        status, port = "no_listener", ""
         for rp in self._listening():
-            self._note_search(rid, rp)  # first: it may arrive although we see no reply
+            sent = self._note_search(rid, rp)  # first: it may arrive although we see no reply
+            before, sent.uncertain = sent.uncertain, True
+            port = rp.channel.port
             try:
                 reply = rp.channel.request(
                     {"mammo_serial": 1, "type": "search", "id": rid, "packet": packet},
                     lambda m: m.get("type") == "search_ack" and str(m.get("id") or "") == rid,
                     self._search_ack_timeout_s,
                 )
+                status = "ack_timeout" if reply is None else str(reply.get("status") or "error")
             except Exception:
-                reply = None
-                result = SearchSendResult("write_failed", rp.channel.port)
-            else:
-                if reply is None:
-                    result = SearchSendResult("ack_timeout", rp.channel.port)
-            if reply is not None:
-                return SearchSendResult(str(reply.get("status") or "error"), rp.channel.port)
-            rp.listening_until = 0.0  # not trusted again until its next heartbeat
-        return result
-
-    def _note_search(self, rid: str, rp: _RightPort) -> None:
+                reply, status = None, "write_failed"
+            if reply is None:
+                rp.listening_until = 0.0  # not trusted again until its next heartbeat
+                continue
+            same = bool(sent.session) and str(reply.get("session") or "") == sent.session
+            if status in ("accepted", "duplicate") or (status in NOT_TAKEN and same):
+                sent.uncertain = False
+            elif status in REFUSED:
+                sent.uncertain = before
+            break
         with self._ctl_lock:
-            ports = self._search_ports.setdefault(rid, [])
-            if rp not in ports:
-                ports.append(rp)
-            while len(self._search_ports) > _REMEMBERED_SEARCHES:
-                self._search_ports.popitem(last=False)
+            uncertain = any(sent.uncertain for sent in self._sent.get(rid, ()))
+        return SearchSendResult(status, port, uncertain)
+
+    def _note_search(self, rid: str, rp: _RightPort) -> _SentSearch:
+        """The record of this search on this port, for the program that is there now."""
+        with self._ctl_lock:
+            records = self._sent.setdefault(rid, [])
+            for sent in records:
+                if sent.port is rp and sent.session == rp.session:
+                    return sent
+            sent = _SentSearch(rp, rp.session)
+            records.append(sent)
+            while len(self._sent) > _REMEMBERED_SEARCHES:
+                self._sent.popitem(last=False)
+            return sent
 
     def cancel_search(self, request_id: str) -> str:
-        """Call off a search whose images are not open yet. Returns the cancel_ack status, or
-        "no_listener" when no workstation answered (an older one does not know the message).
+        """Call off a search whose images are not open yet, on every port that may have it.
 
-        The port the search went out on is asked first, also when its reply was lost and the port
-        therefore does not count as listening until the next heartbeat."""
+        Returns a cancel_ack status that holds for all of them: "opening" when any has begun, and
+        "cancelled", "not_received" or "finished" only when each has said something of the kind. A
+        port that is gone or does not answer makes it "no_listener", an answer that proves nothing
+        makes it "unknown".
+
+        Ports the search went out on are asked also when their reply was lost and they therefore do
+        not count as listening until the next heartbeat. The other listening ones are asked too:
+        the search may have reached them by clipboard."""
         with self._ctl_lock:
-            ports = [rp for rp in self._search_ports.get(request_id, ()) if rp.channel.is_open]
-        for rp in ports + [rp for rp in self._listening() if rp not in ports]:
-            try:
-                reply = rp.channel.request(
-                    {"mammo_serial": 1, "type": "search_cancel", "id": request_id},
-                    lambda m: m.get("type") == "cancel_ack" and str(m.get("id") or "") == request_id,
-                    self._search_ack_timeout_s,
-                )
-            except Exception:
-                reply = None
-            if reply is not None:
-                return str(reply.get("status") or "unknown")
-        return "no_listener"
+            records = list(self._sent.get(request_id, ()))
+            open_ports = [rp for rp in self._open_ports.values() if rp.channel.is_open]
+        answers: dict[int, tuple[str, str]] = {}  # by port: status and session
+
+        def ask(rp: _RightPort) -> tuple[str, str]:
+            if id(rp) not in answers:
+                answers[id(rp)] = self._ask_to_cancel(rp, request_id)
+            return answers[id(rp)]
+
+        results = []
+        for sent in records:
+            rp = sent.port
+            if not rp.channel.is_open:  # plugged in again: the same program at another port
+                same = [other for other in open_ports if sent.session and other.session == sent.session]
+                if not same:
+                    results.append("no_listener")
+                    continue
+                rp = same[0]
+            status, session = ask(rp)
+            # That nothing was opened can only be said by the program the search was sent to. An older
+            # version, which has no session, says "cancelled" also when it is opening the images
+            if status in ("cancelled", "not_received") and not (session and session == sent.session):
+                status = "unknown"
+            results.append(status)
+        for rp in self._listening():
+            if id(rp) in answers:
+                continue
+            status, _ = ask(rp)
+            if status in ("opening", "finished"):
+                results.append(status)
+            elif not records:
+                # It may have had the search by clipboard before it was started again
+                results.append("no_listener" if status == "no_listener" else "unknown")
+        if not results:
+            return "no_listener"
+
+        def rank(status: str) -> int:
+            return _CANCEL_ORDER.index(status if status in _CANCEL_ORDER else "")
+
+        return min(results, key=rank)
+
+    def _ask_to_cancel(self, rp: _RightPort, request_id: str) -> tuple[str, str]:
+        try:
+            reply = rp.channel.request(
+                {"mammo_serial": 1, "type": "search_cancel", "id": request_id},
+                lambda m: m.get("type") == "cancel_ack" and str(m.get("id") or "") == request_id,
+                self._search_ack_timeout_s,
+            )
+        except Exception:
+            reply = None
+        if reply is None:
+            return "no_listener", ""
+        return str(reply.get("status") or "unknown"), str(reply.get("session") or "")

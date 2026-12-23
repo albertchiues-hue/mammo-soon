@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 
 import pytest
 from test_serial_link import MockSerialBus
 
-from workstation import search_packet
+from workstation import search_packet, search_receiver, serial_link
 from workstation.local_search import SearchOutcome
 from workstation.schema import encode_payload
-from workstation.search_packet import PacketError, SearchRequest, decode_request, encode_request, request_id_of
+from workstation.search_packet import (
+    PacketError, SearchRequest, decode_request, encode_request, origin_of, request_id_of,
+)
 from workstation.search_receiver import SearchReceiver
 from workstation.serial_link import SerialReceiverManager, WorkstationComLink
 
@@ -336,7 +339,7 @@ def test_cancel_stops_the_running_or_waiting_search_and_a_late_copy() -> None:
     bench.work()
     assert seen == [True] and [r.accession for r in bench.ran] == ["1"]
     # Never arrived by COM; its copy is still on the clipboard
-    assert bench.receiver.cancel(third.request_id) == "unknown"
+    assert bench.receiver.cancel(third.request_id) == "not_received"
     bench.clip.put(encode_request(third))
     bench.receiver.poll_clipboard()
     assert not bench.jobs
@@ -408,7 +411,7 @@ def test_a_search_reported_as_cancelled_can_no_longer_click() -> None:
     bench.outcome = SearchOutcome("superseded", "x")
     bench.receiver.submit(encode_request(request))
     bench.work()
-    assert clicked == [False] and bench.receiver.cancel(request.request_id) == "unknown"
+    assert clicked == [False] and bench.receiver.cancel(request.request_id) == "cancelled"
 
 
 @pytest.mark.parametrize("interrupt", ["set_blocked", "set_paused"])
@@ -423,7 +426,104 @@ def test_requests_dropped_by_the_report_window_were_never_searched(interrupt) ->
     bench.receiver.submit(encode_request(first))
     bench.work()
     assert [r.accession for r in bench.ran] == ["1"]
-    assert [bench.receiver.cancel(r.request_id) for r in (first, second)] == ["unknown", "unknown"]
+    # M06: not "duplicate", which the right PC would show as accepted
+    assert [bench.receiver.submit(encode_request(r)) for r in (first, second)] == ["cancelled", "cancelled"]
+    assert [bench.receiver.cancel(r.request_id) for r in (first, second)] == ["cancelled", "cancelled"]
+
+
+def test_a_search_being_called_off_does_not_count_as_accepted_any_more() -> None:
+    bench, request, answers = Bench(), new_request("1"), []
+
+    def during(control) -> None:
+        bench.receiver.set_blocked(True)  # the report window; the search has not noticed yet
+        answers.append(bench.receiver.submit(encode_request(request)))
+        answers.append(control.begin_opening())
+
+    bench.during, bench.outcome = during, SearchOutcome("superseded", "x")
+    bench.receiver.submit(encode_request(request))
+    bench.work()
+    assert answers == ["cancelled", False]
+
+
+def test_a_forgotten_request_is_not_reported_as_never_received(monkeypatch) -> None:
+    monkeypatch.setattr(search_receiver, "_REMEMBERED_IDS", 3)
+    bench, first = Bench(), new_request("0")
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+    for accession in "123":
+        bench.receiver.submit(encode_request(new_request(accession)))
+        bench.work()
+    assert bench.receiver.cancel(first.request_id) == "unknown"
+    assert bench.receiver.cancel(new_request("9").request_id) == "unknown"
+
+
+def test_opening_forbidden_during_a_search_is_final_for_that_search_only() -> None:
+    bench, may = Bench(), []
+
+    def during(control) -> None:
+        if len(bench.ran) == 1:
+            bench.receiver.forbid_opening()
+        may.append((control(), control.only_find, control.begin_opening()))
+
+    bench.during = during
+    for accession in "12":
+        bench.receiver.submit(encode_request(new_request(accession)))
+        bench.work()
+    assert may == [(False, True, False), (False, False, True)]
+
+
+# ---------------------------------------------------------------- the order of requests
+
+
+def other_sender(request: SearchRequest, sender: str) -> SearchRequest:
+    return SearchRequest(sender + request.request_id[12:], request.patient_id, request.accession, request.study_date)
+
+
+def test_request_ids_carry_the_sender_and_a_rising_number() -> None:
+    first, second = origin_of(new_request().request_id), origin_of(new_request().request_id)
+    assert first.sender == second.sender and second.number == first.number + 1
+    assert uuid.UUID(new_request().request_id).version == 8
+    assert origin_of(uuid.uuid4().hex) is None and origin_of("0" * 32) is None  # tools/RisSearchSender.ps1
+
+
+@pytest.mark.parametrize("clock", [0, 500, -300])
+def test_an_older_order_stamped_again_later_is_still_the_older_one(clock) -> None:
+    """W03: the retry renews the time; its place among the orders stays, whatever the clock does."""
+    bench = Bench()
+    older, newer = new_request("1"), new_request("2")
+    now = search_packet.utc_ticks()
+    assert bench.receiver.submit(encode_request(newer, now)) == "accepted"
+    bench.work()
+    late = encode_request(older, now + 1 + clock * 10_000_000)
+    assert bench.receiver.submit(late) == "stale"
+    bench.clip.put(late)
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs
+    # And a newer one is taken although its clock is behind
+    assert bench.receiver.submit(encode_request(new_request("3"), now - 60 * 10_000_000)) == "accepted"
+
+
+def test_orders_of_a_right_pc_that_was_restarted_are_over() -> None:
+    bench = Bench()
+    before = [other_sender(new_request(a), "a" * 12) for a in "12"]
+    after = other_sender(new_request("3"), "b" * 12)
+    assert bench.receiver.submit(encode_request(before[0])) == "accepted"
+    bench.work()
+    assert bench.receiver.submit(encode_request(after)) == "accepted"
+    bench.work()
+    assert bench.receiver.submit(encode_request(before[1])) == "stale"  # stamped later than `after`
+    # One that was never heard of before is told by its time
+    unheard = encode_request(other_sender(new_request("4"), "c" * 12), search_packet.utc_ticks() - 600_000_000)
+    assert bench.receiver.submit(unheard) == "stale"
+
+
+def test_cancel_also_outdates_what_was_sent_before_the_cancelled_request() -> None:
+    bench = Bench()
+    first, second = new_request("1"), new_request("2")
+    assert bench.receiver.cancel(second.request_id) == "not_received"
+    bench.clip.put(encode_request(first))
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs and bench.receiver.submit(encode_request(first)) == "stale"
 
 
 def test_unsafe_outcome_stops_receiving() -> None:
@@ -520,7 +620,9 @@ def test_cancel_over_com_and_to_a_workstation_that_does_not_know_it(cable) -> No
     asked = []
     cable.left.start_listening(lambda _packet: "accepted", "auto", lambda rid: asked.append(rid) or "cancelled")
     assert wait_for(cable.right.listening_ports)
-    assert cable.right.cancel_search("a" * 32) == "cancelled" and asked == ["a" * 32]
+    request = new_request()
+    assert cable.right.send_search(encode_request(request)).ok
+    assert cable.right.cancel_search(request.request_id) == "cancelled" and asked == [request.request_id]
     cable.left._answer_cancel = lambda *_a: None  # an older version ignores the message
     assert cable.right.cancel_search("b" * 32) == "no_listener"
     assert cable.right.send_search(encode_request(new_request())).ok  # and still counts as listening
@@ -555,9 +657,102 @@ def test_workstation_that_cannot_tell_never_says_that_nothing_was_opened(cable) 
 
     cable.left.start_listening(lambda _packet: "accepted", "auto", broken)
     assert wait_for(cable.right.listening_ports)
-    assert cable.right.cancel_search("a" * 32) == "error"
+    request = new_request()
+    assert cable.right.send_search(encode_request(request)).ok
+    assert cable.right.cancel_search(request.request_id) == "error"
     cable.left._listener = None
-    assert cable.right.cancel_search("a" * 32) == "disabled"
+    assert cable.right.cancel_search(request.request_id) == "disabled"
+
+
+@pytest.mark.parametrize("answer", ["cancelled", "not_received", "unknown"])
+def test_a_restarted_or_older_workstation_does_not_know_what_was_opened(cable, answer) -> None:
+    """M06: only the program that got the search can say that nothing was opened."""
+    cable.left.start_listening(lambda _packet: "accepted", "auto", lambda _rid: answer)
+    assert wait_for(cable.right.listening_ports)
+    first, second = new_request("1"), new_request("2")
+    assert cable.right.send_search(encode_request(first)).ok
+    assert cable.right.cancel_search(first.request_id) == answer
+    assert cable.right.send_search(encode_request(second)).ok
+    for session in ("f" * 32, ""):  # started again; a version that does not tell
+        cable.left.session = session
+        assert cable.right.cancel_search(second.request_id) == "unknown"
+    # Sent by clipboard only, so nobody knows to which program
+    assert cable.right.cancel_search(new_request("3").request_id) == "unknown"
+
+
+class FakePort:
+    """One listening COM port of the right PC whose workstation answers as told; None: not at all."""
+
+    def __init__(self, manager, name: str, session: str, *answers) -> None:
+        self.port, self.session, self.is_open = name, session, True
+        self.answers, self.cancel_answer, self.asked = list(answers), "cancelled", []
+        right = serial_link._RightPort(self)
+        right.session, right.listening_until = session, float("inf")
+        self.right = right
+        manager._open_ports[name] = right
+
+    def request(self, frame, _matches, _timeout):
+        if frame["type"] == "search_cancel":
+            self.asked.append(frame["id"])
+            status = self.cancel_answer
+        else:
+            status = self.answers.pop(0)
+            if isinstance(status, Exception):
+                raise status
+        return None if status is None else {"status": status, "session": self.session, "id": frame["id"]}
+
+
+@pytest.mark.parametrize("silence", [None, OSError("unplugged")])
+@pytest.mark.parametrize("second_answer", ["busy", "accepted", "disabled", "paused"])
+def test_answer_of_a_second_port_does_not_hide_the_silent_first_one(silence, second_answer) -> None:
+    """M02: port 1 took the search and its answer was lost."""
+    manager = SerialReceiverManager(lambda *_a: {})
+    first = FakePort(manager, "COM1", "1" * 32, silence)
+    second = FakePort(manager, "COM2", "2" * 32, second_answer)
+    request = new_request()
+    sent = manager.send_search(encode_request(request))
+    assert (sent.status, sent.port, sent.uncertain) == (second_answer, "COM2", True)
+    second.cancel_answer = "not_received"
+    for answer, expected in (
+        (None, "no_listener"), ("unknown", "unknown"), ("opening", "opening"), ("cancelled", "cancelled"),
+        ("finished", "finished"),
+    ):
+        first.cancel_answer = answer
+        assert manager.cancel_search(request.request_id) == expected
+    assert len(first.asked) == len(second.asked) == 5
+    second.cancel_answer = "opening"  # what any of them has opened counts
+    assert manager.cancel_search(request.request_id) == "opening"
+
+
+def test_uncertain_port_is_settled_only_by_its_own_program() -> None:
+    manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
+    port = FakePort(manager, "COM1", "1" * 32, None, "disabled", "busy", None, "busy")
+    packet = encode_request(request)
+
+    def send() -> tuple[str, bool]:
+        port.right.listening_until = float("inf")
+        result = manager.send_search(packet)
+        return result.status, result.uncertain
+
+    assert send() == ("ack_timeout", True)
+    assert send() == ("disabled", True)  # nobody looked whether it is known
+    assert send() == ("busy", False)     # it would have said that it has it
+    assert send() == ("ack_timeout", True)
+    port.session = port.right.session = "2" * 32  # started again: does not know what it did before
+    assert send() == ("busy", True)
+
+
+def test_replugged_workstation_is_asked_at_its_new_port() -> None:
+    manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
+    old = FakePort(manager, "COM1", "1" * 32, None)
+    assert manager.send_search(encode_request(request)).uncertain
+    old.is_open = False
+    assert manager.cancel_search(request.request_id) == "no_listener"
+    other = FakePort(manager, "COM3", "3" * 32)
+    other.cancel_answer = "not_received"
+    assert manager.cancel_search(request.request_id) == "no_listener"  # another workstation cannot tell
+    FakePort(manager, "COM2", "1" * 32)
+    assert manager.cancel_search(request.request_id) == "cancelled"
 
 
 def test_no_listener_is_known_without_waiting(cable) -> None:

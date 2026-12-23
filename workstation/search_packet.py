@@ -5,19 +5,26 @@ tools/RisSearchSender.ps1 and tools/LocalSearchTrial.ps1:
 
     MAMMO_SEARCH_V1:<32 hex request id>|<UTC .NET ticks>|<patient id>|<image accession>|<yyyy-MM-dd>
 
-The request id names one request, however often and by whichever route it is sent. The ticks also
-order the requests: the right PC sends one at a time and never stamps two messages alike, so a
-message with earlier ticks than one already seen is about an order RIS has left.
+The request id names one request, however often and by whichever route it is sent. Ids made here are
+UUIDs of version 8 (the version for one's own layout) that also say which run of the right-PC app
+sent the request and the how manieth it is:
+
+    <12 hex sender><8><000><8><15 hex number>
+
+Requests of one sender are ordered by that number, which a retry keeps, so neither a renewed time nor
+a corrected clock changes the order. Other programs send random ids; those are ordered by the ticks.
 """
 
 from __future__ import annotations
 
 import datetime
+import itertools
 import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 SEARCH_PREFIX = "MAMMO_SEARCH_V1:"
 _TICKS_PER_SECOND = 10_000_000
@@ -26,6 +33,7 @@ _UNIX_EPOCH_TICKS = 621_355_968_000_000_000  # DateTime(1970, 1, 1).Ticks
 
 _RE_IDENTIFIER = re.compile(r"[A-Za-z0-9-]{1,40}")
 _RE_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+_RE_ORDERED_ID = re.compile(r"([0-9a-f]{12})80008([0-9a-f]{15})")
 _RE_TICKS = re.compile(r"[0-9]{1,19}")
 _RE_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -55,6 +63,27 @@ def next_stamp() -> int:
         return _last_stamp
 
 
+_SENDER = uuid.uuid4().hex[:12]  # this run of the program
+_numbers = itertools.count(1)
+
+
+class Origin(NamedTuple):
+    """Which run of the right-PC app made a request, and its place among the requests of that run."""
+
+    sender: str
+    number: int
+
+
+def new_request_id() -> str:
+    return f"{_SENDER}80008{next(_numbers):015x}"
+
+
+def origin_of(request_id: str) -> Origin | None:
+    """None for the random id of another program."""
+    match = _RE_ORDERED_ID.fullmatch(request_id)
+    return Origin(match.group(1), int(match.group(2), 16)) if match else None
+
+
 def valid_identifier(value: object) -> bool:
     """Chart number or accession: 1-40 half-width letters, digits and hyphens."""
     return isinstance(value, str) and _RE_IDENTIFIER.fullmatch(value) is not None
@@ -80,7 +109,7 @@ class SearchRequest:
 
     @classmethod
     def create(cls, patient_id: str, accession: str, study_date: str) -> SearchRequest:
-        return cls(uuid.uuid4().hex, patient_id, accession, study_date)
+        return cls(new_request_id(), patient_id, accession, study_date)
 
 
 def encode_request(request: SearchRequest, ticks: int | None = None) -> str:
