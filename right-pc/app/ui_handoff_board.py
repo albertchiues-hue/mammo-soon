@@ -28,10 +28,11 @@ def load_local_worklist_map(xls_path: Path) -> dict[str, tuple[str, str]]:
     """Map hashed case key -> (pid, acc) from a local RIS export XLS. Never guesses."""
     from bridge import worklist_preview as preview
 
-    pv = preview.read_preview(xls_path)
+    rules, _notice = preview.load_rules()
+    pv = preview.read_preview(xls_path, rules)
     mapping: dict[str, tuple[str, str]] = {}
-    for row in pv.rows:
-        if not row.valid or not row.pid or not row.acc or not row.exam:
+    for row in (entry.row for entry in pv.entries):
+        if row is None:  # an incomplete or contradicting line
             continue
         try:
             case = sync.Case.identify(row.pid, row.acc, row.exam)
