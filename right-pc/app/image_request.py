@@ -10,6 +10,9 @@ next mammography order: that one may never reach the workstation to replace it. 
 clipboard is not a receipt: nobody answers there, so the status then says that the workstation has
 not confirmed anything. The same goes for a COM message whose reply is lost: the workstation may
 have it, so it is remembered and called off like an accepted one.
+
+That images may still appear for an order RIS has left is kept as a warning until the user interface
+has shown it, see ImageRequestService.shown().
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from typing import Any, Callable, Mapping, NamedTuple, Protocol
 from app.ris_orders import OrderWatcher, RisOrder, confirm_row, nothing_open
 from bridge import mammo_ris_inject
 from workstation import clipboard_win
-from workstation.search_packet import SearchRequest, encode_request
+from workstation.search_packet import LATEST_START_S, SearchRequest, encode_request, request_id_of
 from workstation.serial_link import NOT_TAKEN, REFUSED, SearchSendResult
 
 
@@ -57,14 +60,12 @@ class Delivery:
 class _Handed(NamedTuple):
     order: RisOrder
     at: float
+    by_clipboard: bool  # it has been there, so any workstation may have it, whatever COM says
 
 
 # Answers to a cancel that prove that no images were opened. "unknown" is not one: a workstation
 # that has been restarted does not know what it did before
 _NOT_OPENED = frozenset({"cancelled", "not_received"})
-# Longer than a request can wait on the clipboard and then be searched for: later, a cancel that
-# nobody confirms is no reason to alarm anyone
-_MAY_STILL_OPEN_S = 60.0
 _UNCONFIRMED = "左機未確認取消，可能仍會開啟上一筆影像，請核對左機病人"
 _OPENING = "取消時左機已開始開啟上一筆影像，請核對左機病人"
 _STILL_ON_CLIPBOARD = "叫片仍留在剪貼簿，左機可能仍會開啟上一筆影像，請核對左機病人"
@@ -94,7 +95,7 @@ class ImageRequester:
         consumed: Callable[[int], bool | None],
         clipboard: Clipboard | None = None,
         *,
-        cancel_com: Callable[[str], str] = lambda _request_id: "no_listener",
+        cancel_com: Callable[[str, bool], str] = lambda _request_id, _by_clipboard: "no_listener",
         give_up_s: float = 15.0,
         clear_after_s: float = 30.0,
         settle_s: float = 2.0,
@@ -168,13 +169,18 @@ class ImageRequester:
     def _call_off(self, request_ids: list[str], now: float | None) -> list[str]:
         answers = []
         for rid in reversed(request_ids):
-            handed, answer = self._handed.pop(rid), self._cancel_com(rid)
+            handed = self._handed[rid]
+            try:
+                answer = self._cancel_com(rid, handed.by_clipboard)
+            except Exception:
+                answer = "error"
+            del self._handed[rid]
             answers.append(answer)
             if answer == "opening":
                 self.cancel_warning = _OPENING
             elif answer in _NOT_OPENED or answer == "finished":
                 continue
-            elif now is None or now - handed.at < _MAY_STILL_OPEN_S:
+            elif now is None or now - handed.at < LATEST_START_S:  # later no workstation takes it
                 self.cancel_warning = self.cancel_warning or _UNCONFIRMED
         return answers
 
@@ -204,8 +210,10 @@ class ImageRequester:
         com = self._send_com(packet)
         # Earlier ones for this order stay remembered: another port may have them
         settled = com.status in NOT_TAKEN and not com.uncertain
+        handed = self._handed.get(request.request_id)
         if settled:
-            self._handed.pop(request.request_id, None)
+            if handed is not None and not handed.by_clipboard:
+                del self._handed[request.request_id]
         elif com.uncertain or com.status not in REFUSED | {"no_listener"}:
             self._hand_over(request.request_id, order, now)
         if com.ok:
@@ -226,7 +234,7 @@ class ImageRequester:
             delivery = self._by_clipboard(packet, order, now, com.status, stopped)
         if delivery.sent:
             self._request = self._order = None
-            self._hand_over(request.request_id, order, now)
+            self._hand_over(request.request_id, order, now, delivery.status == "clipboard")
         elif stopped():
             return None
         else:
@@ -234,10 +242,10 @@ class ImageRequester:
             self._next_try = now + self._retry_s
         return delivery
 
-    def _hand_over(self, request_id: str, order: RisOrder, now: float) -> None:
-        self._handed = {rid: h for rid, h in self._handed.items() if now - h.at < _MAY_STILL_OPEN_S}
-        self._handed.pop(request_id, None)
-        self._handed[request_id] = _Handed(order, now)
+    def _hand_over(self, request_id: str, order: RisOrder, now: float, by_clipboard: bool = False) -> None:
+        self._handed = {rid: h for rid, h in self._handed.items() if now - h.at < LATEST_START_S}
+        before = self._handed.pop(request_id, None)
+        self._handed[request_id] = _Handed(order, now, by_clipboard or (before is not None and before.by_clipboard))
 
     def _by_clipboard(
         self, packet: str, order: RisOrder, now: float, com_status: str, stopped: Callable[[], bool]
@@ -254,6 +262,9 @@ class ImageRequester:
                     return Delivery("waiting", "剪貼簿有尚未處理的新內容")
             self._own = (packet, self._clipboard.replace(packet, seq, stopped), now + self._clear_after_s)
             self._own_order = order
+        except clipboard_win.ClipboardOverwritten:
+            self._hand_over(request_id_of(packet), order, now, by_clipboard=True)
+            return Delivery("waiting", "剪貼簿剛更新")
         except clipboard_win.ClipboardChanged:
             return Delivery("waiting", "剪貼簿剛更新")
         except OSError:
@@ -300,7 +311,8 @@ class ImageRequestService:
         offline_poll_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """`on_status(text, is_problem)` is called on the service thread, without patient data."""
+        """`on_status(text, is_problem)` is called on the service thread, without patient data. Call
+        shown(text) once the user has seen a problem; until then `last_warning` may repeat it."""
         self._requester = requester
         self._on_status = on_status
         self._read_row = read_row
@@ -314,8 +326,9 @@ class ImageRequestService:
         self._again = threading.Event()
         self._stop: threading.Event | None = None
         self._last_status = ""
-        # Said when the thread ended, for whoever has to show it when on_status comes too late
-        self.last_warning = ""
+        # Warnings that images of an order RIS has left may still appear, and that the user has not seen
+        self._unshown: list[str] = []
+        self._unshown_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         # start() right after stop() must not leave two threads using the requester
         self._run_lock = threading.Lock()
@@ -323,6 +336,18 @@ class ImageRequestService:
     @property
     def running(self) -> bool:
         return self._stop is not None
+
+    @property
+    def last_warning(self) -> str:
+        """All such warnings that nobody has shown yet, whenever they were given; "" when none."""
+        with self._unshown_lock:
+            return "\n".join(dict.fromkeys(self._unshown))
+
+    def shown(self, text: str) -> None:
+        """The user has seen one warning with this text. on_status is called once for each."""
+        with self._unshown_lock:
+            if text in self._unshown:
+                self._unshown.remove(text)
 
     def start(self) -> None:
         if self._stop is None:
@@ -342,7 +367,7 @@ class ImageRequestService:
 
     @property
     def finished(self) -> bool:
-        """After stop(): the last search has been called off, or `last_warning` says that nobody knows."""
+        """After stop(): the last search has been called off, or a warning says that nobody knows."""
         return self._thread is None or not self._thread.is_alive()
 
     def wait_stopped(self, timeout_s: float) -> bool:
@@ -359,7 +384,7 @@ class ImageRequestService:
     def _loop(self, stop: threading.Event) -> None:
         with self._run_lock:
             self._watcher = self._make_watcher()
-            self._last_status = self.last_warning = ""
+            self._last_status = ""
             wait = 0.0
             while not stop.wait(wait):
                 try:
@@ -380,20 +405,21 @@ class ImageRequestService:
             if self._requester.holds_clipboard:
                 warning = warning or _STILL_ON_CLIPBOARD
             if warning:
-                self.last_warning = warning
-                self._say(warning, True)
+                self._warn(warning)
 
     def _leave(self, text: str, now: float) -> None:
         """RIS shows nothing to open any more."""
         if self._requester.cancel(now):
             self._watcher.not_delivered()
-        warning = self._requester.cancel_warning
-        self._say(warning or text, bool(warning))
+        if self._requester.cancel_warning:
+            self._warn(self._requester.cancel_warning)
+        else:
+            self._say(text, False)
 
     def _ask_for(self, order: RisOrder, now: float) -> None:
         self._requester.request(order, now)
         if self._requester.cancel_warning:  # at once, whatever becomes of the new request
-            self._say(self._requester.cancel_warning, True)
+            self._warn(self._requester.cancel_warning)
 
     def poll(self, stopped: Callable[[], bool] = lambda: False) -> float:
         """One round; returns how long to wait before the next."""
@@ -460,6 +486,13 @@ class ImageRequestService:
             self._say(f"未能通知左機換片：{delivery.reason}", True)
         else:
             self._say(f"等待傳送：{delivery.reason}", False)
+
+    def _warn(self, text: str) -> None:
+        """Kept first: the program may be quitting, and then nobody shows what on_status is told."""
+        with self._unshown_lock:
+            self._unshown.append(text)
+        self._last_status = text
+        self._on_status(text, True)
 
     def _say(self, text: str, problem: bool) -> None:
         if text != self._last_status:

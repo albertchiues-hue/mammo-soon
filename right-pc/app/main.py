@@ -39,6 +39,7 @@ SHOW_EVENT_NAME = "Local\\MammoSoonRightShowEvent"
 ERROR_ALREADY_EXISTS = 183
 # RIS may take 3 s to answer, then a search attempt and the cancel wait for COM and the clipboard
 QUIT_WAIT_S = 12.0
+BALLOON_S = 6.0  # a tray notification that was up this long has been seen; quitting earlier takes it away
 QUIT_UNCONFIRMED = "結束前未能確認左機已取消叫片，左機可能仍會開啟上一筆影像，請核對左機病人"
 
 
@@ -93,7 +94,7 @@ def record_unconfirmed_cancel(text: str) -> None:
         path = data_dir() / "image-request-warnings.log"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as out:
-            out.write(f"{datetime.now().isoformat(timespec='seconds')} v{__version__} {text}\n")
+            out.write(f"{datetime.now().isoformat(timespec='seconds')} v{__version__} {'；'.join(text.splitlines())}\n")
     except OSError:
         pass
 
@@ -454,11 +455,13 @@ class RightPcController:
         if self._image_service.running:
             self._image_status.setText(text)
         if self._closing:
-            return  # quit() asks for the last warning itself and waits until it has been read
+            return  # quit() asks for the warnings nobody has seen itself and waits until they are read
         if problem:  # also after switching off: the last search may not have been called off
-            if text == self._image_service.last_warning:
-                self._image_service.last_warning = ""  # shown now; quit() need not repeat it
+            from PySide6.QtCore import QTimer
+
             self.tray.showMessage("PACS 自動換病例號", text)
+            service = self._image_service
+            QTimer.singleShot(int(BALLOON_S * 1000), lambda: service.shown(text))
 
     def _send_search_by_com(self, packet: str):
         """On the image service's thread."""
@@ -466,11 +469,11 @@ class RightPcController:
             return no_com(packet)
         return self._serial_mgr.send_search(packet)
 
-    def _cancel_search_by_com(self, request_id: str) -> str:
+    def _cancel_search_by_com(self, request_id: str, by_clipboard: bool = False) -> str:
         """On the image service's thread."""
         if not self.config.get("serial_enabled", True):
             return "no_listener"
-        return self._serial_mgr.cancel_search(request_id)
+        return self._serial_mgr.cancel_search(request_id, by_clipboard)
 
     def _clipboard_consumed(self, seq: int) -> bool | None:
         """On the image service's thread: has _poll_clipboard dealt with this clipboard change?"""
@@ -850,7 +853,7 @@ class RightPcController:
             return False
         if self._quit_timer is not None:
             self._quit_timer.stop()  # first: the warning below runs the event loop
-        warning = self._image_service.last_warning if done else QUIT_UNCONFIRMED
+        warning = self._last_image_warning(done)
         if warning:
             record_unconfirmed_cancel(warning)
             self._warn_before_quit(warning)
@@ -858,6 +861,11 @@ class RightPcController:
         self.tray.hide()
         self.qt_app.quit()
         return True
+
+    def _last_image_warning(self, done: bool) -> str:
+        """Whatever the user has not seen yet about orders RIS has left, also from before quitting."""
+        known = self._image_service.last_warning
+        return known if done else "\n".join(filter(None, [known, QUIT_UNCONFIRMED]))
 
     def _warn_before_quit(self, text: str) -> None:
         """Waits until it has been read: a tray notification would vanish together with the tray icon."""
@@ -886,7 +894,7 @@ class RightPcController:
         self._closing = True
         self._image_service.stop()
         done = self._image_service.wait_stopped(5.0)
-        warning = self._image_service.last_warning if done else QUIT_UNCONFIRMED
+        warning = self._last_image_warning(done)
         if warning:
             record_unconfirmed_cancel(warning)
         self._stop_serial()

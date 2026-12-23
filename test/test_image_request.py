@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from types import SimpleNamespace
 
@@ -10,10 +11,13 @@ import pytest
 from app.image_request import ImageRequester, ImageRequestService, no_com
 from app.ris_orders import OrderWatcher, confirm_row, is_mammography_order, nothing_open
 from bridge import mammo_ris_inject
+from test_search_link import FakePort
 
 from workstation import clipboard_win
-from workstation.search_packet import decode_request, request_id_of
-from workstation.serial_link import SearchSendResult
+from workstation.search_packet import (
+    LATEST_START_S, MAX_CLOCK_SKEW_TICKS, PacketError, SearchRequest, decode_request, encode_request, request_id_of,
+)
+from workstation.serial_link import SearchSendResult, SerialReceiverManager
 
 # ---------------------------------------------------------------- classification
 
@@ -242,10 +246,12 @@ class Post:
     def __init__(self, *statuses: str, consumed=lambda seq: True) -> None:
         self.statuses, self.packets, self.clip = list(statuses), [], Clip()
         self.cancelled, self.cancel_answer = [], "no_listener"
+        self.by_clipboard: list[bool] = []  # what the cancels said about it
         self.requester = ImageRequester(self._com, consumed, self.clip, cancel_com=self._cancel)
 
-    def _cancel(self, request_id: str) -> str:
+    def _cancel(self, request_id: str, by_clipboard: bool) -> str:
         self.cancelled.append(request_id)
+        self.by_clipboard.append(by_clipboard)
         return self.cancel_answer
 
     def _com(self, packet: str) -> SearchSendResult:
@@ -559,12 +565,80 @@ def test_uncertain_port_is_remembered_whatever_the_other_port_answers() -> None:
     assert post.cancelled == [request_id_of(post.packets[0])] and post.requester.cancel_warning
 
 
-def test_unconfirmed_cancel_long_after_the_search_is_no_reason_to_warn() -> None:
+@pytest.mark.parametrize("status", ["accepted", "no_listener"])
+def test_unconfirmed_cancel_is_a_reason_to_warn_as_long_as_a_workstation_could_take_the_request(status) -> None:
+    """P05: a workstation takes messages much older than a minute when the clocks differ."""
+    for now, warned in ((61.0, True), (LATEST_START_S - 1, True), (LATEST_START_S + 1, False)):
+        post = Post(status)
+        post.requester.request(confirm_row(row()))
+        assert post.requester.step(0.0).sent
+        post.requester.cancel(now)
+        assert len(post.cancelled) == 1 and bool(post.requester.cancel_warning) is warned
+
+
+def test_a_message_can_be_taken_no_later_than_the_right_pc_answers_for_it() -> None:
+    """P05: the workstation's clock is as far behind as allowed, the message as old as allowed."""
+    packet = encode_request(SearchRequest.create("0012345", "1001", "2026-12-17"), 10**18)
+    behind = MAX_CLOCK_SKEW_TICKS
+    last = 10**18 + round(LATEST_START_S * 10_000_000)
+    decode_request(packet, last - behind)
+    with pytest.raises(PacketError):
+        decode_request(packet, last - behind + 1)
+
+
+def test_text_nobody_can_take_back_still_warns_when_ris_leaves_a_minute_later() -> None:
+    s = Station("no_listener")
+    s.run()
+
+    def busy(_text, _seq) -> int:
+        raise OSError("busy")
+
+    s.post.clip.clear_if = busy
+    s.row = row("1")
+    s.run(65.0)
+    assert s.post.clip.text and not any(problem for _, problem in s.said)
+    s.row = NOTHING
+    s.run()
+    assert s.post.requester.holds_clipboard and "未確認取消" in s.said[-1][0] and s.said[-1][1]
+
+
+def test_cancel_says_whether_the_request_has_been_on_the_clipboard() -> None:
+    """P01: also when it was there only for a moment, and whatever a port answers afterwards."""
+    for status, by_clipboard in (("accepted", False), ("busy", True)):
+        post = Post(status)
+        post.requester.request(confirm_row(row()))
+        post.requester.step(0.0)
+        post.requester.cancel(1.0)
+        assert post.by_clipboard == [by_clipboard]
+
+    post = Post("busy", "busy", "accepted")
+    post.clip.error = clipboard_win.ClipboardOverwritten("something else was copied right after ours")
+    post.requester.request(confirm_row(row()))
+    assert [post.requester.step(t).status for t in (0.0, 1.0, 2.0)] == ["waiting", "waiting", "com"]
+    post.requester.cancel(3.0)
+    assert post.by_clipboard == [True] and len(post.cancelled) == 1
+
+
+def test_a_cancel_that_fails_is_an_unconfirmed_one() -> None:
     post = Post("accepted")
+    post.requester._cancel_com = lambda *_a: 1 / 0
     post.requester.request(confirm_row(row()))
     post.requester.step(0.0)
-    post.requester.cancel(61.0)
-    assert len(post.cancelled) == 1 and post.requester.cancel_warning == ""
+    assert post.requester.cancel(1.0) is False and post.requester.cancel_warning
+
+
+@pytest.mark.parametrize("cancel_2", ["not_received", "unknown", "disabled", None])
+def test_a_second_workstation_on_the_clipboard_keeps_the_cancel_unconfirmed(cancel_2) -> None:
+    """P01, right PC and ports together: COM1 is busy, COM2 takes the text from the clipboard."""
+    manager = SerialReceiverManager(lambda *_a: {})
+    first, second = FakePort(manager, "COM1", "1" * 32, "busy"), FakePort(manager, "COM2", "2" * 32)
+    first.cancel_answer, second.cancel_answer = "not_received", cancel_2
+    post = Post()
+    requester = ImageRequester(manager.send_search, lambda _seq: True, post.clip, cancel_com=manager.cancel_search)
+    requester.request(confirm_row(row()))
+    assert requester.step(0.0).status == "clipboard"
+    assert requester.cancel(1.0) is False  # so it is not sent again by itself
+    assert requester.cancel_warning and len(first.asked) == len(second.asked) == 1
 
 
 # ---------------------------------------------------------------- service
@@ -738,7 +812,7 @@ def test_next_mammography_order_calls_off_the_last_one_even_if_it_cannot_be_deli
     s.said.clear()
     sent_before_cancel = []
     cancel = s.post.requester._cancel_com
-    s.post.requester._cancel_com = lambda rid: sent_before_cancel.append(len(s.post.packets)) or cancel(rid)
+    s.post.requester._cancel_com = lambda *a: sent_before_cancel.append(len(s.post.packets)) or cancel(*a)
     s.row = row("2")
     s.run(1.0)
     assert s.post.cancelled == [request_id_of(s.post.packets[0])] and sent_before_cancel == [1]
@@ -770,7 +844,7 @@ def test_ris_is_read_again_after_a_cancel_that_nobody_answered_for_a_while() -> 
     s.row = row("1")
     assert s.run() == 1
 
-    def slow(_rid: str) -> str:
+    def slow(_rid: str, _by_clipboard: bool) -> str:
         s.now += 0.8
         s.row = row("3", name="乳房超音波", code="U1")  # RIS moves on meanwhile
         return "no_listener"
@@ -998,7 +1072,7 @@ def make_controller(monkeypatch, tmp_path):
     monkeypatch.setattr(rp_main, "SerialReceiverManager", lambda *a, **k: SimpleNamespace(
         start=lambda: None, stop=lambda: None, reconfigure=lambda *a: None,
         send_search=lambda packet: SearchSendResult("accepted", "COM5"),
-        cancel_search=lambda request_id: "cancelled"))
+        cancel_search=lambda request_id, by_clipboard: "cancelled"))
     monkeypatch.setattr(rp_main.ris_bridge_setup, "ris_agent_auto_install_enabled", lambda *_a: False)
     monkeypatch.setattr(rp_main.RightPcController, "_refresh_priors", lambda self: None)
     monkeypatch.setattr(mammo_ris_inject, "STATE_FILE", str(tmp_path / "missing.json"))
@@ -1062,7 +1136,7 @@ def test_quitting_with_a_real_service_calls_off_the_search_while_com_is_open(mak
     from PySide6.QtWidgets import QApplication
 
     qapp, ctrl, order = QApplication.instance(), make_controller(), []
-    monkeypatch.setattr(ctrl._serial_mgr, "cancel_search", lambda rid: order.append("cancel") or "no_listener")
+    monkeypatch.setattr(ctrl._serial_mgr, "cancel_search", lambda *_a: order.append("cancel") or "no_listener")
     monkeypatch.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
     monkeypatch.setattr(ctrl, "_warn_before_quit", lambda text: order.append(text))
     monkeypatch.setattr(qapp, "quit", lambda: order.append("quit"), raising=False)
@@ -1078,6 +1152,74 @@ def test_quitting_with_a_real_service_calls_off_the_search_while_com_is_open(mak
     assert order[0] == "cancel" and "未確認取消" in order[1] and order[2:] == ["COM closed", "quit"]
 
 
+@pytest.mark.parametrize("answer, expected", [("opening", "已開始開啟"), ("no_listener", "未確認取消")])
+def test_quitting_while_the_last_order_is_being_called_off_does_not_lose_its_warning(
+        make_controller, monkeypatch, answer, expected) -> None:
+    """P02: A is searched for and RIS changes to B; "quit" comes before the workstation has answered."""
+    from app import main as rp_main
+    from PySide6.QtWidgets import QApplication
+
+    qapp, ctrl, order, asked = QApplication.instance(), make_controller(), [], threading.Event()
+    may_answer = threading.Event()
+
+    def cancel(*_a) -> str:
+        asked.set()
+        may_answer.wait(5)
+        return answer
+
+    monkeypatch.setattr(ctrl._serial_mgr, "cancel_search", cancel)
+    monkeypatch.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
+    monkeypatch.setattr(ctrl.tray, "showMessage", lambda *_a: order.append("balloon"))
+    monkeypatch.setattr(ctrl, "_warn_before_quit", lambda text: order.append(text))
+    monkeypatch.setattr(qapp, "quit", lambda: order.append("quit"), raising=False)
+    service, reading = ctrl._image_service, [NOTHING]
+    service._read_row, service._read_session = lambda: reading[0], lambda: "t1"
+    service._poll_s = service._busy_poll_s = 0.01
+
+    def until(condition) -> None:
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert condition()
+
+    ctrl._toggle_images(True)
+    until(lambda: service._last_status)
+    reading[0] = row("1")
+    until(lambda: service._requester._handed)
+    reading[0] = row("2")
+    until(asked.is_set)
+    ctrl.quit()
+    assert order == []
+    may_answer.set()
+    until(lambda: "quit" in order)
+    assert len(order) == 3 and expected in order[0] and order[1:] == ["COM closed", "quit"]
+    assert expected in (rp_main.data_dir() / "image-request-warnings.log").read_text("utf-8")
+
+
+def test_a_warning_counts_as_seen_only_after_it_has_been_up_for_a_while(make_controller, monkeypatch) -> None:
+    from PySide6 import QtCore
+
+    ctrl, balloons, later = make_controller(), [], []
+    monkeypatch.setattr(ctrl.tray, "showMessage", lambda _title, text: balloons.append(text))
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda _ms, call: later.append(call))
+    service = ctrl._image_service
+    service._warn("one")
+    service._warn("two")
+    service._warn("one")  # about yet another order
+    QtCore.QCoreApplication.processEvents()
+    assert balloons == ["one", "two", "one"] and service.last_warning == "one\ntwo"
+    later[0]()
+    assert service.last_warning == "two\none"  # the third one is still up
+    for call in later[1:]:
+        call()
+    assert service.last_warning == ""
+    service._warn("three")  # and nobody had the time to show it
+    assert ctrl._last_image_warning(True) == "three"
+    assert ctrl._last_image_warning(False).splitlines()[0] == "three"
+    service.shown("three")
+
+
 def test_controller_wiring(make_controller, monkeypatch, tmp_path) -> None:
     from app import main as rp_main
     from PySide6.QtWidgets import QApplication
@@ -1091,7 +1233,7 @@ def test_controller_wiring(make_controller, monkeypatch, tmp_path) -> None:
         assert ctrl._image_service.running and ctrl.config["auto_retrieval"] is True
 
         assert ctrl._send_search_by_com("x").ok and ctrl._cancel_search_by_com("x") == "cancelled"
-        assert ctrl._image_service._requester._cancel_com("x") == "cancelled"
+        assert ctrl._image_service._requester._cancel_com("x", True) == "cancelled"
         ctrl.config["serial_enabled"] = False
         assert not ctrl._send_search_by_com("x").ok and ctrl._cancel_search_by_com("x") == "no_listener"
 
