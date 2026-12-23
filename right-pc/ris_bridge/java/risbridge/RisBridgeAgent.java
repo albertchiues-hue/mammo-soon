@@ -70,7 +70,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 15;
+    private static final int AGENT_VERSION = 16;
     /** The worklist row may carry the PACS image form: the screen accession with this suffix. */
     private static final String PACS_SUFFIX = "001";
     private static boolean started = false;
@@ -2327,9 +2327,11 @@ public class RisBridgeAgent {
         m.put("pidMatches", Boolean.valueOf(patno.length() > 0 && patno.equals(visiblePid)));
         m.put("rawAccessForm", accessionForm(readRowAttr(row, "Accessno"), visibleAcc));
         m.put("imageAccessForm", accessionForm(readRowAttr(row, "Imageaccessno"), visibleAcc));
-        m.put("examDateValid", Boolean.valueOf(normalizeDate(readRowAttr(row, "Examdatedt")).length() > 0));
+        String examDate = normalizeDate(readRowAttr(row, "Examdatedt"));
+        m.put("examDateValid", Boolean.valueOf(examDate.length() > 0));
         // 1, 2, 3... in the order first seen by a probe in this RIS session. Not an identifier.
-        m.put("caseOrdinal", new Integer(ordinal(this.probeCases, patno + "|" + visibleAcc)));
+        m.put("caseOrdinal", new Integer(ordinal(this.probeCases, patno + "|" + visibleAcc + "|" + examDate)));
+        m.put("ordinalHasExamDate", Boolean.TRUE); // agents before v16 counted without the date
 
         List names = new ArrayList();
         List fields = new ArrayList();

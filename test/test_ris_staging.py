@@ -170,7 +170,7 @@ def test_damaged_profile_files_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize("ping, ready", [
-    ({"ok": True, "agentVersion": 15, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft",
+    ({"ok": True, "agentVersion": 16, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft",
                                                        "stage_verified_editor"]}, True),
     # Agent 14 took whatever editor the selectors named.
     ({"ok": True, "agentVersion": 14, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft"]}, False),

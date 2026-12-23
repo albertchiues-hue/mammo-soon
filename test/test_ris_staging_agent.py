@@ -336,6 +336,22 @@ def test_cases_are_compared_only_within_one_ris_session(agent):
     assert probe.skeleton(before, restarted)["statusAttr"] == ""
 
 
+def test_same_accession_on_another_exam_day_is_another_case(agent):
+    """N09: the number of an order covers patient, accession and exam day."""
+    agent.reset(acc="Mg-DAY", exam="2026-12-19")
+    first = probe.read_live()
+    agent.reset(acc="Mg-DAY", exam="2026-12-20", status="T")
+    other = probe.read_live()
+    agent.reset(acc="Mg-DAY", exam="2026-12-19", status="T")
+    again = probe.read_live()
+    assert first["worklist"]["ordinalHasExamDate"] is True
+    assert first["worklist"]["caseOrdinal"] == again["worklist"]["caseOrdinal"] != other["worklist"]["caseOrdinal"]
+    assert "檢單：已換到另一張檢單（跳列）" in probe.diff(first, other)
+    assert "檢單：仍為同一張" in probe.diff(first, again)
+    assert probe.skeleton(first, other)["statusAttr"] == ""
+    assert probe.skeleton(first, again)["statusAttr"] == "Reportstatus"
+
+
 def test_order_name_from_the_row_itself(agent, profile):
     target = agent.reset(orders="", orderAttr=ORDER)
     row = pipeline.AgentPort().read_row()

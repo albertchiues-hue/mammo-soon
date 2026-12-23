@@ -100,6 +100,7 @@ clean = _record(
     worklist=_record(
         panelCount=_count, rowFound=_flag, pidMatches=_flag, rawAccessForm=_choice(FORMS),
         imageAccessForm=_choice(FORMS), examDateValid=_flag, caseOrdinal=_count,
+        ordinalHasExamDate=_flag,
         attributeNames=_list(_match(NAME)),
         statusFields=_list(_record(name=_match(NAME), present=_flag, value=_status))),
     report=_record(**{
@@ -183,11 +184,22 @@ def _same_session(before: dict, after: dict) -> bool:
 
 
 def _identified(snap: dict) -> bool:
-    """The screen and the worklist row name the same order."""
+    """The screen and the worklist row name the same order, and its number covers all three parts."""
     work = snap["worklist"]
     forms = {work["rawAccessForm"], work["imageAccessForm"]}
     return (work["rowFound"] and work["pidMatches"] and work["examDateValid"] and work["caseOrdinal"] > 0
-            and forms != {"blank"} and forms <= {"same", "pacs", "blank"})
+            and work["ordinalHasExamDate"] and forms != {"blank"} and forms <= {"same", "pacs", "blank"})
+
+
+def same_case(before: dict, after: dict) -> tuple[bool | None, str]:
+    """(whether both snapshots show one order, None when that cannot be told, and why not)."""
+    if not _same_session(before, after):
+        return None, "不是同一次開啟的 RIS"
+    if not all(snap["worklist"]["ordinalHasExamDate"] for snap in (before, after)):
+        return None, "橋接版本的檢單序號未包含攝影日"
+    if not (_identified(before) and _identified(after)):
+        return None, "畫面與清單的病歷號、檢單號或攝影日未核對一致"
+    return before["worklist"]["caseOrdinal"] == after["worklist"]["caseOrdinal"], ""
 
 
 def diff(before: dict, after: dict) -> list[str]:
@@ -196,14 +208,10 @@ def diff(before: dict, after: dict) -> list[str]:
     a, b = before["worklist"], after["worklist"]
     if a["rowFound"] != b["rowFound"]:
         out.append(f"清單列：{'有' if a['rowFound'] else '無'} → {'有' if b['rowFound'] else '無'}")
-    elif a["rowFound"] and not _same_session(before, after):
-        out.append("檢單：不是同一次開啟的 RIS，無法判斷是否為同一張")
-    elif a["rowFound"] and min(a["caseOrdinal"], b["caseOrdinal"]) < 1:
-        out.append("檢單：沒有可比對的序號，無法判斷是否為同一張")
-    elif a["rowFound"] and a["caseOrdinal"] != b["caseOrdinal"]:
-        out.append("檢單：已換到另一張檢單（跳列）")
     elif a["rowFound"]:
-        out.append("檢單：仍為同一張")
+        same, why = same_case(before, after)
+        out.append(f"檢單：{why}，無法判斷是否為同一張" if same is None else
+                   "檢單：仍為同一張" if same else "檢單：已換到另一張檢單（跳列）")
     old, new = _status_map(before), _status_map(after)
     for name in sorted(old.keys() | new.keys()):
         if old.get(name) != new.get(name):
@@ -310,21 +318,17 @@ def skeleton(before: dict, after: dict) -> dict:
     elif not editor["caption"] or REDACTED.fullmatch(editor["caption"]):
         editor["caption"] = ""
         todo.append("Exam 欄沒有可辨識的標題，只會核對位置與類別，請人工確認 path 就是 Exam 欄。")
-    same_session, identified = _same_session(before, after), _identified(before) and _identified(after)
-    same_case = (same_session and identified
-                 and before["worklist"]["caseOrdinal"] == after["worklist"]["caseOrdinal"])
-    if not same_session:
-        todo.append("前後不是同一次開啟的 RIS，無法確認為同一張檢單，請重新取得兩份結構。")
-    elif not identified:
-        todo.append("畫面與清單的病歷號、檢單號或攝影日未核對一致，請重新取得兩份結構。")
-    elif not same_case:
+    same, why = same_case(before, after)
+    if same is None:
+        todo.append(f"{why}，無法確認為同一張檢單，請重新取得兩份結構。")
+    elif not same:
         todo.append("前後不是同一張檢單：RIS 可能會跳下一筆，自動暫存只會得到「結果待確認」。")
     old, new = _status_map(before), _status_map(after)
 
     def usable(value: tuple[bool, str]) -> bool:
         return not value[1].startswith("<") and bool(value[1]) == value[0]
 
-    changed = [n for n in old if same_case and n in new and old[n] != new[n]
+    changed = [n for n in old if same and n in new and old[n] != new[n]
                and usable(old[n]) and usable(new[n]) and new[n][1]]
     attr, stageable, staged = "", [], []
     if len(changed) == 1:
@@ -333,7 +337,7 @@ def skeleton(before: dict, after: dict) -> dict:
     else:
         todo.append(f"暫存前後改變且可比對的狀態欄有 {len(changed)} 個（{'、'.join(changed) or '無'}），須人工選定 1 個。")
     guards = {n: [old[n][1]] for n in sorted(old)
-              if same_case and n not in changed and old.get(n) == new.get(n) and usable(old[n])}
+              if same and n not in changed and old.get(n) == new.get(n) and usable(old[n])}
     if not before["report"]["blank"]:
         todo.append("暫存前的報告欄不是空白：自動暫存只寫入空白的 Exam，有任何內容都會停止。")
     return {"schema": 3, "verified": False, "checks": [], "button": button, "editor": editor, "statusAttr": attr,

@@ -51,7 +51,7 @@ py -3.11 $p diff before.json after.json          # 哪個狀態欄位改變、�
 py -3.11 $p skeleton before.json after.json -o ris_staging_profile.draft.json
 ```
 
-兩份結構必須在同一次開啟的 RIS 內取得，中途不可重開 RIS。重開後檢單序號會重新計算，工具會回報無法判斷，也不會推導狀態值。畫面與清單的病歷號、檢單號、攝影日未核對一致時也一樣。
+兩份結構必須在同一次開啟的 RIS 內取得，中途不可重開 RIS。重開後檢單序號會重新計算，工具會回報無法判斷，也不會推導狀態值。檢單序號自 agent v16 起包含攝影日，較舊的橋接同樣回報無法判斷，請先更新橋接。畫面與清單的病歷號、檢單號、攝影日未核對一致時也一樣。
 
 `snapshot` 與 `skeleton` 不覆寫既有檔案。草稿固定為 `"verified": false`、`"checks": []`，`todo` 列出仍要人工核對的項目，草稿本身不會開啟自動暫存。
 

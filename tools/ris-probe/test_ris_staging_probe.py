@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import ris_staging_probe as probe
 
-PING = {"ok": True, "agentVersion": 15, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft",
+PING = {"ok": True, "agentVersion": 16, "capabilities": ["raw_accession", "probe_staging", "stage_full_draft",
                                                             "stage_verified_editor"]}
 PATH = "F0/JRootPane[0]/JPanel[0]/PohaiButton[0]"
 
@@ -22,7 +22,7 @@ def button(text="暫存", path=PATH, **changes):
 
 def raw(status="N", ordinal=1, **changes):
     doc = {
-        "ok": True, "agentVersion": 15, "probeSchema": 1, "probeSession": "5e" * 16,
+        "ok": True, "agentVersion": 16, "probeSchema": 1, "probeSession": "5e" * 16,
         "windows": [{"path": "F0", "class": "javax.swing.JFrame", "modal": False, "active": True}],
         "buttons": [button(), button("存檔(F2)", PATH.replace("n[0]", "n[1]")),
                     button("暫存", PATH.replace("PohaiButton", "JMenuItem"), menuItem=True, visible=False)],
@@ -30,6 +30,7 @@ def raw(status="N", ordinal=1, **changes):
                     "status": [{"column": 2, "name": "報告狀態", "value": "未報告"}]}],
         "worklist": {"panelCount": 1, "rowFound": True, "pidMatches": True, "rawAccessForm": "same",
                      "imageAccessForm": "pacs", "examDateValid": True, "caseOrdinal": ordinal,
+                     "ordinalHasExamDate": True,
                      "attributeNames": ["Patno", "Reportstatus", "Lockflag"],
                      "statusFields": [{"name": "Reportstatus", "present": True, "value": status},
                                       {"name": "Lockflag", "present": True, "value": "0"},
@@ -137,7 +138,9 @@ class StagingProbeTest(unittest.TestCase):
                       # M8: another RIS start, an old agent without one, or an order that was not identified.
                       raw("T", probeSession="6f" * 16), raw("T", probeSession=""), work("T", caseOrdinal=0),
                       work("T", pidMatches=False), work("T", rawAccessForm="other"), work("T", examDateValid=False),
-                      work("T", rawAccessForm="blank", imageAccessForm="blank"), work("T", rawAccessForm="unknown")):
+                      work("T", rawAccessForm="blank", imageAccessForm="blank"), work("T", rawAccessForm="unknown"),
+                      # N09: an agent whose number does not include the exam day.
+                      work("T", ordinalHasExamDate=False)):
             draft = probe.skeleton(probe.clean(raw()), probe.clean(after))
             self.assertEqual((draft["statusAttr"], draft["stagedStatuses"]), ("", []))
             self.assertGreater(len(draft["todo"]), 1)
@@ -167,6 +170,17 @@ class StagingProbeTest(unittest.TestCase):
         self.assertIn("無法比較", text)
         self.assertNotIn("仍為同一張", text)
         self.assertNotIn("報告內容相同", text)
+
+    def test_diff_and_skeleton_share_one_rule_for_the_same_order(self):
+        """N09, M8: a number alone is not enough, and diff may not be laxer than skeleton."""
+        for change in ({"pidMatches": False}, {"examDateValid": False}, {"rawAccessForm": "other"}, {"caseOrdinal": 0},
+                       {"rawAccessForm": "blank", "imageAccessForm": "blank"}, {"ordinalHasExamDate": False}):
+            for pair in ((raw(), work("T", **change)), (work("N", **change), raw("T"))):
+                before, after = map(probe.clean, pair)
+                text = "\n".join(probe.diff(before, after))
+                self.assertIn("無法判斷是否為同一張", text, change)
+                self.assertNotIn("仍為同一張", text)
+                self.assertEqual(probe.skeleton(before, after)["statusAttr"], "")
 
     def test_command_line(self):
         with tempfile.TemporaryDirectory() as folder:
