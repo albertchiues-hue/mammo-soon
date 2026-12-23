@@ -9,6 +9,7 @@ move to the next. Nothing reaches the shared folder from the import step.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from queue import Empty, Queue
 import threading
@@ -19,6 +20,7 @@ from . import prior_theme as theme
 from . import prior_batch as batch
 from . import prior_images
 from . import prior_review as review
+from . import handoff_store
 from . import prior_sync as sync
 from . import worklist_preview as preview
 from .preview_window import PreviewWindow
@@ -359,10 +361,14 @@ class ReviewWindow:
         def go():
             run = batch.execute(proc, people, progress.put)
             counts = review.save_batch(rows, people, run.outcomes, batch.why)
+            # The day's index is still published right after the batch query;
+            # a failure is reported to the assistant instead of ignored.
+            list_warning = handoff_store.publish_day_list(
+                self.folder, rows, date.today().isoformat())
             index = {pid: i for i, (pid, _) in enumerate(people)}
             results = [run.outcomes[index[r.pid]].sides(r) for r in rows
                        if run.outcomes[index[r.pid]].state]
-            return run, counts, results
+            return run, counts, results, list_warning
 
         def poll_progress():
             try:
@@ -380,7 +386,7 @@ class ReviewWindow:
                       failure="查詢中斷，本機只保存了已完成的部分，請核對清單。")
 
     def finished(self, value):
-        run, counts, results = value
+        run, counts, results, list_warning = value
         summary = (f"本次匯入：有舊片 {counts['found']}、查無舊片 {counts['none']}、"
                    f"查詢失敗 {counts['failed']}（以名單筆數計）。")
         matched = sum(1 for image, _ in results if image and not image.unknown)
@@ -396,6 +402,9 @@ class ReviewWindow:
         self.import_btn.configure(state="normal")
         self.reload(force=True)
         self.import_status.set(summary + "".join(sides) + "請逐筆核對，按 Enter 傳至 NAS。")
+        if list_warning:
+            self.import_status.set(self.import_status.get() + "\n" + list_warning.splitlines()[0])
+            problems.append(list_warning)
         if problems:
             messagebox.showwarning("請核對匯入結果", "\n".join([summary, *problems]), parent=self.top)
 
