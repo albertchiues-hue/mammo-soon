@@ -1,7 +1,8 @@
 """Takes search requests from COM and the clipboard and runs them one at a time.
 
 Both routes share one lock and one memory of request ids, so a request that arrives twice
-(a lost COM reply followed by the clipboard fallback) is searched once.
+(a lost COM reply followed by the clipboard fallback) is searched once. They also share the time
+of the newest message, so an older order still on the clipboard cannot replace a newer one.
 """
 
 from __future__ import annotations
@@ -42,7 +43,9 @@ class SearchReceiver:
     (or on the thread that delivered a bad message), so a GUI has to forward it to its own thread.
 
     A request that arrives during a search replaces any other waiting one, and the running search
-    then stops before opening images: RIS has already moved on.
+    then stops before opening images: RIS has already moved on. So it does when receiving is
+    switched off, paused or blocked. That is final for this search, also if receiving is on again
+    a moment later. There is never more than one worker.
     """
 
     def __init__(
@@ -65,6 +68,8 @@ class SearchReceiver:
         self._blocked = False
         self._running: SearchRequest | None = None
         self._waiting: SearchRequest | None = None
+        self._cancelled = threading.Event()  # of the running search; every search has its own
+        self._newest_ticks = 0
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._last_bad = ""
         self._clip_seq = 0
@@ -86,12 +91,14 @@ class SearchReceiver:
         self._skip_clipboard()
         with self._lock:
             self._enabled = True
+            self._newest_ticks = 0
 
     def stop(self) -> None:
         """Take nothing more. A running search ends before opening images; nobody waits for it."""
         with self._lock:
             self._enabled = False
             self._waiting = None
+            self._cancelled.set()
 
     def set_paused(self, paused: bool) -> None:
         """Paused while the user calibrates. Requests of that time are not made up for later."""
@@ -103,12 +110,16 @@ class SearchReceiver:
             self._paused = paused
             if paused:
                 self._waiting = None
+                self._cancelled.set()
 
     def set_blocked(self, blocked: bool) -> None:
-        """Blocked while the report window is open: COM gets "busy", a clipboard request waits on
-        the clipboard until the window closes or the right PC takes it back."""
+        """Blocked while findings are being entered or not sent yet: COM gets "busy", a clipboard
+        request waits on the clipboard until that is over or the right PC takes it back."""
         with self._lock:
             self._blocked = blocked
+            if blocked:
+                self._waiting = None
+                self._cancelled.set()
 
     # --- requests ---
     def submit(self, packet: str) -> str:
@@ -148,6 +159,9 @@ class SearchReceiver:
         with self._lock:
             if request.request_id in self._seen:
                 return "duplicate"
+            if request.ticks < self._newest_ticks:
+                return "stale"
+            self._newest_ticks = request.ticks
             if not self._enabled:
                 return "disabled"
             if self._paused:
@@ -157,10 +171,16 @@ class SearchReceiver:
             self._remember(request.request_id)
             if self._running is not None:
                 self._waiting = request
+                self._cancelled.set()
                 return "accepted"
-            self._running = request
-        self._spawn(self._work)
+            cancelled = self._begin(request)
+        self._spawn(lambda: self._work(request, cancelled))
         return "accepted"
+
+    def _begin(self, request: SearchRequest) -> threading.Event:
+        """Under the lock: `request` is now the running one."""
+        self._running, self._cancelled = request, threading.Event()
+        return self._cancelled
 
     def _remember(self, rid: str) -> None:
         self._seen[rid] = None
@@ -181,14 +201,11 @@ class SearchReceiver:
                 self._remember(rid)
 
     # --- worker ---
-    def _superseded(self) -> bool:
-        return self._waiting is not None or not self._enabled or self._paused
-
-    def _work(self) -> None:
-        while (request := self._running) is not None:
+    def _work(self, request: SearchRequest, cancelled: threading.Event) -> None:
+        while True:
             self._notify(ReceiverEvent("started", request))
             try:
-                outcome = self._run(request, self._superseded)
+                outcome = self._run(request, cancelled.is_set)
             except Exception as exc:
                 outcome = SearchOutcome("failed", f"叫片程式錯誤（{type(exc).__name__}）。", safe_to_continue=False)
             with self._lock:
@@ -196,5 +213,11 @@ class SearchReceiver:
                     # A human has to look at SecurView before anything else is clicked
                     self._enabled = False
                     self._waiting = None
-                self._running, self._waiting = self._waiting, None
+            # Still the running one: a request that arrives now waits for this worker
             self._notify(ReceiverEvent("finished", request, outcome))
+            with self._lock:
+                following, self._waiting = self._waiting, None
+                if following is None:
+                    self._running = None
+                    return  # from here on the next request starts a new worker
+                request, cancelled = following, self._begin(following)

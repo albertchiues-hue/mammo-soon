@@ -55,6 +55,7 @@ class FakeSecurView:
         self.on_grab: Callable[[Rect], None] | None = None
         self.on_move: Callable[[], None] | None = None
         self.searched_at: float | None = None
+        self.released = 0
         self._drawn_state: object = None
         self._drawn = np.empty(0)
         self._events: list[tuple[float, Callable[[], None]]] = []
@@ -204,6 +205,9 @@ class FakeSecurView:
 
     def sleep(self, seconds: float) -> None:
         self._advance(self.t + seconds)
+
+    def release(self) -> None:
+        self.released += 1
 
     @property
     def row_clicks(self) -> list[float]:

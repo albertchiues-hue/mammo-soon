@@ -179,12 +179,19 @@ class AutoRetrieval(QObject):
         assert self._calibration is not None and self._desktop is not None
         if self._read_line is None:
             self._read_line = self._make_reader()
-        return LocalSearch(self._desktop, self._read_line).run(
-            self._calibration,
-            request,
-            open_images=bool(self._config().get("auto_retrieval_open", True)),
-            superseded=superseded,
-        )
+        desktop = self._desktop
+        try:
+            return LocalSearch(desktop, self._read_line).run(
+                self._calibration,
+                request,
+                open_images=bool(self._config().get("auto_retrieval_open", True)),
+                superseded=superseded,
+            )
+        finally:
+            try:
+                desktop.release()
+            except Exception:
+                pass  # what the search found out matters more
 
     def _on_event(self, event: ReceiverEvent) -> None:
         if event.kind == "started":

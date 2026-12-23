@@ -166,7 +166,9 @@ def _is_plain_list(table: np.ndarray, cal: Calibration) -> bool:
         values = grey(table[::2, _sample_columns(cell, cal.list_rows, 48)])
         light = (values >= 145).sum(axis=1) >= 26
         inked = light & ((values < 110).sum(axis=1) >= 2)
-        if light.sum() < 0.45 * table.shape[0] / 2 or inked.sum() < 3:
+        # Of every second line, as in the trial: nine lines in ten have to be light, so a list that
+        # is partly covered or not drawn completely does not pass for one without a selection
+        if light.sum() < 0.45 * table.shape[0] or inked.sum() < 3:
             return False
     return True
 
@@ -616,6 +618,8 @@ class _Run:
         self.pause(self.t.click_gap)
         # The first click may clear the highlight, so only the target is checked again
         require_target()
+        # Not give_way(): what one click did to SecurView is for a human to look at
+        self.check(not self.superseded(), "點第一下後 RIS 換單或接收停止，未完成雙擊。")
         self.check(self.desk.now() - clicked < self.desk.double_click_s(), "雙擊逾時，已停止。")
         self.desk.click()
         self.clicks = 2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import time
 
@@ -94,11 +95,18 @@ def rig(qapp):
         made.append(Rig(cal, **config))
         return made[-1]
 
-    yield make
-    for r in made:
-        r.auto.shutdown()
-        if r.auto._alert is not None:
-            r.auto._alert.close()
+    # A collection that starts on the searching thread would destroy Qt objects left over from
+    # earlier tests there, and now and then deadlock with processEvents() on this one
+    gc.collect()
+    gc.disable()
+    try:
+        yield make
+        for r in made:
+            r.auto.shutdown()
+            if r.auto._alert is not None:
+                r.auto._alert.close()
+    finally:
+        gc.enable()
 
 
 # ---------------------------------------------------------------- off by default
@@ -209,6 +217,43 @@ def test_wrong_images_stop_receiving_with_an_alert(rig, qapp) -> None:
     assert not r.auto.receiver.enabled and r.link.handle is None and not r.auto._act_enable.isChecked()
     assert isinstance(r.auto._alert, QMessageBox) and "人工確認" in r.auto._alert.text()
     assert r.config["auto_retrieval"] is True  # the user's choice for the next start
+
+
+def test_every_search_frees_its_screen_grabber(rig, qapp) -> None:
+    from types import SimpleNamespace
+
+    from workstation.win_desktop import WindowsDesktop
+
+    r = rig()
+    r.auto.set_enabled(True)
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert r.desk.released == 1
+
+    import threading
+
+    closed = []
+    desktop = object.__new__(WindowsDesktop)
+    desktop._grabbers = threading.local()
+    desktop.release()  # nothing grabbed on this thread yet
+    desktop._grabbers.mss = SimpleNamespace(close=lambda: closed.append(True))
+    desktop.release()
+    desktop.release()
+    assert closed == [True]
+
+
+def test_report_window_opened_during_a_search_stops_it_before_the_double_click(rig, qapp) -> None:
+    r = rig()
+    r.auto.set_enabled(True)
+
+    def open_window() -> None:
+        r.popup_open = True
+        r.auto.receiver.set_blocked(True)  # what the next tick does
+
+    r.desk.after(0.9, open_window)
+    r.link.handle(packet())
+    r.settle(qapp)
+    assert not r.desk.row_clicks
 
 
 def test_harmless_failure_keeps_receiving_and_balloons_have_no_identifiers(rig, qapp) -> None:

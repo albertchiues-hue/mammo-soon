@@ -53,6 +53,7 @@ class Desktop(Protocol):
     def double_click_s(self) -> float: ...
     def now(self) -> float: ...
     def sleep(self, seconds: float) -> None: ...
+    def release(self) -> None: ...
 
 
 class WindowsDesktop:
@@ -116,6 +117,13 @@ class WindowsDesktop:
         shot = grabber.grab({"left": rect.x, "top": rect.y, "width": rect.w, "height": rect.h})
         bgra = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
         return bgra[:, :, 2::-1].copy()
+
+    def release(self) -> None:
+        """Free the calling thread's screen grabber. Windows does not do so when the thread ends."""
+        grabber = getattr(self._grabbers, "mss", None)
+        if grabber is not None:
+            del self._grabbers.mss
+            grabber.close()
 
     def foreground(self) -> int:
         return int(self._user.GetForegroundWindow() or 0)

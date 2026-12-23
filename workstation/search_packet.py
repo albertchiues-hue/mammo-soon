@@ -5,16 +5,19 @@ tools/RisSearchSender.ps1 and tools/LocalSearchTrial.ps1:
 
     MAMMO_SEARCH_V1:<32 hex request id>|<UTC .NET ticks>|<patient id>|<image accession>|<yyyy-MM-dd>
 
-The request id names one request, however often and by whichever route it is sent.
+The request id names one request, however often and by whichever route it is sent. The ticks also
+order the requests: the right PC sends one at a time and never stamps two messages alike, so a
+message with earlier ticks than one already seen is about an order RIS has left.
 """
 
 from __future__ import annotations
 
 import datetime
 import re
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 SEARCH_PREFIX = "MAMMO_SEARCH_V1:"
 _TICKS_PER_SECOND = 10_000_000
@@ -34,6 +37,22 @@ class PacketError(ValueError):
 def utc_ticks() -> int:
     """C# DateTime.UtcNow.Ticks."""
     return _UNIX_EPOCH_TICKS + time.time_ns() // 100
+
+
+_stamp_lock = threading.Lock()
+_last_stamp = 0
+
+
+def next_stamp() -> int:
+    """utc_ticks(), but later than every earlier stamp also when the clock was set back a little.
+
+    After a larger correction the clock is followed: the workstation refuses times that far off.
+    """
+    global _last_stamp
+    with _stamp_lock:
+        now = utc_ticks()
+        _last_stamp = now if now > _last_stamp or _last_stamp - now > MAX_CLOCK_SKEW_TICKS else _last_stamp + 1
+        return _last_stamp
 
 
 def valid_identifier(value: object) -> bool:
@@ -56,6 +75,8 @@ class SearchRequest:
     patient_id: str
     accession: str
     study_date: str
+    # When the message it came in was stamped; says nothing about which request it is
+    ticks: int = field(default=0, compare=False)
 
     @classmethod
     def create(cls, patient_id: str, accession: str, study_date: str) -> SearchRequest:
@@ -71,7 +92,7 @@ def encode_request(request: SearchRequest, ticks: int | None = None) -> str:
         and valid_study_date(request.study_date)
     ):
         raise PacketError("病歷號、檢單號或攝影日期格式無效。")
-    stamp = utc_ticks() if ticks is None else int(ticks)
+    stamp = next_stamp() if ticks is None else int(ticks)
     return SEARCH_PREFIX + "|".join(
         (request.request_id, str(stamp), request.patient_id, request.accession, request.study_date)
     )
@@ -97,4 +118,4 @@ def decode_request(text: str, now_ticks: int | None = None) -> SearchRequest:
         raise PacketError("叫片訊息過期，或兩機時間相差超過 10 分鐘。")
     if not (valid_identifier(fields[2]) and valid_identifier(fields[3]) and valid_study_date(fields[4])):
         raise PacketError("叫片訊息的病歷號、檢單號或攝影日期格式無效。")
-    return SearchRequest(fields[0], fields[2], fields[3], fields[4])
+    return SearchRequest(fields[0], fields[2], fields[3], fields[4], int(fields[1]))

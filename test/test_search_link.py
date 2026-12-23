@@ -211,6 +211,115 @@ def test_newest_request_replaces_the_running_and_the_waiting_one() -> None:
     assert seen == [False, True, False]
 
 
+@pytest.mark.parametrize("first_route", ["com", "clipboard"])
+def test_older_order_arriving_late_never_replaces_the_newer_one(first_route) -> None:
+    """A was written to the clipboard and not read yet; B came by COM first."""
+    bench = Bench()
+    late, newer = encode_request(new_request("1")), encode_request(new_request("2"))
+
+    def during(_superseded) -> None:
+        bench.clip.put(late)
+        bench.receiver.poll_clipboard()
+        assert bench.receiver.submit(late) == "stale"
+
+    bench.during = during
+    if first_route == "com":
+        assert bench.receiver.submit(newer) == "accepted"
+    else:
+        bench.clip.put(newer)
+        bench.receiver.poll_clipboard()
+    bench.work()
+    bench.clip.put(late)  # and also not once the newer search is over
+    bench.receiver.poll_clipboard()
+    bench.work()
+    assert [r.accession for r in bench.ran] == ["2"]
+
+
+def test_newer_order_refused_as_busy_still_outdates_the_older_one() -> None:
+    bench = Bench()
+    late, newer = encode_request(new_request("1")), encode_request(new_request("2"))
+    bench.receiver.set_blocked(True)
+    bench.clip.put(late)
+    assert bench.receiver.submit(newer) == "busy"
+    bench.receiver.set_blocked(False)
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs and bench.receiver.submit(newer) == "accepted"
+
+
+def test_stamps_keep_rising_when_the_clock_is_set_back(monkeypatch) -> None:
+    monkeypatch.setattr(search_packet, "_last_stamp", 0)
+    clock = [1_797_465_600_000_000_000]
+    monkeypatch.setattr(search_packet.time, "time_ns", lambda: clock[0])
+    stamps = [search_packet.next_stamp(), search_packet.next_stamp()]
+    clock[0] -= 5_000_000_000
+    stamps += [search_packet.next_stamp(), decode_request(encode_request(new_request())).ticks]
+    assert stamps == sorted(set(stamps))
+    clock[0] -= 3600 * 1_000_000_000  # corrected by an hour: an hour ahead would be refused
+    assert search_packet.next_stamp() == search_packet.utc_ticks()
+
+
+def test_request_arriving_as_a_search_ends_does_not_start_a_second_worker() -> None:
+    bench = Bench()
+
+    def on_event(event) -> None:
+        if event.kind == "finished" and event.request.accession == "1":
+            assert bench.receiver.submit(encode_request(new_request("2"))) == "accepted"
+
+    bench.receiver._notify = on_event
+    bench.receiver.submit(encode_request(new_request("1")))
+    bench.jobs.pop(0)()
+    assert not bench.jobs and [r.accession for r in bench.ran] == ["1", "2"]
+    assert not bench.receiver.searching
+    assert bench.receiver.submit(encode_request(new_request("3"))) == "accepted" and len(bench.jobs) == 1
+
+
+def test_searches_never_overlap_under_load() -> None:
+    active, most, ran = [0], [0], []
+    lock = threading.Lock()
+
+    def run(request, _superseded) -> SearchOutcome:
+        with lock:
+            active[0] += 1
+            most[0] = max(most[0], active[0])
+        time.sleep(0.0005)
+        with lock:
+            active[0] -= 1
+        ran.append(request.accession)
+        return SearchOutcome("opened", "ok")
+
+    receiver = SearchReceiver(run, lambda _e: None, read_clipboard=lambda: "", read_sequence=lambda: 1)
+    receiver.start()
+    for i in range(400):
+        assert receiver.submit(encode_request(new_request(str(i)))) == "accepted"
+        time.sleep(0.0003 * (i % 4))
+    assert wait_for(lambda: not receiver.searching) and most == [1] and ran[-1] == "399"
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        lambda r: (r.stop(), r.start()), lambda r: (r.set_paused(True), r.set_paused(False)),
+        lambda r: (r.set_blocked(True), r.set_blocked(False)),
+    ],
+    ids=["off and on", "paused", "report window"],
+)
+def test_interrupted_search_stays_cancelled_when_receiving_is_on_again(interrupt) -> None:
+    bench, seen = Bench(), []
+
+    def during(superseded) -> None:
+        seen.append(superseded())
+        if len(bench.ran) == 1:
+            interrupt(bench.receiver)
+            seen.append(superseded())
+
+    bench.during = during
+    bench.receiver.submit(encode_request(new_request("1")))
+    bench.work()
+    assert bench.receiver.submit(encode_request(new_request("2"))) == "accepted"
+    bench.work()
+    assert seen == [False, True, False]
+
+
 def test_unsafe_outcome_stops_receiving() -> None:
     bench = Bench()
     bench.outcome = SearchOutcome("failed", "wrong images", double_clicked=True, safe_to_continue=False)

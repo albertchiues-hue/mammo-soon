@@ -227,6 +227,39 @@ def test_superseded_before_starting_touches_nothing(desk, reader) -> None:
     assert out.status == "superseded" and out.safe_to_continue and not desk.keys and not desk.clicks
 
 
+def test_cancelled_between_the_two_clicks_does_not_finish_the_double_click(desk, reader) -> None:
+    out = run(desk, reader, superseded=lambda: len(desk.row_clicks) == 1)
+    assert len(desk.row_clicks) == 1 and not out.double_clicked
+    assert out.status == "failed" and not out.safe_to_continue and "人工確認" in out.summary
+
+
+# ---------------------------------------------------------------- a list without a selection
+
+
+@pytest.mark.parametrize("covered", [0.2, 0.5, 0.6])
+def test_partly_covered_list_does_not_pass_for_one_without_a_selection(desk, covered) -> None:
+    desk.list_shown, desk.selected = True, None
+    table = desk.picture()[ROWS.y:ROWS.bottom, ROWS.x:ROWS.right].copy()
+    assert local_search.locate_selected_row(table, CAL) == []
+    table[round(ROWS.h * (1 - covered)):] = (60, 60, 60)
+    assert local_search.locate_selected_row(table, CAL) is None
+
+
+def test_list_still_loading_is_not_searched(desk, reader) -> None:
+    """Half of the list area is still blank and dark, and no row is highlighted yet."""
+    desk.list_shown, desk.front, desk.selected = True, LIST, None
+    whole = desk._draw
+
+    def half() -> np.ndarray:
+        image = whole().copy()
+        image[ROWS.y + ROWS.h // 2:ROWS.bottom, ROWS.x:ROWS.right] = (60, 60, 60)
+        return image
+
+    desk._draw = half
+    out = run(desk, reader)
+    assert out.status == "failed" and out.safe_to_continue and not desk.clicks
+
+
 # ---------------------------------------------------------------- check after opening
 
 
