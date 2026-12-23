@@ -601,14 +601,15 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
         sync.Prior("2025-03-10", "internal", "reported", "4A"),
     ), surgery=("L",), masses=("RUO",))
     sync.publish(tmp_path, sync.Snapshot(case), data, assistant=sync.ASSISTANTS[0])
-    store.record_side(tmp_path, case, "B")  # what PACS showed for this examination
+    store.record_side(tmp_path, case, "B", prior=1)  # what PACS showed for this examination
     assert not prior.lookup("12345", "MG-000001", case.exam).block
     assert not prior.lookup("0012345", "MG-000001", "2026-12-15").block
     assert prior.comparison_block(sync.Result("none")) == "> Comparison with previous study: No 無法取得舊片"
     assert prior.comparison_block(sync.Result("first")) == "> Comparison with previous study: No 第一次篩檢"
     assert prior.comparison_block(sync.Result("failed")) == "> Comparison with previous study: No 無法獲知是否有舊片"
     state = dict(ok=True, patientId="0012345", accessionNo="MG-000001", reportFound=True,
-                 existingHash="abc", examDate=case.exam, doctorName=rp_config.DEFAULT_RADIOLOGIST)
+                 existingHash="abc", examDate=case.exam, doctorName=rp_config.DEFAULT_RADIOLOGIST,
+                 verifiedOrder=dict(pid="0012345", acc="MG-000001", exam=case.exam, image=""))
     monkeypatch.setattr(mammo_ris_inject, "read_ris_state", lambda **kw: dict(state))
     monkeypatch.setattr(mammo_ris_inject, "read_ris_patient_demographics", lambda: dict(state))
     writes = []
@@ -688,13 +689,14 @@ def test_physician_submission_asks_while_the_assistant_may_be_staging(tmp_path, 
     case = sync.Case.identify("0012345", "MG-000001", "2026-12-16")
     pub = store.publish_draft(shared, case, prior_base=sync.Snapshot(case), draft_base=0, result=sync.Result("first"),
                               reference=store.Reference(), assistant=sync.ASSISTANTS[0])
-    store.record_side(shared, case, "B")
+    store.record_side(shared, case, "B", prior=1, draft=1)
     op = store.new_op()
     store.add_receipt(shared, case, 1, "staging", op, base=0)
     # The RIS row gives the PACS accession; the draft is under the one on the RIS screen.
     state = dict(ok=True, patientId="0012345", accessionNo="MG-000001001", orderAccession="MG-000001",
                  imageAccession="MG-000001001", examDate=case.exam, orderName="Mammography",
-                 doctorName=rp_config.DEFAULT_RADIOLOGIST)
+                 doctorName=rp_config.DEFAULT_RADIOLOGIST,
+                 verifiedOrder=dict(pid="0012345", acc="MG-000001", exam=case.exam, image="MG-000001001"))
     writes, asked, answer = [], [], [QMessageBox.StandardButton.No]
 
     def inject(text, pid, **kw):
@@ -772,7 +774,7 @@ def test_assistant_mastectomy_all_reports(tmp_path, monkeypatch, removed, expect
                  sync.Result("first", surgery=("R",), mastectomy=removed), assistant=sync.ASSISTANTS[0])
     if expected == "B":  # no ticked mastectomy alone never means both breasts were imaged
         assert prior.lookup(*ids).imaged_side == "" and prior.SIDE_UNPROVEN in prior.lookup(*ids).message
-        store.record_side(tmp_path, sync.Case.identify(*ids), "B")
+        store.record_side(tmp_path, sync.Case.identify(*ids), "B", prior=1)
     result = prior.lookup(*ids)
     dlg = ScreeningDialog("light", "Test", lambda _: True)
     dlg.apply_prior(result)

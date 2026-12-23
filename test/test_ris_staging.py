@@ -990,6 +990,14 @@ def test_follow_accepts_raw_access_no_and_its_alias():
     assert ris_follow.verify(row(rawAccessNo="Mg-0001", rowAccessNo="Mg-0002")).error == "ACC_MISMATCH"
 
 
+ASKED = (None, "STAGED_TEXT_EDITED")
+
+
+def mark(text):
+    """What handoff_store.staged_texts gives for a draft that was temp-saved by this program."""
+    return (store.text_mark(text.splitlines()),)
+
+
 FORMAL_COMPARISON = "> Comparison with previous study: Yes:\n>    2025/01/02 : BI-RADS category 1"
 
 
@@ -1001,8 +1009,10 @@ def test_formal_report_replaces_the_staged_draft_completely(result, order, side,
     for formal_side in ("B", side):  # the physician may correct the side
         formal = screening_report(formal_side, "", FORMAL_COMPARISON, order_name="Mammography", density="b",
                                   mastectomy=removed)
-        merged, action, _idx, _line1 = ris.replace_mammo_boilerplate(staged, formal)
+        merged, action, _idx, _line1 = ris.replace_mammo_boilerplate(staged, formal, mark(staged))
         assert action == "replaced_boilerplate" and merged == formal
+        # M07: without its fingerprint nobody can tell whether a person chose another valid option.
+        assert ris.replace_mammo_boilerplate(staged, formal)[:2] == ASKED
         assert ris.replace_from_line1(staged, formal) == formal
 
 
@@ -1011,9 +1021,8 @@ def test_every_v2025_density_line_is_recognised(density):
     formal = screening_report("B", "", FORMAL_COMPARISON, order_name=ORDER)
     for side in "BRL":
         staged = f"{density_line(side, density)}\n{MARKERS}"
-        # N05: the assistant only ever stages C. Another one was chosen by a person in RIS.
-        merged, status = ris.replace_mammo_boilerplate(staged, formal)[:2]
-        assert (merged, status) == ((formal, "replaced_boilerplate") if density == "C" else (None, "STAGED_TEXT_EDITED"))
+        assert ris.replace_mammo_boilerplate(staged, formal)[:2] == ASKED
+        assert ris.replace_mammo_boilerplate(staged, formal, mark(staged))[:2] == (formal, "replaced_boilerplate")
         assert ris.replace_from_line1(staged, formal) == formal
     # Words a person added are never dropped, but two density lines are never written silently either.
     note = density_line("B", density)[:-1] + "; implant."
@@ -1040,7 +1049,8 @@ def _staged(comparison="> Comparison with previous study: No 第一次篩檢", o
 ])
 def test_untouched_staged_draft_is_replaced_completely(staged, formal):
     """R02, R03, H8: no staged opening, density or comparison outlives the formal report."""
-    assert ris.replace_mammo_boilerplate(staged, formal)[0] == formal
+    assert ris.replace_mammo_boilerplate(staged, formal, mark(staged))[0] == formal
+    assert ris.replace_mammo_boilerplate(staged, formal)[:2] == ASKED
     assert ris.replace_from_line1(staged, formal) == formal
 
 
@@ -1050,8 +1060,11 @@ def test_text_typed_into_a_staged_draft_is_kept_without_the_generated_lines():
     for edited in ("Clinical history: synthetic\n" + staged,
                    staged.replace(density_line("B"), "Clinical history: synthetic\n" + density_line("B")),
                    staged.replace("\n\n", "\n\nClinical history: synthetic\n")):
-        merged, status, _idx, _line1 = ris.replace_mammo_boilerplate(edited, formal)
-        assert (merged, status) == ("Clinical history: synthetic\n" + formal, "replaced_boilerplate")
+        found = ris.replace_mammo_boilerplate(edited, formal, mark(staged))[:2]
+        # Above the draft it is plainly not part of it; inside the draft the physician is asked.
+        assert found == (("Clinical history: synthetic\n" + formal, "replaced_boilerplate")
+                         if edited.endswith(staged) else ASKED)
+        assert ris.replace_from_line1(edited, formal, staged=True) == "Clinical history: synthetic\n" + formal
 
 
 @pytest.mark.parametrize("old, new, formal_comparison", [
@@ -1131,7 +1144,7 @@ def test_formal_report_has_one_v2025_density_line(kind, side, density, both, one
     staged = staged_report(ORDER, side, pipeline.stage_comparison(FOUND))
     # The draft as staged now, and the same text with the line used before the v2025 wording.
     for text in (staged, staged.replace(density_line(side), old)):
-        assert ris.replace_mammo_boilerplate(text, formal)[0] == formal
+        assert ris.replace_mammo_boilerplate(text, formal, mark(text))[0] == formal
         assert ris.replace_from_line1(text, formal) == formal
 
 

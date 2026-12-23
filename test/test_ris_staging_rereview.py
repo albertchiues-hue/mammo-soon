@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import dataclasses
-from datetime import datetime, timedelta
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -75,8 +76,11 @@ def test_n01_pair_that_ris_gives_later_is_looked_up_again(env, tmp_path):
     session.on_reading(readings[0])
     session.set_state("first")
     session.on_reading(readings[1])
-    assert session.work.result().state == "first" and session.work.imaged == "B"
-    assert session_mod.RELOADED in session.message
+    assert session.work.result().state == "first" and session.work.newer.imaged == "B"
+    assert session_mod.PAIR_ADDED in session.message
+    with pytest.raises(ValueError):
+        session.complete(WHO)  # M06: the query result was not looked at yet
+    session.keep_edits()
     session.complete(WHO)
     assert session.stage(Port(), auto=True).state == "saved"
 
@@ -115,7 +119,7 @@ def test_n02_draft_without_image_evidence_leaves_the_side_open(env):
     publish(env)  # nobody asked PACS on this PC, or an older build published it
     found = prior.lookup(*ASK)
     assert found.ready and found.imaged_side == "" and prior.SIDE_UNPROVEN in found.message
-    store.record_side(env, TARGET.case, "B")
+    store.record_side(env, TARGET.case, "B", prior=1, draft=1)
     assert prior.lookup(*ASK).imaged_side == "B"
     path = env / f"ms-side-{TARGET.case.key}-00000001.json"
     for bad in (b"{", b"[]", path.read_bytes().replace(b"2026-12-19", b"2026-12-18")):
@@ -128,7 +132,7 @@ def test_n02_review_window_publishes_the_evidence_too(env, tmp_path):
     folder = tmp_path / "review"
     review.save(record, folder)
     review.publish(record, env, folder=folder, assistant=WHO)
-    assert store.imaged_side(env, TARGET.case) == "R"
+    assert store.read_side(env, TARGET.case, 1).side == "R"
     found = prior.lookup(*ASK)
     assert found.imaged_side == "" and prior.SIDE_CONFLICT in found.message
 
@@ -156,15 +160,16 @@ def test_n03_new_batch_while_the_case_is_open_needs_a_new_check(env, tmp_path):
     review.save(local_record(images=(2, 0), created="2026-12-19T09:00:00"), folder)
     with pytest.raises(sync.Conflict):
         session.complete(WHO)
-    assert session.message == session_mod.RELOADED and store.read_draft(env, TARGET.case) is None
-    assert session.work.result().state == "first" and session.work.imaged == "R"  # edits stay
+    assert session.message.startswith(session_mod.RELOADED) and store.read_draft(env, TARGET.case) is None
+    assert session.work.result().state == "first" and session.work.newer.imaged == "R"  # edits stay
+    session.keep_edits()
     session.complete(WHO)
     assert [r.status for r in review.load_all(folder)] == ["published"]
     # Another batch between publishing and the temp-save.
     review.save(local_record(images=(2, 2), created="2026-12-19T10:00:00"), folder)
     port = Port()
     out = session.stage(port, auto=True)
-    assert out.state == "refused" and out.message == session_mod.RELOADED and port.orders == []
+    assert out.state == "refused" and out.message.startswith(session_mod.RELOADED) and port.orders == []
     assert [r.status for r in review.load_all(folder)] != ["published"]  # nobody looked at that one
 
 
@@ -234,7 +239,8 @@ def test_n04_result_that_changed_under_the_pacs_accession_is_shown_again(env, tm
     with pytest.raises(sync.Conflict):
         session.complete(WHO)
     assert store.read_draft(env, TARGET.case) is None and store.listing(env).links == set()
-    session.complete(WHO)  # after the new check
+    assert session.work.result().priors == NEWER.priors  # M02: what is on screen is the correction
+    assert session.complete(WHO).prior.result.priors == NEWER.priors
     assert store.resolve(env, PACS_CASE) == TARGET.case
 
 
@@ -281,23 +287,20 @@ def test_n05_known_text_is_replaced_whole_and_text_above_it_stays():
         assert ris.replace_mammo_boilerplate(STAGED, formal, MARK)[0] == formal
 
 
-@pytest.mark.parametrize("edited, needs_mark", [
-    (STAGED.replace(density_line("B"), density_line("B", "d")), False),       # A: another valid density
-    (STAGED.replace("2024/05/01", "2024/05/11"), True),                       # A: another valid date
-    (STAGED.replace("BI-RADS category 2", "BI-RADS category 1"), True),
-    (STAGED.replace(density_line("B") + "\n", ""), False),                    # B: density deleted
-    (STAGED + "\n> Synthetic remark by the physician.", False),               # C: typed below
-    (STAGED.replace("\n\n", "\n\nClinical history: synthetic\n"), True),
+@pytest.mark.parametrize("edited", [
+    STAGED.replace(density_line("B"), density_line("B", "d")),       # A: another valid density
+    STAGED.replace("2024/05/01", "2024/05/11"),                      # A: another valid date
+    STAGED.replace("BI-RADS category 2", "BI-RADS category 1"),
+    STAGED.replace(density_line("B") + "\n", ""),                    # B: density deleted
+    STAGED + "\n> Synthetic remark by the physician.",               # C: typed below
+    STAGED.replace("\n\n", "\n\nClinical history: synthetic\n"),
 ])
-def test_n05_changed_text_is_the_physicians_decision(edited, needs_mark):
+def test_n05_changed_text_is_the_physicians_decision(edited):
     assert edited != STAGED
     plain = report_header("", "", "", "b") + "\n> Left breast: synthetic finding."
     for formal in (FORMAL, plain):
-        assert ris.replace_mammo_boilerplate(edited, formal, MARK)[:2] == (None, "STAGED_TEXT_EDITED")
-        if not needs_mark:  # nothing the assistant can have written
-            merged, state = ris.replace_mammo_boilerplate(edited, formal)[:2]
-            deleted_only = formal == FORMAL and "Breast density" not in edited  # nothing to lose, nothing stays
-            assert (merged, state) == ((FORMAL, "replaced_boilerplate") if deleted_only else (None, "STAGED_TEXT_EDITED"))
+        for marks in (MARK, (store.UNKNOWN_TEXT,), ()):  # M07: the same answer without a fingerprint
+            assert ris.replace_mammo_boilerplate(edited, formal, marks)[:2] == (None, "STAGED_TEXT_EDITED")
 
 
 def test_n05_plain_ris_template_is_never_mistaken_for_a_staged_draft():
@@ -314,12 +317,12 @@ def test_n05_fingerprint_is_kept_per_operation(env):
     run(env, pub, port, retry=True)
     assert store.staged_texts(env, pub.case) == (store.text_mark(port.orders[0].report.splitlines()),)
     assert handoff_progress.staged_texts((pub.case.key, pub.case.exam, 1)) == store.staged_texts(env, pub.case)
-    assert handoff_progress.staged_texts(None) == ()
+    assert handoff_progress.staged_texts(None) == (store.UNKNOWN_TEXT,)  # which case? then nobody knows
     for path in env.glob("ms-text-*"):
         assert b"breast" not in path.read_bytes().lower() and b"0012345" not in path.read_bytes()
     path = env / f"ms-text-{pub.case.key}-00000003.json"
     path.write_bytes(path.read_bytes().replace(b'"draft":1', b'"draft":2'))
-    assert store.staged_texts(env, pub.case) == ()
+    assert store.staged_texts(env, pub.case) == (store.UNKNOWN_TEXT,)
     # An unclear result may have been written.
     other = publish(env, target=OTHER)
     port = Port(("ambiguous", "ROW_MOVED"), reply=row(OTHER))
@@ -339,7 +342,8 @@ def test_n05_no_fingerprint_no_write(env, monkeypatch):
 
 
 DEMO = dict(ok=True, patientId=TARGET.pid, accessionNo=PACS, orderAccession=TARGET.acc, screenAccession=TARGET.acc,
-            imageAccession=PACS, examDate=TARGET.exam, orderName=ORDER, doctorName=rp_config.DEFAULT_RADIOLOGIST)
+            imageAccession=PACS, examDate=TARGET.exam, orderName=ORDER, doctorName=rp_config.DEFAULT_RADIOLOGIST,
+            verifiedOrder=dict(pid=TARGET.pid, acc=TARGET.acc, exam=TARGET.exam, image=PACS))
 
 
 @pytest.fixture
@@ -382,7 +386,7 @@ def test_n06_case_that_cannot_be_named_is_asked_about(env, physician, monkeypatc
         told = handoff_progress.NO_FOLDER
         demo = physician.demo
     else:
-        demo, told = {**physician.demo, lost: ""}, handoff_progress.UNIDENTIFIED
+        demo, told = {**physician.demo, lost: "", "verifiedOrder": None}, handoff_progress.UNIDENTIFIED
     assert real(physician.win._prior_loader, None, demo) is False
     assert len(physician.asked) == 1 and told in physician.asked[0] and physician.writes == []
 
@@ -403,7 +407,8 @@ def test_n06_other_order_than_the_one_loaded_is_asked_about(env, physician):
     publish(env)
     physician.show()
     moved = {**DEMO, "accessionNo": OTHER.acc, "orderAccession": OTHER.acc, "screenAccession": OTHER.acc,
-             "imageAccession": "", "patientId": OTHER.pid}
+             "imageAccession": "", "patientId": OTHER.pid,
+             "verifiedOrder": dict(pid=OTHER.pid, acc=OTHER.acc, exam=OTHER.exam, image="")}
     assert physician.win._claim_ris(physician.win._prior_loader, physician.win._current_prior_case, moved) is False
     assert handoff_progress.MOVED in physician.asked[0]
 
@@ -412,7 +417,7 @@ def test_n05_n06_submission_passes_the_fingerprint_of_this_case(env, physician):
     pub = publish(env, FOUND)
     port = Port()
     run(env, pub, port)
-    store.record_side(env, pub.case, "B")
+    store.record_side(env, pub.case, "B", prior=1, draft=1)
     physician.show()
     physician.win.finish_and_submit()
     assert physician.asked == [] and len(physician.writes) == 1
@@ -423,7 +428,7 @@ def test_n05_n06_submission_passes_the_fingerprint_of_this_case(env, physician):
 @pytest.mark.parametrize("accept", [False, True])
 def test_n08_declined_draft_is_never_recorded_as_used(env, physician, accept):
     v1 = publish(env, FOUND)
-    store.record_side(env, v1.case, "B")
+    store.record_side(env, v1.case, "B", prior=1, draft=1)
     physician.show()
     assert physician.win._current_prior_case[2] == 1
     publish(env, NEWER, previous=v1)
@@ -448,7 +453,7 @@ def test_n08_same_rule_in_the_screening_dialog(env, accept):
     QApplication.instance() or QApplication([])
     handoff_role.set_role("doctor")
     v1 = publish(env, FOUND)
-    store.record_side(env, v1.case, "B")
+    store.record_side(env, v1.case, "B", prior=1, draft=1)
     dialog = ScreeningDialog("light", "Test", lambda _t: True, exam_date=TARGET.exam)
     dialog._handoff_recorder = handoff_progress.Recorder(run=lambda job: job())
     dialog._confirm_apply_prior = lambda _r: accept
@@ -475,11 +480,12 @@ def test_n08_draft_refused_from_the_start_counts_as_none(env, physician):
 # ------------------------------------------------------------------ N07: a write that is under way
 
 
-def old_receipt(folder, case, revision, state, op, base, minutes, monkeypatch):
-    with monkeypatch.context() as m:
-        at = (datetime.now() - timedelta(minutes=minutes)).isoformat(timespec="seconds")
-        m.setattr(store, "_now", lambda: at)
-        return store.add_receipt(folder, case, revision, state, op, base=base)
+def old_receipt(folder, case, revision, state, op, base, minutes):
+    """Stored that long ago by the shared folder's clock, the only one that counts (M10)."""
+    done = store.add_receipt(folder, case, revision, state, op, base=base)
+    at = time.time() - minutes * 60
+    os.utime(store._path(folder, "ris", case.key, done.revision), (at, at))
+    return done
 
 
 def test_n07_running_write_is_not_settled_by_another_computer(env):
@@ -516,13 +522,13 @@ def test_n07_every_operation_needs_its_own_result(env):
     assert status.unsettled(store.receipts(env, pub.case)) == ""
 
 
-def test_n07_write_that_lost_its_receipt_can_be_settled_later(env, monkeypatch):
+def test_n07_write_that_lost_its_receipt_can_be_settled_later(env):
     pub = publish(env)
     op = store.new_op()
-    old_receipt(env, pub.case, 1, "staging", op, 0, 9, monkeypatch)
+    old_receipt(env, pub.case, 1, "staging", op, 0, 9)
     assert pipeline.mark_manual_saved(env, pub).state == "refused"
     other = publish(env, target=OTHER)
-    old_receipt(env, other.case, 1, "staging", op, 0, 11, monkeypatch)
+    old_receipt(env, other.case, 1, "staging", op, 0, 11)
     assert pipeline.mark_manual_saved(env, other).state == "saved"
     receipts = store.receipts(env, other.case)
     assert [(r.state, r.op == op) for r in receipts] == [("staging", True), ("unknown", True), ("saved", False)]

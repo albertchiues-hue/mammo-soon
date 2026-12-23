@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "tools" / "ris-probe"))
 
 import ris_staging_probe as probe
 from app.report_generator import density_line, exam_protocol, generate_birads_report, report_header, screening_report, staged_report
+from bridge.handoff_store import text_mark
 from bridge import (
     handoff_pipeline as pipeline,
     handoff_store as store,
@@ -308,13 +309,17 @@ def test_agent_accepts_what_python_builds_for_every_order(agent, profile, order)
 @pytest.mark.parametrize("kind", ["1", "2", "0"])
 def test_formal_report_replaces_the_staged_text_in_ris(agent, profile, side, kind):
     target = agent.reset()
-    assert stage(profile, target, staged_report(ORDER, side, NO_PRIOR))["outcome"] == "staged"
+    draft = staged_report(ORDER, side, NO_PRIOR)
+    assert stage(profile, target, draft)["outcome"] == "staged"
     if kind == "0":
         formal = report_header(ORDER, side, NO_PRIOR, "d") + "\n" + generate_birads_report(
             [{"type": "arch", "side": "Lt"}], {}, imaged_side=side)
     else:
         formal = screening_report(side, "> Benign finding." if kind == "2" else "", NO_PRIOR, order_name=ORDER, density="d")
     result = ris.inject_mammo_report(formal, PRIVATE[0], expected_accession=target.acc)
+    assert result.error == "STAGED_TEXT_EDITED" and agent.state()["text"] == draft  # nothing proves it is unchanged
+    result = ris.inject_mammo_report(formal, PRIVATE[0], expected_accession=target.acc,
+                                     staged=(text_mark(draft.splitlines()),))
     assert result.ok, result
     assert agent.state()["text"] == formal and formal.count("Breast density:") == 1
 

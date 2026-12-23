@@ -247,7 +247,11 @@ def test_assistant_session_unqueried_failed_offline_conflict_and_switch(tmp_path
     with pytest.raises(sync.Conflict):
         sess.complete(sync.ASSISTANTS[0])
     assert "版本衝突" in sess.message
-    # After reload, assistant re-checks and completes v2
+    # The edits stay on screen, but only an explicit decision puts them over the other version.
+    with pytest.raises(ValueError):
+        sess.complete(sync.ASSISTANTS[0])
+    assert store.read_draft(shared, t_unq.case).draft.revision == 1
+    sess.keep_edits()
     pub = sess.complete(sync.ASSISTANTS[0])
     assert pub.draft.revision == 2
     # comparison_text never includes reference fields
@@ -381,6 +385,7 @@ def test_abnormal_report_accepts_draft_syncs_odt_and_isolates_reference(tmp_path
 
     demo = {
         "ok": True, "patientId": "0012345", "accessionNo": "MG-AB01", "examDate": "2026-12-19",
+        "verifiedOrder": {"pid": "0012345", "acc": "MG-AB01", "exam": "2026-12-19", "image": ""},
         "patientName": "TEST", "nationalId": "A123456789", "birthDate": "1970-01-01",
         "orderName": "乳房攝影", "doctorName": rp_config.DEFAULT_RADIOLOGIST, "demographicsComplete": True,
     }
@@ -627,6 +632,7 @@ def test_exam_date_mismatch_keeps_assistant_draft(tmp_path, monkeypatch):
     store.publish_draft(shared, case, prior_base=sync.Snapshot(case), draft_base=0,
                         result=res, reference=ref, assistant=sync.ASSISTANTS[0])
     demo = {"ok": True, "patientId": "0012345", "accessionNo": "MG-DT01", "examDate": "2026-12-19",
+            "verifiedOrder": {"pid": "0012345", "acc": "MG-DT01", "exam": "2026-12-19", "image": ""},
             "patientName": "TEST", "nationalId": "A123456789", "birthDate": "1970-01-01",
             "orderName": "乳房攝影", "doctorName": rp_config.DEFAULT_RADIOLOGIST, "demographicsComplete": True}
     uploads, ris_writes, clips = [], [], []

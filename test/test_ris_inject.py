@@ -15,7 +15,7 @@ if str(RIGHT_PC) not in sys.path:
     sys.path.insert(0, str(RIGHT_PC))
 
 from app import config as right_pc_config
-from bridge import mammo_ris_inject, ris_bridge_setup
+from bridge import handoff_store, mammo_ris_inject, ris_bridge_setup
 from installer import installer as right_pc_installer
 
 
@@ -627,7 +627,10 @@ def test_ris_full_header_replaces_template_once():
     new = screening_report("L", "", "> Comparison with previous study: No 第一次篩檢",
                            order_name="Mammography", mastectomy=("R",))
     expected = "Clinical history: example\n" + new
-    assert mammo_ris_inject.replace_mammo_boilerplate(existing, new)[0] == expected
+    # It may be a temp-saved draft: only its fingerprint shows that nobody changed it since.
+    mark = handoff_store.text_mark(existing.splitlines()[1:])
+    assert mammo_ris_inject.replace_mammo_boilerplate(existing, new, (mark,))[0] == expected
+    assert mammo_ris_inject.replace_mammo_boilerplate(existing, new)[:2] == (None, "STAGED_TEXT_EDITED")
     assert mammo_ris_inject.replace_from_line1(existing, new) == expected
 
 
