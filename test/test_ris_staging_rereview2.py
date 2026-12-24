@@ -100,8 +100,8 @@ def test_m07_unreadable_records_never_look_like_nothing_was_staged(env, monkeypa
     with monkeypatch.context() as m:
         m.setattr(store, "receipts", lambda *_a, **_k: time.sleep(1) or [])
         assert handoff_progress.staged_texts(claimed, timeout=0.05) == (store.UNKNOWN_TEXT,)
-    monkeypatch.setattr(sync, "configured_folder", lambda: None)
-    assert handoff_progress.staged_texts(None) == ()  # this PC takes no part in the hand-off
+    monkeypatch.setattr(sync, "configured_folder", lambda: None)  # another PC may still have staged it
+    assert handoff_progress.staged_texts(claimed) == handoff_progress.staged_texts(None) == (store.UNKNOWN_TEXT,)
 
 
 # ------------------------------------------------------------------ M08: what the chosen replacement does
@@ -336,8 +336,10 @@ def test_m03_older_batch_does_not_win(env):
 def test_m03_evidence_from_before_the_version_binding_proves_nothing(env):
     v1 = published_with(env, sync.Result("first"), "B", "2026-12-19T09:00:00")
     path, = env.glob("ms-side-*")
-    path.write_bytes(path.read_bytes().replace(b'"schema":2', b'"schema":1'))
-    assert store.read_side(env, v1.case, 1, 1) is None and prior.lookup(*ASK).imaged_side == ""
+    stored = path.read_bytes()
+    for schema in (b"1", b"2"):  # 2 had the batch time of each computer's own clock
+        path.write_bytes(stored.replace(b'"schema":3', b'"schema":' + schema))
+        assert store.read_side(env, v1.case, 1, 1) is None and prior.lookup(*ASK).imaged_side == ""
 
 
 # ------------------------------------------------------------------ M04: a side filled in from an older draft

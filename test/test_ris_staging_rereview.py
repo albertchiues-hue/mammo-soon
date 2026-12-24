@@ -304,7 +304,8 @@ def test_n05_changed_text_is_the_physicians_decision(edited):
 
 
 def test_n05_plain_ris_template_is_never_mistaken_for_a_staged_draft():
-    native = "Clinical history: synthetic\n> Breast composition categories: c - dense.\n" + MARKERS + "\nbelow"
+    native = "Clinical history: synthetic\n> Breast composition categories: c - dense.\n" + MARKERS
+    assert ris.replace_mammo_boilerplate(native + "\nbelow", FORMAL)[:2] == (None, "STAGED_TEXT_EDITED")
     assert ris.replace_mammo_boilerplate(native, FORMAL)[0] == "Clinical history: synthetic\n" + FORMAL
 
 

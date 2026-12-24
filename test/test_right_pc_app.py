@@ -395,7 +395,7 @@ def test_right_pc_main_window_workflows_and_zero_clipping(tmp_path: Path, monkey
         uploaded.append({"url": api_url, "odt_len": len(odt_bytes), "pinfo": pinfo, "findings": findings})
         return {"ok": True}
 
-    def fake_inject(text, pid, mode="mammo_replace", expected_accession=None, expected_existing_hash=None):
+    def fake_inject(text, pid, mode="mammo_replace", expected_accession=None, expected_existing_hash=None, staged=()):
         inject_calls.append({"text": text, "pid": pid, "mode": mode, "acc": expected_accession, "hash": expected_existing_hash})
         if mode == "mammo_replace":
             return mammo_ris_inject.InjectResult(
@@ -646,7 +646,8 @@ def test_screening_report_by_exam(tmp_path, monkeypatch):
     dlg.extra.setText("Example finding.")
     dlg.copy_button.click()
     assert len(writes) == 1 and writes[0][0].endswith("Conclusion:\n> ACR BI-RADS Category 2 - Benign. Suggest regular follow up.")
-    assert writes[0][2] == dict(mode="mammo_replace", expected_accession="MG-000001", expected_existing_hash="abc")
+    assert writes[0][2] == dict(mode="mammo_replace", expected_accession="MG-000001", expected_existing_hash="abc",
+                                verified_order=state["verifiedOrder"])
     ctrl._open_benign()
     dlg = ctrl._benign_dialog
     dlg.apply_prior(prior.Lookup("ok", "> Comparison: 首篩"))

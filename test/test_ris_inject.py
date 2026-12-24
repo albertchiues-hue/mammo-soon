@@ -58,6 +58,9 @@ def test_replace_mammo_boilerplate_preserves_top_and_replaces_tail() -> None:
         "> ASSESSMENT: BI-RADS 0 - Incomplete."
     )
 
+    # Text below the two lines may be somebody's: never removed without asking.
+    assert mammo_ris_inject.replace_mammo_boilerplate(existing, new_report)[:2] == (None, "STAGED_TEXT_EDITED")
+    existing = existing.split("\r\n\r\n")[0]
     merged, action, idx, has_line1 = mammo_ris_inject.replace_mammo_boilerplate(existing, new_report)
     assert action == "replaced_boilerplate"
     assert idx == 2
@@ -75,8 +78,9 @@ def test_replace_mammo_boilerplate_flexible_spacing_and_blank_line() -> None:
         "No evident mass lesion,   suspicious calcification, architectural distortion are identified.\n"
         "\n"
         ">  Small lymph nodes in the bilateral axilla, benign finding is considered.\n"
-        "Old trailing note"
     )
+    assert mammo_ris_inject.replace_mammo_boilerplate(existing + "Old trailing note", "> New finding")[1] == (
+        "STAGED_TEXT_EDITED")
     merged, action, idx, _ = mammo_ris_inject.replace_mammo_boilerplate(existing, "> New finding")
     assert action == "replaced_boilerplate"
     assert idx == 0
@@ -147,8 +151,7 @@ def test_inject_leading_zero_pid_match_and_inspect_fallback(monkeypatch: pytest.
     existing_box = (
         "Mammo screening:\n"
         "> No evident mass lesion, suspicious calcification, architectural distortion are identified.\n"
-        "> Small lymph nodes in the bilateral axilla, benign finding is considered.\n"
-        "> BI-RADS 1"
+        "> Small lymph nodes in the bilateral axilla, benign finding is considered."
     )
 
     def fake_request(cmd: str, timeout: float = 4.0, **params):
@@ -500,8 +503,15 @@ def _fake_agent(existing: str, accession: str = "EX123"):
 @pytest.mark.parametrize("ris_acc", ["EX123", "EX123001"])
 def test_inject_pins_visible_accession(monkeypatch, ris_acc):
     calls, fake = _fake_agent("", accession=ris_acc)
-    monkeypatch.setattr(mammo_ris_inject, "_request", fake)
+    row = {"ok": True, "panelFound": True, "rowFound": True, "visiblePatientId": "0291880",
+           "visibleAccessionNo": ris_acc, "patientId": "0291880", "accessionNo": ris_acc, "examDate": "2026-12-15"}
+    monkeypatch.setattr(mammo_ris_inject, "_request",
+                        lambda cmd, *a, **kw: dict(row) if cmd == "read_worklist_row" else fake(cmd, *a, **kw))
     inject = mammo_ris_inject.inject_mammo_report
+    # The PACS form counts only when the worklist row gives that very pair.
+    assert inject("> New", "291880", mode="replace_all", expected_accession=ris_acc + "001").error == (
+        "ACCESSION_MISMATCH")
+    row["accessionNo"] = ris_acc + "001"
     retry = inject("> New", "291880", mode="replace_all", expected_accession=ris_acc + "001",
                    expected_existing_hash=mammo_ris_inject.report_text_hash(""))
     assert retry.error == "ACCESSION_MISMATCH"
@@ -552,7 +562,7 @@ def test_inject_refuses_when_exam_or_contents_changed(monkeypatch: pytest.Monkey
 def test_agent_version_matches_java_source() -> None:
     assert mammo_ris_inject.MIN_AGENT_VERSION >= 6
     java = (RIGHT_PC / "ris_bridge" / "java" / "risbridge" / "RisBridgeAgent.java").read_text(encoding="utf-8")
-    assert "AGENT_VERSION = 16;" in java
+    assert "AGENT_VERSION = 17;" in java
     # Raw row accessions under the same names as Rad-Soon's agent v12.
     assert 'result.put("rawAccessNo", accessNo)' in java and 'result.put("imageAccessNo", imgAcc)' in java
     assert '"row_attributes".equals(cmd)' in java
