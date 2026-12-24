@@ -13,6 +13,7 @@ from bridge import handoff_role
 from bridge import handoff_status as status
 from bridge import handoff_store as store
 from bridge import prior_sync as sync
+from bridge.mammo_ris_inject import normalize_pid, same_accession
 
 UNREADABLE = "無法讀取協作紀錄，不能確認助理端是否正在暫存這張檢單。"
 UNIDENTIFIED = ("RIS 畫面與清單的病歷號、檢單號或攝影日不完整或不一致，無法確認是哪一張檢單，"
@@ -55,8 +56,63 @@ def ris_case(demo: dict) -> sync.Case | None:
         return None
 
 
+# What a form or a report is about, compared with what RIS shows now.
+SAME, UNSURE, OTHER, CLASH = "same", "unsure", "other", "clash"
+
+
+def order_of(demo: dict) -> dict | None:
+    """The order in one RIS reading: {pid, acc, exam, image, shown, proven}, None without a patient.
+
+    `acc` is the RIS screen's accession and `shown` the one for the form, which may be the PACS form.
+    Without proof there is no exam day, and `acc` is "" when screen and worklist row disagree.
+    """
+    if not demo.get("ok") or not str(demo.get("patientId") or "").strip():
+        return None
+    shown = str(demo.get("accessionNo") or "").strip()
+    if ris_case(demo) is not None and shown in ("", demo["verifiedOrder"]["acc"], demo["verifiedOrder"].get("image")):
+        return {"image": "", **demo["verifiedOrder"], "shown": shown, "proven": True}
+    acc = str((demo.get("orderAccession") if "orderAccession" in demo else shown) or "").strip()
+    return {"pid": str(demo["patientId"]).strip(), "acc": acc, "exam": "", "image": "", "shown": shown,
+            "proven": False}
+
+
+def typed_order(pid: str, acc: str) -> dict | None:
+    """An order only known from what stands in the form. Its accession may be either form."""
+    if not pid and not acc:
+        return None
+    return {"pid": pid, "acc": acc, "exam": "", "image": "", "shown": acc, "proven": False, "typed": True}
+
+
+def compare_orders(before: dict | None, now: dict | None) -> str:
+    """Whether RIS still shows the order that `before` names. The one rule for syncing and writing.
+
+    A similar accession is never the same order. Only a reading that proves an order can replace
+    another one's identity; one that proves nothing leaves the question open (UNSURE).
+    """
+    if before is None or now is None:
+        return SAME if before is None else UNSURE
+    if before["proven"] and now["proven"]:
+        if (before["pid"], before["acc"]) != (now["pid"], now["acc"]):
+            return OTHER
+        return SAME if before["exam"] == now["exam"] else CLASH
+    if before["pid"] and normalize_pid(before["pid"]) != normalize_pid(now["pid"]):
+        return OTHER
+    old, new = before["acc"], now["acc"]
+    if now["proven"]:
+        return SAME if not old or old == new or (before.get("typed") and old == now["image"]) else OTHER
+    if not new:
+        return UNSURE
+    if old == new or (not old and not before["proven"]):
+        return SAME
+    return UNSURE if not old or same_accession(old, new) else OTHER
+
+
 def _claim(case: sync.Case, draft_revision: int, folder, screen: bool) -> str:
     known = store.listing(folder)
+    try:
+        store.check_day(folder, case, known=known)
+    except store.DayClash as exc:
+        return str(exc)
     if screen and case.key in known.links:
         return store.LINK_CLASH
     case = store.resolve(folder, case, known)

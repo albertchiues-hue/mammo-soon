@@ -78,7 +78,9 @@ from app.ui_theme_color import (
     make_color_icon,
     repolish,
 )
+from bridge import handoff_store as store
 from bridge import mammo_ris_inject, prior_comparison
+from bridge import prior_sync as sync
 from workstation.clipboard_win import get_clipboard_text, set_clipboard_text
 from workstation.serial_link import list_serial_ports, normalize_port_setting
 from workstation.schema import (
@@ -459,7 +461,11 @@ class RightPcMainWindow(QWidget):
         self._claimed_case: tuple[str, str, int] | None = None  # what the last RIS write was for
         self._handoff_recorder = handoff_progress.Recorder()
         self._claimed_order: dict[str, str] | None = None  # verifiedOrder of that write, None without proof
-        self._form_order: dict[str, str] | None = None  # verifiedOrder the form was last synced with
+        # The order the form's content belongs to, see handoff_progress.order_of. Only another
+        # proven order or an emptied form replaces it, never a reading that proves nothing.
+        self._form_order: dict[str, Any] | None = None
+        self._held = ""  # why the last reading was not taken over into the form
+        self._prior_clash = ""  # the shared folder knows this order with another exam day
         self._imaged_side = ""
         self._side_automatic = False  # filled in from the draft, not chosen by the physician
         self._mastectomy = ()
@@ -1094,6 +1100,7 @@ class RightPcMainWindow(QWidget):
         self._applied_prior = None
         self._server_report_loaded = False
         self._current_prior_case = None
+        self._prior_clash = ""
         self._imaged_side = ""
         self._side_automatic = False
         self._regenerate_report()
@@ -1158,8 +1165,8 @@ class RightPcMainWindow(QWidget):
         if not result.ready or not result.case_key:
             return
         # Progress belongs to the exam day the draft was looked up and published under
-        # (RIS), not whatever date the field shows now.
-        exam_day = self._prior_loader.exam.strip() or self._exam_date_field.text().strip()
+        # (RIS), never to the date in the field, which may be the left workstation's.
+        exam_day = self._prior_loader.exam.strip()
         if exam_day:
             revision = used[1] if used and used[0] == result.case_key else 0
             self._current_prior_case = (result.case_key, exam_day, revision)
@@ -1167,6 +1174,7 @@ class RightPcMainWindow(QWidget):
 
     def _apply_prior(self, result):
         self._prior_loading = False
+        self._prior_clash = store.DAY_CLASH if result.day_clash else ""
         self._edit_prior_btn.setEnabled(True)
         # Screen-only reference (OP site, surgery, mass, note); never mixed into formal output.
         ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
@@ -1176,6 +1184,7 @@ class RightPcMainWindow(QWidget):
             doctor_text=self._report_manual_override,
             server_report=self._server_report_loaded,
         )
+        doubt = prior_comparison.unsupported(self._applied_prior, result)
         # Before a question may stay open: the physician has the case, with the version in use so far.
         self._mark_reading(result, result.token if action == "apply" else self._applied_prior)
         # The text is applied once per version, but the side is looked at every time: its evidence
@@ -1183,7 +1192,7 @@ class RightPcMainWindow(QWidget):
         declined = action == "ask" and not self._confirm_apply_prior(result)
         side_note = self._settle_side(result, declined=declined)
         self._prior_note.setText("　".join(filter(None, [
-            "保留現有報告，請確認比較段" if declined else result.message, side_note, ref_line])))
+            "保留現有報告，請確認比較段" if declined else result.message, doubt, side_note, ref_line])))
         self._prior_note.show()
         if action == "skip" or declined:
             self._regenerate_report()
@@ -1329,18 +1338,28 @@ class RightPcMainWindow(QWidget):
         return eligible
 
     def _check_order(self, demo: dict[str, Any]) -> bool:
-        pid = mammo_ris_inject.normalize_pid(self._pid_field.text())
-        acc = self._acc_field.text().strip()
-        order = demo.get("verifiedOrder")
-        matches = (demo.get("ok") and pid and acc
-                   and pid == mammo_ris_inject.normalize_pid(demo.get("patientId"))
-                   and (acc in (order["acc"], order["image"]) if order else
-                        mammo_ris_inject.same_accession(acc, demo.get("accessionNo"))))
+        matches = (demo.get("ok") and self._pid_field.text().strip() and self._acc_field.text().strip()
+                   and self._order_state(demo) == handoff_progress.SAME)
         name = str(demo.get("orderName") or "").strip() if matches else ""
         if name != self._order_name:
             self._order_name = name
             self._regenerate_report()
         return self._refresh_odt_route()
+
+    def _order_state(self, demo: dict[str, Any]) -> str:
+        """Whether RIS shows the order this form is about: handoff_progress.SAME, UNSURE, OTHER, CLASH."""
+        now, bound = handoff_progress.order_of(demo), self._form_order
+        pid, acc = self._pid_field.text().strip(), self._acc_field.text().strip()
+        normal = mammo_ris_inject.normalize_pid
+        known = [bound] if bound else []
+        if not bound or normal(pid) != normal(bound["pid"]) or (
+                acc not in (bound["acc"], bound["image"], bound["shown"])):
+            known.append(handoff_progress.typed_order(pid, acc))  # typed by hand or loaded from a file
+        found = {handoff_progress.compare_orders(one, now) for one in known}
+        for state in (handoff_progress.CLASH, handoff_progress.OTHER, handoff_progress.UNSURE):
+            if state in found:
+                return state
+        return handoff_progress.SAME
 
     def _update_ris_gate_ui(self) -> bool:
         allowed = is_radiologist_allowed(self._rad_combo.currentText())
@@ -1394,7 +1413,12 @@ class RightPcMainWindow(QWidget):
                 self._set_ris_remark(str(demo.get("remark") or "").strip())
 
     def apply_ris_demographics(self, demo: dict[str, Any], *, force_overwrite_patient: bool = False) -> bool:
-        """Apply RIS demographics dict to form; clears old findings if patient changed."""
+        """Apply RIS demographics dict to form; clears old findings if patient or order changed.
+
+        A reading that neither proves the form's own order nor another one changes nothing next to
+        content (self._held says why).
+        """
+        self._held = ""
         if not demo.get("ok"):
             self._last_ris_pid = ""
             self._last_ris_acc = ""
@@ -1410,25 +1434,24 @@ class RightPcMainWindow(QWidget):
             self._set_ris_badge("warning", "RIS 已連線（未開啟病人）")
             return False
 
-        cur_pid = self._pid_field.text()
-        patient_changed = bool(cur_pid) and (
-            mammo_ris_inject.normalize_pid(cur_pid) != mammo_ris_inject.normalize_pid(ris_pid)
-        )
-        # Different exams can share a patient ID.
-        cur_acc = self._acc_field.text().strip()
-        patient_changed = patient_changed or bool(
-            cur_acc and ris_acc and not mammo_ris_inject.same_accession(cur_acc, ris_acc))
-        # Two orders whose accessions differ only by the PACS suffix are still two orders.
-        order, before = demo.get("verifiedOrder"), self._form_order
-        patient_changed = patient_changed or bool(
-            cur_pid and order and before and (order["pid"], order["acc"]) != (before["pid"], before["acc"]))
+        state, now = self._order_state(demo), handoff_progress.order_of(demo)
+        if state == handoff_progress.CLASH or (state == handoff_progress.UNSURE and self.has_structured_report()):
+            self._held = store.DAY_CLASH if state == handoff_progress.CLASH else (
+                "RIS 目前無法確認是哪一張檢單，表單與報告維持原檢單，未更新。請在 RIS 重新點選檢單後再同步。")
+            self._set_status(self._held, "danger" if state == handoff_progress.CLASH else "warning")
+            self._set_ris_badge("danger", "RIS 檢單與表單無法核對")
+            return False
+        patient_changed = state != handoff_progress.SAME
         if patient_changed:
             self._clear_patient_and_report_for_new_case()
 
-        self._form_order = dict(order) if order else None
-        self._pid_field.setText(ris_pid)
-        if ris_acc:
-            self._acc_field.setText(ris_acc)
+        # The proven identity of this form stays when the same order just could not be proven again.
+        proven = self._form_order if self._form_order and self._form_order["proven"] and not now["proven"] else None
+        if proven is None:
+            self._form_order = now
+            self._pid_field.setText(ris_pid)
+            if ris_acc:
+                self._acc_field.setText(ris_acc)
         if demo.get("patientName"):
             self._name_field.setText(str(demo["patientName"]))
         if demo.get("nationalId"):
@@ -1452,8 +1475,11 @@ class RightPcMainWindow(QWidget):
         self._set_ris_remark(str(demo.get("remark") or "").strip())
         self._check_order(demo)
         self._prior_loading = True
-        self._prior_loader.load(ris_pid, mammo_ris_inject.order_accession(demo), str(demo.get("examDate") or ""),
-                                str(demo.get("imageAccession") or ""), bool(demo.get("screenAccession")))
+        if proven is not None:
+            self._prior_loader.load(proven["pid"], proven["acc"], proven["exam"], proven["image"], True)
+        else:
+            self._prior_loader.load(ris_pid, mammo_ris_inject.order_accession(demo), str(demo.get("examDate") or ""),
+                                    str(demo.get("imageAccession") or ""), bool(demo.get("screenAccession")))
 
         self._update_ris_gate_ui()
         self._refresh_ris_badge_match()
@@ -1472,6 +1498,8 @@ class RightPcMainWindow(QWidget):
             return demo
 
         patient_changed = self.apply_ris_demographics(demo)
+        if self._held:
+            return demo  # said already; nothing was taken over
         if demo.get("needsRisRestartForIdDob"):
             self._set_status(str(demo.get("message")), "warning")
         elif demo.get("demographicsComplete"):
@@ -1532,9 +1560,17 @@ class RightPcMainWindow(QWidget):
         demo = self._read_ris_demographics()
         if demo.get("ok") and demo.get("patientId"):
             self.apply_ris_demographics(demo)
+            if self._held:
+                self._hold_payload(pending["raw"], pending["meta"])
+                return
             self.apply_workstation_payload(pending["raw"], sync_ris=False, force=False)
         else:
             self._set_status("RIS 仍未讀取到相符病歷號，請確認 RIS 畫面或改按「仍強制套用」。", "warning")
+
+    def _hold_payload(self, raw_text: str, meta: dict[str, Any]) -> None:
+        """New findings may be about the order RIS is moving to: not into the form of another one."""
+        self._pending_payload = {"raw": raw_text, "meta": meta}
+        self._mismatch_banner.set_message(f"{self._held}左側病灶尚未套用。", tone="danger")
 
     def _force_apply_pending(self) -> None:
         pending = self._pending_payload
@@ -1591,6 +1627,9 @@ class RightPcMainWindow(QWidget):
         # Safe to apply: sync RIS demographics first (clears stale findings if patient changed)
         if sync_ris and demo.get("ok") and demo.get("patientId"):
             self.apply_ris_demographics(demo)
+            if self._held:
+                self._hold_payload(raw_text, meta)
+                return False
         elif not self._pid_field.text() and cands:
             self._pid_field.setText(cands[0])
 
@@ -1698,31 +1737,43 @@ class RightPcMainWindow(QWidget):
 
     def _other_order(self, demo: dict[str, Any]) -> str:
         """Why the form is not provably about the order RIS shows now, or "". Before any claim."""
-        order = demo.get("verifiedOrder") if handoff_progress.ris_case(demo) else None
-        if order is None:
-            return ""  # no proof at all: _claim_ris asks about that
-        acc, synced = self._acc_field.text().strip(), self._form_order
-        if (acc and acc not in (order["acc"], order["image"])) or (
-                synced and any(synced[k] != order[k] for k in ("pid", "acc", "exam"))):
-            return f"RIS 目前檢單 {order['acc']} 與表單不同，未注入，請重新同步 RIS 後核對報告"
-        return ""
+        now = handoff_progress.order_of(demo)
+        if now is None:
+            return ""  # no answer at all: _claim_ris asks about that
+        state = self._order_state(demo)
+        if state == handoff_progress.CLASH or self._prior_clash:
+            return "未注入：" + store.DAY_CLASH
+        if state != handoff_progress.SAME:
+            return f"RIS 目前檢單 {now['acc'] or '（無法確認）'} 與表單不同，未注入，請重新同步 RIS 後核對報告"
+        return ""  # the same order, but perhaps without proof: _claim_ris asks about that
 
     def _claim_ris(self, loader, shown, demo, parent=None) -> bool:
         """Freeze the assistant's automatic temp-save before writing; ask when one may be running.
 
         `shown` is the (case key, exam day, revision) of the published draft in use, if any. `demo`
         is what RIS shows right now: that is the case being written, whatever was loaded before.
+        The claim, the fingerprint of the staged text, the write and "sent" are all about that one
+        case. A draft of another one in the report is no question: it stops here.
         """
         case = handoff_progress.ris_case(demo)
-        self._claimed_case, self._claimed_order = None, dict(demo["verifiedOrder"]) if case else None
+        self._claimed_case, self._claimed_order = None, None
         if case is None:
             problem = handoff_progress.claim("", "")
         else:
-            loaded = [ids for ids in ((loader.expected, loader.exam), shown[:2] if shown else ("", "")) if ids[0]]
-            same = (case.key, case.exam) in loaded
-            self._claimed_case = shown if shown and same else (case.key, case.exam, 0)
-            problem = handoff_progress.claim(case.key, case.exam, self._claimed_case[2], screen=True)
-            if loaded and not same and handoff_progress.is_physician():
+            identity = (case.key, case.exam)
+            if shown and tuple(shown[:2]) != identity:
+                QMessageBox.warning(parent or self, "檢單不一致", handoff_progress.MOVED
+                                    + "報告內已帶入另一張檢單的助理備稿，未注入。請重新同步 RIS 後核對報告。")
+                return False
+            order = demo["verifiedOrder"]
+            alias = sync.Case.identify(order["pid"], order["image"], order["exam"]) if order["image"] else case
+            moved = bool(loader.expected) and (loader.expected, loader.exam) not in (identity, (alias.key, alias.exam))
+            problem = handoff_progress.claim(*identity, shown[2] if shown else 0, screen=True)
+            if problem == store.DAY_CLASH:
+                QMessageBox.warning(parent or self, "檢查日不一致", problem + "未注入。")
+                return False
+            self._claimed_case, self._claimed_order = (*identity, shown[2] if shown else 0), dict(order)
+            if moved and handoff_progress.is_physician():
                 problem = handoff_progress.MOVED + problem
         if not problem:
             return True
@@ -1782,9 +1833,10 @@ class RightPcMainWindow(QWidget):
         findings = self.collect_all_findings()
         assoc = self.collect_assoc_data()
         previous = self._order_name
-        send_odt = self._check_order(self._read_ris_demographics())
+        now = self._read_ris_demographics()
+        send_odt = self._check_order(now)
         if previous != self._order_name:
-            self._set_status("醫囑名稱已變更，請重新確認檢查方式及報告。", "warning")
+            self._set_status(self._other_order(now) or "醫囑名稱已變更，請重新確認檢查方式及報告。", "warning")
             return False
         report_txt = self._report_edit.toPlainText().strip()
 
@@ -1822,6 +1874,7 @@ class RightPcMainWindow(QWidget):
         # 5. Inject into RIS Exam box if radiologist allowed & checkbox enabled
         ris_msg = ""
         ris_tone = "success"
+        injected = unconfirmed = False
         inject = self._update_ris_gate_ui() and self._auto_ris_chk.isChecked()
         shown = self._read_ris_demographics() if inject else {}
         other = self._other_order(shown)
@@ -1855,9 +1908,13 @@ class RightPcMainWindow(QWidget):
                     ris_tone = "warning"
 
             if not ris_msg:
+                injected, unconfirmed = inj.ok, inj.unconfirmed
                 if inj.ok:
                     ris_msg = "已注入 RIS Exam 欄"
                     self._refresh_ris_badge_match()
+                elif unconfirmed:
+                    ris_msg = f"已執行寫入，結果待核對（{inj.message or inj.error}）"
+                    ris_tone = "danger"
                 else:
                     ris_msg = f"RIS 未注入（{inj.message or inj.error}）"
                     ris_tone = "warning"
@@ -1866,9 +1923,9 @@ class RightPcMainWindow(QWidget):
         else:
             ris_msg = "未勾選自動注入 RIS"
 
-        injected = ris_msg == "已注入 RIS Exam 欄"
         uploaded = bool(upload_res and upload_res.get("ok"))
-        sent = self._claimed_case if injected else self._current_prior_case if uploaded else None
+        # "Sent" is about RIS. The upload alone counts only when nothing was to be written there.
+        sent = self._claimed_case if injected else self._current_prior_case if uploaded and not inject else None
         if sent:
             self._handoff_recorder.mark(*sent, "sent")
 
@@ -1879,9 +1936,8 @@ class RightPcMainWindow(QWidget):
             return ris_tone == "success"
 
         if upload_res and upload_res.get("ok"):
-            tone = "warning" if ris_tone == "warning" else "success"
-            self._set_status(f"已複製並上傳 ODT 至 mammo_docx/ ｜ {ris_msg}。", tone)
-            return True
+            self._set_status(f"已複製並上傳 ODT 至 mammo_docx/ ｜ {ris_msg}。", ris_tone)
+            return not unconfirmed
 
         err_detail = str((upload_res or {}).get("error") or "無法連線 report_api.php")
         self._set_status(f"報告已複製｜伺服器上傳失敗：{err_detail}｜{ris_msg}", "danger")

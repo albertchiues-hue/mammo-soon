@@ -435,7 +435,7 @@ class RightPcController:
             return
         if self._benign_dialog is None or not self._benign_dialog.isVisible():
             demo = mammo_ris_inject.read_ris_patient_demographics()
-            if not self._same_exam(self._exam_key(demo), case):
+            if not self._on_screen(demo, case):
                 self._QMessageBox.warning(self.window, APP_TITLE, "RIS 資料未能核對，請重新開啟。")
                 return
             self._screening_case = case
@@ -463,6 +463,15 @@ class RightPcController:
     def _same_exam(a, b):
         """Same patient and order; the RIS row may give the PACS form of the screen's accession."""
         return bool(a and b and a[0] == b[0] and mammo_ris_inject.same_accession(a[1], b[1]))
+
+    @classmethod
+    def _on_screen(cls, demo, case):
+        """Whether the reading of the worklist row is about exactly the order `case` on the RIS screen.
+
+        A row of the patient's other order would bring that one's exam day, order name and draft.
+        """
+        key = cls._exam_key(demo)
+        return bool(key and key[0] == case[0] and mammo_ris_inject.order_accession(demo) == case[1])
 
     @staticmethod
     def _same_order(now, opened, acc):
@@ -493,7 +502,7 @@ class RightPcController:
         if not dialog.isVisible() or self._route_structured(case):
             return False
         current = mammo_ris_inject.read_ris_patient_demographics()
-        if (not self._same_exam(self._exam_key(current), case) or current.get("examDate") != demo.get("examDate")
+        if (not self._on_screen(current, case) or current.get("examDate") != demo.get("examDate")
                 or current.get("orderName") != demo.get("orderName")
                 or not self._same_order(current.get("verifiedOrder"), demo.get("verifiedOrder"), original["accessionNo"])):
             self._close_screening()
@@ -530,7 +539,9 @@ class RightPcController:
             if result is None:
                 return False
         if not result.ok:
-            self._QMessageBox.warning(dialog, APP_TITLE, result.message or result.error)
+            told = result.message or result.error
+            self._QMessageBox.warning(dialog, APP_TITLE,
+                                      f"已執行寫入，結果待核對。{told}" if result.unconfirmed else told)
             return False
         if self.window._claimed_case:
             dialog._handoff_recorder.mark(*self.window._claimed_case, "sent")

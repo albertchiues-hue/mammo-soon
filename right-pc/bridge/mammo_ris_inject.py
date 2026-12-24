@@ -64,6 +64,8 @@ _DEFAULT_SELECTORS: Dict[str, str] = {
 
 # Nothing was written and the physician can choose another mode.
 CHOICE_ERRORS = ("ANCHOR_NOT_FOUND", "STAGED_TEXT_EDITED")
+# The write was sent, but what it did is not known. Never "not written" and never "written".
+UNCONFIRMED_ERRORS = ("WRITTEN_UNCONFIRMED", "WRITE_OUTCOME_UNKNOWN", "EDT_OUTCOME_UNKNOWN", "EDT_ERROR")
 
 ERROR_MESSAGES: Dict[str, str] = {
     "BRIDGE_NOT_RUNNING": "找不到 RIS 外掛連線，請確認 Java 報告系統 (RIS) 已開啟並已安裝橋接模組",
@@ -77,6 +79,8 @@ ERROR_MESSAGES: Dict[str, str] = {
     "STAGED_TEXT_EDITED": "RIS Exam 欄可能有助理暫存或人工輸入的內容，無法確認可以移除，未自動取代",
     "ORDER_CHANGED": "RIS 目前檢單與核對時不同，未寫入，請重新同步",
     "WRITTEN_UNCONFIRMED": "RIS 已寫入，但無法確認寫入的是核對過的檢單：請立即在 RIS 回查 Exam 欄內容，勿直接存檔或重試",
+    "WRITE_OUTCOME_UNKNOWN": "寫入指令已送出，但沒有收到可用的回覆，可能已寫入：請立即在 RIS 回查 Exam 欄內容，勿直接重試",
+    "EDT_ERROR": "RIS 執行寫入時發生錯誤，可能已部分寫入：請立即在 RIS 回查 Exam 欄內容，勿直接重試",
     "RIS_INSTANCE_CHANGED": "RIS 在核對期間重新啟動或換了視窗程式，已取消注入，請重新操作",
     "READ_ONLY_MODE": "RIS 外掛為唯讀模式",
     "EDT_TIMEOUT": "RIS 忙碌中沒有回應，未寫入，請再試一次",
@@ -97,6 +101,11 @@ class InjectResult:
     error: str = ""
     message: str = ""
     raw: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def unconfirmed(self) -> bool:
+        """The text may stand in RIS, perhaps in another order: somebody has to look there first."""
+        return not self.ok and self.error.split(":")[0] in UNCONFIRMED_ERRORS
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -213,30 +222,74 @@ def _looks_staged(prefix: list[str]) -> bool:
             and any(re.fullmatch(_COMPARISON, line) for line in lines))
 
 
-# The RIS template as RIS fills it in: its comparison row has no date and no single reason is chosen.
+# The RIS template exactly as RIS fills it in, nothing chosen or typed: the only text besides a known
+# fingerprint that is nobody's work. A form such as _OPENING or _OLD_DENSITY only says what kind of
+# line it is, never who wrote it. Add a line here only after it was read from an untouched RIS Exam.
 _BLANK_ANSWER = re.compile(r"20//\s*:?|comparison with previous study: no 第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:")
-_ANSWER = re.compile(r"(?!20//\s*:?$)20\d{0,2}/\d{0,2}/\d{0,2}.*|comparison with previous study: no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片)")
+_NATIVE = re.compile(
+    r"mammography of bilateral breasts on both craniocaudal and mediolateral oblique views was performed smoothly\."
+    r" it reveals:|comparison with previous study(?::(?: yes:?)?)?|" + _BLANK_ANSWER.pattern)
+# The density sentences this program wrote before the v2025 wording.
+_OLD_DENSITY_TEXT = {
+    "a": "the breast is almost entirely fatty.",
+    "b": "there are scattered areas of fibroglandular density.",
+    "c": "the breast is heterogeneously dense, which may obscure small masses.",
+    "d": "the breast is extremely dense, which lowers the sensitivity of mammography.",
+}
+
+
+def _said(raw: str) -> str:
+    """What a line says, to compare it with the report. A density sentence says its category."""
+    line = _norm_boilerplate_line(raw)
+    old = re.fullmatch(r"breast composition categories: ([a-d]) - (.*)", line)
+    if re.fullmatch(_DENSITY, line) or (old and old[2] == _OLD_DENSITY_TEXT[old[1]]):
+        return "density " + line.split(": ", 1)[1][0]
+    return re.sub(r"[\s:]", "", line)
+
+
+def _part(raw: str) -> str:
+    """Which part of a report the line is, or "" for any other text."""
+    line = _norm_boilerplate_line(raw)
+    if line in (_ANCHOR_LINE_1, _ANCHOR_LINE_2):
+        return "benign"
+    if not _REPORT_PART.match(line):
+        return ""
+    if line.startswith("breast "):
+        return "density"
+    if line.startswith("technique"):
+        return "technique"
+    return "comparison" if line.startswith("comparison") or line[0].isdigit() else "opening"
 
 
 def _untouched_template(lines: list[str], idx: int) -> bool:
     """The complete RIS template with nothing filled in: the one text that is safe without any records."""
     above = [line for line in map(_norm_boilerplate_line, lines[:idx]) if line]
-    native = [line for line in above if re.fullmatch(_OLD_DENSITY, line) or _BLANK_ANSWER.fullmatch(line)]
-    rest = [line for line in above if line not in native
-            and not re.fullmatch(_OPENING, line) and not re.fullmatch(_COMPARISON, line)]
-    return (bool(native) and not _below_anchor(lines, idx)
-            and not any(_ANSWER.fullmatch(line) for line in above)
-            and not any(_REPORT_PART.match(line) for line in rest))
+    return (any(_BLANK_ANSWER.fullmatch(line) for line in above) and not _below_anchor(lines, idx)
+            and all(_NATIVE.fullmatch(line) for line in above if _part(line)))
 
 
-def _answers_lost(above: list[str], kept: list[str], report: str) -> bool:
-    """Whether a date or reason somebody filled in above would go without standing in the report."""
-    def plain(line):
-        return re.sub(r"[\s:]", "", _norm_boilerplate_line(line))
+def _keep_above(prefix: list[str], report: str) -> Optional[list[str]]:
+    """The lines to keep above the report, or None when that is the physician's decision.
 
-    new = {plain(line) for line in report.split("\n")}
-    return any(line not in kept and _ANSWER.fullmatch(_norm_boilerplate_line(line)) and plain(line) not in new
-               for line in above)
+    The one place that lets a line above the benign ones go without a question. It may only go when
+    it is the untouched RIS template's or the report says the same, and it may only stay when it
+    does not stand next to the report's own version of the same part.
+    """
+    said, parts = set(), {"benign"}
+    for line in report.split("\n"):
+        said.add(_said(line))
+        parts.add(_part(line))
+    kept = []
+    for raw, goes in zip(prefix, _replaced_lines(prefix, report)):
+        line = _norm_boilerplate_line(raw)
+        if goes:
+            if not (_NATIVE.fullmatch(line) or _said(raw) in said or (line.startswith("s/p ") and line in report.lower())):
+                return None
+        else:
+            if _part(raw) in parts - {""}:
+                return None
+            kept.append(raw)
+    return _trimmed(kept)
 
 
 def _above_staged(lines: list[str], marks) -> Optional[list[str]]:
@@ -267,28 +320,27 @@ def _trimmed(lines: list[str], *, top: bool = False) -> list[str]:
     return lines
 
 
-def _preserve_clinical_lines(prefix: list[str], report: str) -> list[str]:
-    """The lines to keep above the new report: all but the RIS template lines that it replaces."""
+def _replaced_lines(prefix: list[str], report: str) -> list[bool]:
+    """For each line above the benign ones whether it is, by its form, a part that the report replaces."""
     # Without a chosen side the report has no opening sentence but still its own density line.
     full = bool(re.match(_OPENING, report, re.I))
     if not full and not re.search(r"^> breast (?:density|composition categories): [a-d] - ", report, re.I | re.M):
-        return prefix
+        return [False] * len(prefix)
     technique = full or bool(re.search(r"^> technique: ", report, re.I | re.M))
-    kept = []
+    goes = []
     comparison = False
     for raw in prefix:
         line = _norm_boilerplate_line(raw)
         if comparison and re.fullmatch(_COMPARISON_ROW, line):
+            goes.append(True)
             continue
         comparison = "> Comparison with previous study" in report and bool(re.fullmatch(_COMPARISON, line))
-        if (comparison or (full and re.fullmatch(_OPENING, line))
-                or (technique and re.fullmatch(_TECHNIQUE, line))
-                or re.fullmatch(_OLD_DENSITY, line)
-                or re.fullmatch(_DENSITY, line)
-                or (line.startswith("s/p ") and line in report.lower())):
-            continue
-        kept.append(raw)
-    return _trimmed(kept)
+        goes.append(bool(comparison or (full and re.fullmatch(_OPENING, line))
+                         or (technique and re.fullmatch(_TECHNIQUE, line))
+                         or re.fullmatch(_OLD_DENSITY, line)
+                         or re.fullmatch(_DENSITY, line)
+                         or (line.startswith("s/p ") and line in report.lower())))
+    return goes
 
 
 def _staged_form(raw: str) -> bool:
@@ -300,7 +352,7 @@ def _staged_form(raw: str) -> bool:
 def _without_staged_lines(prefix: list[str]) -> list[str]:
     """The lines somebody typed into a temp-saved draft: all but those in the form it is written in.
 
-    Unlike _preserve_clinical_lines this does not depend on the formal report. A staged line that
+    Unlike _keep_above this does not depend on the formal report. A staged line that
     the report happens to lack, such as a comparison the physician removed, must not stay behind.
     """
     return _trimmed([raw for raw in prefix if not _staged_form(raw)], top=True)
@@ -344,19 +396,19 @@ def replace_mammo_boilerplate(
     prefix = _above_staged(lines, staged)
     if prefix is not None:  # exactly as staged; whatever stands above it was typed by somebody
         prefix = _trimmed(prefix)
-        if any(_REPORT_PART.match(_norm_boilerplate_line(line)) for line in prefix):
+        if any(_part(line) for line in prefix):
             return None, "STAGED_TEXT_EDITED", idx, True
     else:
         native = has_both and _untouched_template(lines, idx)
-        if not (native and set(staged) <= {UNKNOWN_TEXT}) and (staged or _looks_staged(lines[:idx])):
-            # Something was or may have been temp-saved and this is not provably that text. What was
-            # changed does not matter: nobody can tell what would be lost, so the physician looks.
+        prefix = _keep_above(lines[:idx], clean_new)
+        if (not (native and set(staged) <= {UNKNOWN_TEXT}) and (staged or _looks_staged(lines[:idx]))) or (
+                prefix is None or (has_both and _below_anchor(lines, idx))):
+            # Something was or may have been temp-saved and this is not provably that text, or a line
+            # that somebody may have worked on would go. What was changed does not matter: nobody can
+            # tell what would be lost, so the physician looks.
             return None, "STAGED_TEXT_EDITED", idx, True
         if not has_both:
             return None, "ANCHOR_NOT_FOUND", idx, True
-        prefix = _preserve_clinical_lines(lines[:idx], clean_new)
-        if _below_anchor(lines, idx) or _answers_lost(lines[:idx], prefix, clean_new):
-            return None, "STAGED_TEXT_EDITED", idx, True  # typed by somebody, whoever that was
     merged = ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
     return merged, "replaced_boilerplate", idx, True
 
@@ -365,8 +417,9 @@ def replace_from_line1(existing_text: str, new_report: str, *, staged: bool = Fa
     """Replace from Line 1 of the boilerplate downward to the end of existing_text.
 
     Only by the physician's own choice. Above Line 1 the RIS template lines that the report has
-    itself go too. With `staged`, or where the text looks like it, every line in the form of the
-    assistant's temp-saved draft goes, whatever the report has.
+    itself go too, and nothing that is not provably one of those. With `staged`, or where the text
+    looks like it, every line in the form of the assistant's temp-saved draft goes, whatever the
+    report has.
     """
     clean_new = (new_report or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     if not clean_new.strip():
@@ -376,8 +429,11 @@ def replace_from_line1(existing_text: str, new_report: str, *, staged: bool = Fa
     if idx < 0:
         return None
     above = norm_existing.split("\n")[:idx]
-    prefix = _without_staged_lines(above) if staged or _looks_staged(above) else (
-        _preserve_clinical_lines(above, clean_new))
+    if staged or _looks_staged(above):
+        prefix = _without_staged_lines(above)
+    else:
+        prefix = _keep_above(above, clean_new)
+        prefix = _trimmed(above) if prefix is None else prefix
     return ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
 
 
@@ -789,7 +845,7 @@ def read_ris_patient_demographics() -> Dict[str, Any]:
                 "accessionNo": row_acc or vis_acc,
                 # Shared drafts are kept under the RIS screen's accession; PACS uploads use the above.
                 # "" when the row names another order than the screen: neither may be looked up then.
-                "orderAccession": vis_acc if same_accession(row_acc, vis_acc) else (
+                "orderAccession": vis_acc if row_acc in (vis_acc, vis_acc + PACS_ACCESSION_SUFFIX) else (
                     "" if row_acc and vis_acc else row_acc or vis_acc),
                 # The one order that screen and row both name, checked as strictly as on the
                 # assistant's side. The only thing a claim may be recorded for. None without proof.
@@ -1053,6 +1109,9 @@ def inject_mammo_report(
                                    "rawAccessNo": raw, "imageAccessNo": image}}
         if read_endpoint() != endpoint:
             return _fail("RIS_INSTANCE_CHANGED")
+    except Exception as exc:
+        return _fail("BRIDGE_NOT_RUNNING", extra=str(exc))
+    try:
         resp = _request(
             "insert_text",
             endpoint=endpoint,
@@ -1071,10 +1130,14 @@ def inject_mammo_report(
             requireIds=False,
             **exact,
         )
-    except Exception as exc:
+    except (ConnectionRefusedError, FileNotFoundError) as exc:  # nobody took the command
         return _fail("BRIDGE_NOT_RUNNING", extra=str(exc))
+    except Exception as exc:  # no answer is not "nothing happened"
+        return _fail("WRITE_OUTCOME_UNKNOWN", shown, extra=type(exc).__name__)
+    if not isinstance(resp, dict) or not (resp.get("ok") is True or resp.get("error")):
+        return _fail("WRITE_OUTCOME_UNKNOWN", shown)
 
-    if resp.get("ok"):
+    if resp.get("ok") is True:
         resp_copy = dict(resp)
         resp_copy["action"] = action
         resp_copy["existingLen"] = len(existing_text)
