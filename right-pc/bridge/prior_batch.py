@@ -13,6 +13,7 @@ import hashlib
 import io
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -117,6 +118,9 @@ class Outcome:
 
     counts: dict[tuple[str, str], prior_images.Images | None] = field(default_factory=dict)
     missing: dict[tuple[str, str], str] = field(default_factory=dict)
+    # This PC's monotonic clock around the reading of this patient, None when not known.
+    began: float | None = None
+    ended: float | None = None
 
     @staticmethod
     def ref(row: Row):
@@ -324,6 +328,19 @@ def reasons(outcomes: list[Outcome]) -> dict[str, int]:
     return found
 
 
+def _timed(line: str, outcomes: list[Outcome], now: float) -> None:
+    """Note when this patient was read. PacsBatch.exe prints "start" before it looks at anything of
+    the patient and "done" or "failed" after everything, so the images were seen in between."""
+    parts = line.split()
+    if len(parts) < 3 or parts[0] != "CASE" or not parts[1].isdigit() or int(parts[1]) >= len(outcomes):
+        return
+    out = outcomes[int(parts[1])]
+    if parts[2] == "start":
+        out.began, out.ended = now, None
+    elif parts[2] in ("done", "failed"):
+        out.ended = now
+
+
 @dataclass
 class Run:
     outcomes: list[Outcome]
@@ -344,6 +361,7 @@ def execute(proc, people: list[tuple[str, str]], progress=lambda text: None) -> 
             elif line.startswith("STOP") and not run.stop:
                 run.stop = line
             else:
+                _timed(line, run.outcomes, time.monotonic())
                 text = parse(line, run.outcomes)
                 if text:
                     progress(text)

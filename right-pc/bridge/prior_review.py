@@ -80,7 +80,7 @@ class Record:
     study_key: str = ""  # This examination only. Never published.
     images: Images | None = None
     image_error: str = ""
-    stamp: str = ""  # when the batch ran by the shared folder's clock, "" unknown (handoff_store.batch_stamp)
+    stamp: str = ""  # when the images were seen by the shared folder's clock, "" unknown (handoff_store.BATCH)
 
     @property
     def case(self) -> sync.Case:
@@ -148,15 +148,29 @@ def image_conflicts(records) -> set[str]:
     return {key for key, n in Counter(r.study_key for r in records).items() if key and n > 1}
 
 
-def counted_side(record: Record, conflicts=frozenset()) -> str:
-    """B, R or L from the PACS image counts of exactly this examination, or "" without proof."""
+# PACS answered, but not with something that belongs to this examination for certain. The other
+# codes only say that no image service was reached.
+UNCLEAR_IMAGES = ("MISMATCH", "INVALID", "NOT_FOUND")
+
+
+def observed_side(record: Record, conflicts=frozenset()) -> str:
+    """What PACS showed for exactly this examination: B, R, L, "?" for something that cannot be
+    assigned, or "" when it gave no image data at all."""
     images = record.images
+    if images is None:
+        unclear = record.state != "failed" and record.image_error in UNCLEAR_IMAGES
+        return "?" if unclear or (record.study_key and record.study_key in conflicts) else ""
     if (not isinstance(images, Images) or not record.study_key or record.study_key in conflicts
             or not images.day or images.unknown or not record.matches(images)):
-        return ""
+        return "?"
     if images.both or (images.right and images.left):
         return "B"
-    return "R" if images.right else "L" if images.left else ""
+    return "R" if images.right else "L" if images.left else "?"
+
+
+def counted_side(record: Record, conflicts=frozenset()) -> str:
+    """B, R or L from the PACS image counts of exactly this examination, or "" without proof."""
+    return observed_side(record, conflicts).replace("?", "")
 
 
 def _path(folder: Path, record: Record) -> Path:
@@ -238,17 +252,21 @@ def purge(folder: Path | None = None, now: datetime | None = None) -> int:
 
 
 def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
-               folder: Path | None = None, shared: Path | None = None) -> dict[str, int]:
+               folder: Path | None = None, shared: Path | None = None,
+               clock: store.Clock | None = None) -> dict[str, int]:
     """Store one pending record per worklist row that the batch reached.
 
-    `shared` is the shared folder. Its clock puts this batch in order with those of other computers.
+    `shared` is the shared folder. Its clock puts what was seen in order with what other computers
+    saw: per patient, from `clock`, read before the batch, and another reading now. The end of the
+    batch says nothing about when one patient was looked at. An accession that is stored here with
+    another exam day is not replaced ("clashes").
 
     A new batch refreshes the local PACS evidence. Completion and reviewed
     edits are loaded separately from the shared folder.
     """
     index = {pid: i for i, (pid, _) in enumerate(people)}
     counts = {"found": 0, "none": 0, "failed": 0, "errors": 0}
-    created, stamp = _now(), store.batch_stamp(shared) if shared else ""
+    created, now = _now(), store.read_clock(shared)
     for row in rows:
         out = outcomes[index[row.pid]]
         if not out.state:
@@ -264,10 +282,15 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
             state = "failed" if out.state == "failed" else ("found" if items else "none")
             key = out.study_key(row)
             images, error = out.sides(row)
+            stamp = store.seen_between(getattr(out, "began", None), getattr(out, "ended", None), clock, now)
             record = Record(row.pid, row.acc, exam, state,
                             reasons(out.reason) if state == "failed" else "", items, created,
                             study_key=key, images=images, image_error=error, stamp=stamp)
             record.result()  # validate before storing
+            kept = _load(_path(folder or store_dir(), record))
+            if kept is not None and kept.exam != exam:
+                counts["clashes"] = counts.get("clashes", 0) + 1
+                continue
             save(record, folder)
         except (ValueError, OSError):
             counts["errors"] += 1
@@ -334,7 +357,9 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
     if stored is None or stored.created != record.created or stored.case != record.case:
         raise sync.Conflict("本機紀錄已更新，請重新整理並核對。")
     result = record.result()
+    store.check_day(shared, record.case)  # first: a link of another day is this and nothing else
     case = store.resolve(shared, record.case)
+    store.check_day(shared, case)
     own = sync.read(shared, case)
     # Linked, but the order has no result yet: what waits under the PACS accession is what was shown.
     left = store.waiting(shared, record.case, case) if case != record.case and own.result is None else None
@@ -346,7 +371,7 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
         raise Exists(base)
     if base != shown:
         raise sync.Conflict("已有更新，請重新載入並核對。")
-    side = counted_side(stored, image_conflicts(load_all(folder)))
+    side = observed_side(stored, image_conflicts(load_all(folder)))
     replaced = tuple(store.version_in_use(shared, snap.case, snap.revision) for snap in (own, left) if snap)
     snapshot = sync.publish(shared, own, result, assistant=assistant)
     store.record_moved(shared, left, case)

@@ -10,8 +10,10 @@ masses, mastectomy, note) are for the screen only and never part of `block`.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 from . import prior_sync as sync
 
@@ -31,10 +33,18 @@ class Lookup:
     ready: bool = False         # a complete published draft
     asked_key: str = ""         # the key looked up, when a link named case_key instead
     unread: bool = False        # the shared folder gave no answer: nothing is known to have changed
+    source_key: str = ""        # whose prior result `prior_revision` counts, e.g. the PACS accession's
+    day_clash: bool = False     # the order is known with another exam day: nothing of it may be used
 
     @property
-    def token(self) -> tuple[str, int, int]:
-        return self.case_key, self.draft_revision, self.prior_revision
+    def token(self) -> tuple[str, int, str, int, str]:
+        """What was applied: (case, draft revision, then the prior result by name, number and content).
+
+        Revisions count per accession, so the same numbers may stand for different content.
+        """
+        content = json.dumps([self.block, self.reference, self.state, self.rows, self.mastectomy], ensure_ascii=False)
+        return (self.case_key, self.draft_revision, self.source_key or self.case_key, self.prior_revision,
+                hashlib.sha256(content.encode("utf-8")).hexdigest())
 
 
 NO_PRIOR_REASONS = {"first": "第一次篩檢", "none": "無法取得舊片", "failed": "無法獲知是否有舊片"}
@@ -111,19 +121,20 @@ SIDE_UNPROVEN = "攝影側別待確認，請自行選擇"
 SIDE_CONFLICT = "本次影像側別與備稿不符，請核對並自行選擇"
 
 
-def prefill_side(snapshot: sync.Snapshot, imaged: str) -> tuple[str, str]:
+def prefill_side(snapshot: sync.Snapshot, images) -> tuple[str, str]:
     """(side to offer the physician or "", why not).
 
-    `imaged` is what PACS holds for exactly this examination, "" when unknown. "Nobody ticked a
-    mastectomy" alone never means both breasts were imaged. One removed breast is a checked fact and
-    leaves the other one, unless the images say otherwise.
+    `images` is the store.Evidence of exactly this examination. "Nobody ticked a mastectomy" alone
+    never means both breasts were imaged. One removed breast is a checked fact and leaves the other
+    one, but only while nobody has seen any images: images that are unclear or contradict each
+    other are not "no images".
     """
     side = imaged_side(snapshot)
-    if side and imaged and imaged != side:
+    if images.state == "contradicted" or (side and images.side and images.side != side):
         return "", SIDE_CONFLICT
-    if not side or (side == "B" and not imaged):
-        return "", SIDE_UNPROVEN
-    return side, ""
+    if side and (images.side or (images.state == "none" and side != "B")):
+        return side, ""
+    return "", SIDE_UNPROVEN
 
 
 SIDE_CLEARED = "原先自動帶入的攝影側別已無法證實，已清空，請自行選擇"
@@ -174,6 +185,7 @@ def _lookup(store, case, alias, screen):
         if not folder:
             return Lookup("未設定舊片同步資料夾，請人工核對", case_key=case.key)
         known = store.listing(folder)
+        store.check_day(folder, case, alias, known=known)
         if screen and case.key in known.links:
             return Lookup(store.LINK_CLASH, case_key=case.key)
         case = store.resolve(folder, case, known)
@@ -181,25 +193,22 @@ def _lookup(store, case, alias, screen):
         # What nobody has taken over from the PACS accession yet, also after the two were linked.
         other = store.waiting(folder, alias, case, known) if alias else None
         apart = other.result if other is not None else None
-        others = [store.read_side(folder, alias, other.revision, 0, known)] if other is not None else []
         if published is not None:
             snapshot, notes = published.prior, published.draft.reference.lines()
-            proof = store.read_side(folder, case, snapshot.revision, published.draft.revision, known)
-            newest = known.priors.get(case.key, 0)
-            if newest > snapshot.revision:
-                others.append(store.read_side(folder, case, newest, 0, known))
         else:
             snapshot, notes = sync.read(folder, case), ()
             if apart and snapshot.result and snapshot.result != apart:
                 return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key)
-            proof = store.read_side(folder, case, snapshot.revision, 0, known) if snapshot.result else None
             if not snapshot.result and other is not None:
                 snapshot = other
-            proof = proof or next(filter(None, others), None)
-        conflict = proof is not None and any(more and more.side != proof.side for more in others)
-        imaged = proof.side if proof is not None else ""
+        images = store.side_evidence(folder, case, snapshot.revision, published.draft.revision if published else 0,
+                                     known, alias)
+        if snapshot is other:  # bound to the version that is shown, under the name it has
+            images = replace(images, bound=store.side_evidence(folder, alias, other.revision, 0, known).bound)
     except OSError:
         return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key, unread=True)
+    except store.DayClash as exc:
+        return Lookup(str(exc), case_key=case.key, day_clash=True)
     except ValueError:
         return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key)
     result = snapshot.result
@@ -218,12 +227,23 @@ def _lookup(store, case, alias, screen):
         message = "已有舊片紀錄（舊片查詢失敗，請人工核對，助理尚未完成備稿）"
     else:
         message = "已有舊片（助理尚未完成備稿），已帶入舊片資料，請人工核對"
-    side, unclear = ("", SIDE_CONFLICT) if conflict else prefill_side(snapshot, imaged)
+    side, unclear = prefill_side(snapshot, images)
     if unclear:
         message += "；" + unclear
     return Lookup(message, block, reference_text(result, notes), side, result.mastectomy,
                   case.key, published.draft.revision if published else 0, snapshot.revision,
-                  result.state, comparison_rows(result), published is not None)
+                  result.state, comparison_rows(result), published is not None, source_key=snapshot.case.key)
+
+
+UNSUPPORTED = "先前帶入的舊片資料目前已無法由共用資料證實，請人工核對比較段"
+
+
+def unsupported(applied, result: Lookup) -> str:
+    """What to tell the physician when the comparison on screen is no longer what the folder shows.
+
+    Its text stays, removing it is the physician's decision. No answer from the folder is no news.
+    """
+    return UNSUPPORTED if applied is not None and not result.block and not result.unread else ""
 
 
 def decide(applied, result: Lookup, *, doctor_text: bool = False, server_report: bool = False) -> str:
@@ -240,8 +260,8 @@ def decide(applied, result: Lookup, *, doctor_text: bool = False, server_report:
         return "apply"
     if applied == result.token:
         return "skip"
-    if applied is not None and applied[0] == result.case_key:
-        return "ask"
+    if applied is not None and applied[0] in (result.case_key, result.asked_key):
+        return "ask"  # the same order: another version, or the same number for other content
     if doctor_text or server_report:
         return "ask"
     return "apply"

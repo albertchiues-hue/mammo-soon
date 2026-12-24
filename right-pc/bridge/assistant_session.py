@@ -12,10 +12,15 @@ another computer, another PACS batch, a PACS accession that RIS now gives or no
 longer gives) is loaded at once when nothing was edited. Next to edits it waits
 in Work.newer, unused: the assistant either takes it (discard) or, after seeing
 the difference, keeps the edits (keep_edits). Until then nothing is published,
-and edits saved on this PC keep the old basis they were made on. A different
+and edits saved on this PC keep the old basis they were made on, by number and by
+content: only edits on exactly what is there now may be published. A different
 result that still waits under the PACS accession is put next to the order's own
 one in the same way. When the shared folder does not answer, the comparison is
-owed (Work.due) and completing makes up for it first.
+owed (Work.due): recheck() and completing make up for it first, and until then
+no earlier answer about a difference counts.
+
+One accession has one exam day. When RIS, this PC or the shared folder knows
+another one, the case does not open (store.DAY_CLASH).
 
 The assistant side offers no formal save, send or sign-off: completing only
 publishes the shared draft, and RIS temp-save stays manual by default. When it
@@ -24,6 +29,7 @@ begin_stage() and finish_stage(); nothing else may change the case meanwhile.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import asdict, dataclass, field, replace
@@ -38,7 +44,7 @@ from . import handoff_store as store
 from . import prior_review as review
 from . import prior_sync as sync
 from .prior_comparison import SIDE_NAMES, comparison_block, imaged_side
-from .prior_review import counted_side
+from .prior_review import counted_side, observed_side  # noqa: F401  (counted_side: the proven part of it)
 from .ris_follow import Reading, Target, match, unproven
 
 UNQUERIED = "尚未查詢"
@@ -50,6 +56,8 @@ PAIR_LOST = "RIS 已不再提供 PACS 單號對照，原先依 PACS 單號取得
 SAVED_OLD = "本機儲存的修改是依較舊的資料所做。"
 APART = "PACS 單號另有一份不同的舊片資料。"
 CHOOSE = "有較新的資料尚未核對：請按「放棄修改」改用新資料，或核對差異後按「保留我的修改」。"
+OWED = "資料尚未重新核對：請按「重新核對」，共用資料夾恢復後會列出差異。"
+SAME_NOW = "已重新核對，資料沒有變動，可按完成備稿。"
 CHANGED = "確認期間個案或備稿已改變，未執行，請重新核對。"
 LOCAL_LIMIT = 256 * 1024
 
@@ -69,7 +77,8 @@ class Work:
     source: str = "review"
     dirty: bool = False
     nas_error: str = ""
-    imaged: str = ""                        # side counted in this examination's own images
+    drafted: store.Reference | None = None  # the reference fields of the newest draft when loaded
+    imaged: str = ""                        # what PACS showed of this examination, see observed_side()
     origin: tuple | None = None             # evidence of the local PACS record it was opened from
     alias_base: sync.Snapshot | None = None  # result read under the PACS accession
     stored: bool = False                    # holds edits kept on this PC, not published yet
@@ -89,12 +98,12 @@ class Work:
 
     @property
     def batch(self) -> str:
-        """When the PACS batch ran that this case relies on, "" without one. This PC's own clock."""
+        """The PACS batch this case relies on, "" without one. This PC's own clock."""
         return self.origin[3] if self.origin else ""
 
     @property
     def stamp(self) -> str:
-        """The same by the shared folder's clock, which other computers can compare."""
+        """When the images were seen by the shared folder's clock, which other computers can compare."""
         return self.origin[-1] if self.origin else ""
 
     @property
@@ -106,9 +115,19 @@ class Work:
         """What the edits were made on, as kept with them on this PC. Not what was loaded since."""
         return self.basis or self.loaded()
 
-    def loaded(self) -> dict:
+    def loaded(self, alias: bool = True) -> dict:
+        """The sources of this case: their revisions and a fingerprint of what they said.
+
+        Revisions count per accession, so only the content tells two sources apart. A shared folder
+        without an answer looks like an empty one here, nas_error is what keeps them apart.
+        """
+        borrowed = self.alias_base if alias else None
+        said = [asdict(item) if item else None for item in (
+            self.snapshot and self.snapshot.result, self.drafted, borrowed and borrowed.result)]
+        data = json.dumps([*said, repr(self.origin), self.imaged], sort_keys=True, ensure_ascii=False)
         return {"prior_base": self.snapshot.revision if self.snapshot else 0, "draft_base": self.draft_base,
-                "alias_base": self.alias_base.revision if self.alias_base else 0, "batch": self.batch}
+                "alias_base": borrowed.revision if borrowed else 0, "batch": self.batch,
+                "seen": hashlib.sha256(data.encode("utf-8")).hexdigest()}
 
     def summary(self) -> tuple[str, ...]:
         """Everything that would be published, in words, to compare two versions of one case."""
@@ -179,6 +198,17 @@ def load_work(target: Target, folder: Path | None = None) -> dict | None:
         return None
 
 
+def saved_day(case: sync.Case, folder: Path | None = None) -> str:
+    """The exam day of the edits kept on this PC for this accession, "" without any."""
+    path = _work_path(folder or local_dir(), case)
+    try:
+        if path.stat().st_size > LOCAL_LIMIT:
+            return ""
+        return sync.day(json.loads(path.read_text(encoding="utf-8"))["target"]["exam"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return ""
+
+
 def drop_work(case: sync.Case, folder: Path | None = None) -> None:
     _work_path(folder or local_dir(), case).unlink(missing_ok=True)
 
@@ -200,6 +230,7 @@ class AssistantSession:
         self.staging = False                    # one RIS temp-save is running
         self.ris_state: tuple[str, str] = ("", "")  # handoff_status (state, note) of the open case
         self.can_retry = False                  # known not executed: one manual retry is possible
+        self.days: dict[str, str] = {}          # exam day RIS gave for each accession so far
 
     # ---------------------------------------------------------------- follow RIS
 
@@ -222,21 +253,19 @@ class AssistantSession:
             return
         if self.work and self.work.dirty:
             self.pending = target
-            self.message = (f"RIS 已換到其他檢單。{self.work.target.pid} 的修改仍保留在原案，"
+            other_day = self.work.case.key == target.case.key
+            self.message = (f"{store.DAY_CLASH if other_day else 'RIS 已換到其他檢單。'}"
+                            f"{self.work.target.pid} 的修改仍保留在原案，"
                             "請先「儲存本機」或「放棄修改」，切換期間不能完成備稿。")
             return
         self.open(target)
 
     @staticmethod
     def _same_basis(work: Work, fresh: Work) -> bool:
-        """Whether the edits rest on exactly what is there now, whatever name it is found under."""
-        def borrowed(item):
-            return item.alias_base.result if item.alias_base else None
-
-        return (work.newer is None and fresh.newer is None
-                and (work.origin, work.imaged) == (fresh.origin, fresh.imaged)
-                and borrowed(work) == borrowed(fresh)
-                and {**work.bases(), "alias_base": 0} == {**fresh.loaded(), "alias_base": 0})
+        """Whether the edits rest on exactly what is there now. Every shortcut past the question
+        what changed goes through here: the basis kept with the edits counts, not what happens to
+        be loaded next to them."""
+        return work.newer is None and fresh.newer is None and work.bases() == fresh.loaded()
 
     def _look_again(self, why: str, target: Target | None = None) -> None:
         """Something the open case relies on changed: show the case as it is now.
@@ -253,7 +282,7 @@ class AssistantSession:
         fresh, _published, note = self._load(target)
         if fresh is None or fresh.nas_error:
             work.due = target, why
-            self.message = why + (note if fresh is None else fresh.nas_error) + "修改仍保留，按「完成備稿」時會再核對一次。"
+            self.message = why + (note if fresh is None else fresh.nas_error) + "修改仍保留。" + OWED
             return
         work.due = None
         if why in (PAIR_ADDED, PAIR_LOST) and self._same_basis(work, fresh):  # nothing depended on the pair
@@ -265,7 +294,7 @@ class AssistantSession:
 
     @staticmethod
     def _rebase(work: Work, fresh: Work) -> None:
-        for name in ("target", "snapshot", "draft_base", "alias_base", "origin", "imaged"):
+        for name in ("target", "snapshot", "draft_base", "drafted", "alias_base", "origin", "imaged"):
             setattr(work, name, getattr(fresh, name))
         work.nas_error, work.newer, work.newer_why, work.basis, work.due = "", None, "", None, None
 
@@ -304,20 +333,30 @@ class AssistantSession:
         work.dirty = True
         self.message = "已核對差異並保留目前的修改，可按完成備稿。"
 
+    def recheck(self) -> None:
+        """Make the comparison that is still owed. Its answer is new: nothing decided before counts."""
+        if self.staging:
+            raise ValueError(STAGING)
+        if self.work is None or not self.work.due:
+            raise ValueError(CHANGED)
+        self._look_again(self.work.due[1])
+        if self.work is not None and not self.work.due and self.work.newer is None:
+            self.message = SAME_NOW
+
     def _local(self, target: Target) -> tuple[review.Record | None, str, str, str]:
-        """(the one local PACS record of this order, its counted side, why it stops, a hint)."""
+        """(the one local PACS record of this order, its observed side, why it stops, a hint)."""
         records = self.records()
         record, reason = match(records, target)
         if record is None:
             hint = ("本機另有 PACS 單號的查詢結果，但 RIS 未提供對照，未採用，請人工核對。"
                     if not reason and unproven(records, target) else "")
             return None, "", reason, hint
-        return record, counted_side(record, review.image_conflicts(records)), "", ""
+        return record, observed_side(record, review.image_conflicts(records)), "", ""
 
     def _catch_up(self, work: Work) -> bool:
         """For a case opened without the shared folder: whether it holds just what the edits rest on."""
         fresh, _published, _note = self._load(work.target)
-        if fresh is None or fresh.nas_error or not self._same_basis(work, fresh) or work.bases() != fresh.loaded():
+        if fresh is None or fresh.nas_error or not self._same_basis(work, fresh):
             return False
         self._rebase(work, fresh)
         return True
@@ -332,6 +371,9 @@ class AssistantSession:
 
         None, with the reason as the note, when the case may not be opened at all.
         """
+        if self.days.get(target.case.key, target.exam) != target.exam or (
+                saved_day(target.case, self.local) not in ("", target.exam)):
+            return None, None, store.DAY_CLASH
         record, imaged, reason, hint = self._local(target)
         if reason:
             return None, None, reason
@@ -344,7 +386,9 @@ class AssistantSession:
         folder = self.shared()
         if folder:
             try:
-                if target.case.key in store.listing(folder).links:
+                known_files = store.listing(folder)
+                store.check_day(folder, target.case, target.alias, known=known_files)
+                if target.case.key in known_files.links:
                     return None, None, store.LINK_CLASH
                 snapshot = sync.read(folder, target.case)
                 known = snapshot if snapshot.result else None
@@ -352,6 +396,8 @@ class AssistantSession:
                 known, alias_base, note = self._published_result(folder, target, snapshot)
                 if draft is not None and snapshot.revision > draft.prior.revision:
                     note += "舊片資料另有新版，請核對並重新完成備稿。"
+            except store.DayClash as exc:
+                return None, None, str(exc)
             except (OSError, ValueError) as exc:
                 nas_error = "共用資料夾無法讀取，完成前請確認連線。" if isinstance(exc, OSError) else str(exc)
         else:
@@ -365,7 +411,7 @@ class AssistantSession:
             blank = review.Record(target.pid, target.acc, target.exam, "none")
             work = Work(target, blank, True, snapshot=snapshot, source="manual")
         if draft is not None:
-            work.reference = draft.draft.reference
+            work.reference = work.drafted = draft.draft.reference
             work.draft_base = draft.draft.revision
         work.nas_error, work.alias_base = nas_error, alias_base
         if alias_base is not None and known is snapshot and alias_base.result != known.result:
@@ -373,7 +419,7 @@ class AssistantSession:
             other = replace(alias_base, case=target.case)
             source = record or review.Record(target.pid, target.acc, target.exam, "first")
             work.newer, work.newer_why = replace(work, record=source.for_review(other), apart=True), APART
-            work.basis = {**work.loaded(), "alias_base": 0}
+            work.basis = work.loaded(alias=False)
             note += APART + CHOOSE
         return work, draft, hint + note
 
@@ -385,6 +431,7 @@ class AssistantSession:
         if work is None:
             self.message = note
             return
+        self.days[target.case.key] = target.exam
         saved = load_work(target, self.local)
         if saved:
             work = self.work = replace(fresh, record=saved["record"], unqueried=saved["unqueried"],
@@ -510,6 +557,8 @@ class AssistantSession:
             return "目前沒有個案。"
         if not self.shared():
             return "未設定共用資料夾。"
+        if self.work.due:
+            return ""  # completing compares first, whatever was still to be decided before
         if self.work.newer is not None:
             return CHOOSE
         try:
@@ -525,13 +574,17 @@ class AssistantSession:
         work, folder = self.work, self.shared()
         if work.due:  # something changed while the shared folder could not be read
             self._look_again(work.due[1])
-            if work.due or work.newer:
+            if self.work is not work or work.due or work.newer:
                 raise sync.Conflict(self.message)
+            reason = self.blocked()
+            if reason:
+                raise ValueError(reason)
         if self._origin_changed():
             self._look_again(RELOADED)
             raise sync.Conflict(RELOADED)
-        if work.nas_error and not self._catch_up(work):  # nobody has seen what the shared folder holds
-            self._look_again("開啟這筆時未能讀取共用資料，請重新核對。")
+        if (work.nas_error or work.basis is not None) and not self._catch_up(work):
+            # The last gate before publishing: nobody has compared the edits with what is there now.
+            self._look_again("修改尚未與目前的共用資料核對。")
             raise sync.Conflict(self.message)
         prepared = pipeline.prepare(work.target, work.result(), work.reference, work.source)
         base = work.snapshot if work.snapshot is not None else sync.Snapshot(work.case)
@@ -546,6 +599,8 @@ class AssistantSession:
             raise
         self.published = published
         work.snapshot, work.draft_base = published.prior, published.draft.revision
+        work.drafted = published.draft.reference
+        self._handed_over(folder, work)
         work.dirty = work.stored = False
         drop_work(work.case, self.local)
         self._mark_local_published(work)
@@ -561,7 +616,9 @@ class AssistantSession:
         elif saved:
             note = (f"RIS 已暫存第 {saved[-1].draft_revision} 版，本次為第 {published.draft.revision} 版："
                     "只更新共用資料並標示差異，不自動再寫 RIS，請人工處理。")
-        if work.imaged and work.imaged != imaged_side(published.prior):
+        if work.imaged == "?":
+            note = "本次影像側別無法判定，醫師端不會預填側別。" + note
+        elif work.imaged and work.imaged != imaged_side(published.prior):
             note = "本次影像側別與備稿不符，請核對全乳切除欄；醫師端不會預填側別。" + note
         elif work.origin is not None and not self._side_stored(folder, published):
             note = "共用資料夾未採用本機的影像側別（寫入失敗，或另有較新的批次），醫師端可能不預填側別。" + note
@@ -569,12 +626,26 @@ class AssistantSession:
         self.refresh_ris_state()
         return published
 
+    @staticmethod
+    def _handed_over(folder: Path, work: Work) -> None:
+        """What waited under the PACS accession is part of this draft now, so it is no source any more.
+
+        When something else waits there meanwhile, the old one stays named and completing again stops.
+        """
+        if work.alias_base is None:
+            return
+        try:
+            if work.target.alias and store.waiting(folder, work.target.alias, work.case) is None:
+                work.alias_base = None
+        except (OSError, ValueError):
+            pass
+
     def _side_stored(self, folder: Path, published: store.Published) -> bool:
         try:
-            side = store.read_side(folder, published.case, published.prior.revision, published.draft.revision)
-        except OSError:
+            images = store.side_evidence(folder, published.case, published.prior.revision, published.draft.revision)
+        except (OSError, ValueError):
             return False
-        return side is not None and side.side == self.work.imaged
+        return images.bound and images.side == self.work.imaged
 
     def _mark_local_published(self, work: Work) -> None:
         """Only the very record that was checked, never a newer batch nobody has looked at."""
@@ -645,7 +716,7 @@ class AssistantSession:
         if expected is not None and expected != self.token():
             return pipeline.Outcome("refused", CHANGED)
         if self.work is not None and (self.work.newer is not None or self.work.due):
-            return pipeline.Outcome("refused", CHOOSE)
+            return pipeline.Outcome("refused", OWED if self.work.due else CHOOSE)
         if self.published is None or self.work is None or self.work.dirty or self.pending:
             return pipeline.Outcome("refused", "請先完成備稿，且沒有未完成的修改或切換。")
         if not self.matches_published():

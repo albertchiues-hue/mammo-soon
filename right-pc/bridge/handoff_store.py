@@ -17,10 +17,11 @@ strict schema 1-4 encoding). Next to them this module keeps:
 * ms-moved-<key>-<rev>.json   that very prior revision under the PACS accession was looked at and the
                               RIS order was published from there on. Without it the revision still
                               waits for somebody, linked or not.
-* ms-side-<key>-<rev>.json    which breasts PACS holds images of for exactly this examination
-                              (B, R, L, or "" when that is unclear), written after the prior
-                              or draft revision it names and valid for that one only. Apart
-                              from the mastectomy history in the draft, which is not the same.
+* ms-side-<key>-<rev>.json    which breasts PACS holds images of for exactly this examination:
+                              everything that was seen and is not provably outdated, each with
+                              when it was seen. Written after the prior or draft revision it
+                              names. Apart from the mastectomy history in the draft, which is
+                              not the same.
 * ms-text-<key>-<rev>.json    fingerprint of the text an automatic temp-save was about to
                               write, next to its "staging" receipt.
 * ms-list-<day>-<rev>.json    the day's worklist index: batch, exam day, order
@@ -41,6 +42,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -111,6 +113,16 @@ class Conflict(sync.Conflict):
     """Someone published a newer version first. Reload and check again."""
 
 
+DAY_CLASH = "資料異常：同一張檢單號出現不同的檢查日期，已停止。請人工核對 RIS 與名單的檢查日，勿繼續使用這筆資料。"
+
+
+class DayClash(ValueError):
+    """One accession with two exam days. That cannot happen, so something is wrong with the data."""
+
+    def __init__(self):
+        super().__init__(DAY_CLASH)
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -137,16 +149,63 @@ def shared_now(folder: Path) -> float:
         Path(name).unlink(missing_ok=True)
 
 
-def batch_stamp(folder: Path) -> str:
-    """The time on the shared folder's own clock (UTC), to order PACS batches of several computers.
-
-    "" without an answer. Evidence with no stamp is neither older nor newer than any other.
-    """
+def _stamp(seconds: float) -> str:
     try:
-        now = datetime.fromtimestamp(shared_now(folder), timezone.utc)
+        moment = datetime.fromtimestamp(seconds, timezone.utc)
     except (OSError, ValueError, OverflowError):
         return ""
-    return now.replace(tzinfo=None).isoformat(timespec="microseconds")
+    return moment.replace(tzinfo=None).isoformat(timespec="microseconds")
+
+
+def batch_stamp(folder: Path) -> str:
+    """The time on the shared folder's own clock (UTC), "" without an answer."""
+    try:
+        return _stamp(shared_now(folder))
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+@dataclass(frozen=True)
+class Clock:
+    """The shared folder's clock, read once between two moments of this PC's monotonic clock."""
+    before: float
+    shared: float
+    after: float
+
+
+# File systems round a file's time (up to 2 s), and a line of PacsBatch.exe may be read a moment
+# after it was printed. Two readings that differ by more than CLOCK_DRIFT say nothing for certain.
+CLOCK_SLACK = 5.0
+CLOCK_DRIFT = 60.0
+
+
+def read_clock(folder: Path | None) -> Clock | None:
+    if not folder:
+        return None
+    before = time.monotonic()
+    try:
+        shared = shared_now(folder)
+    except (OSError, ValueError, OverflowError):
+        return None
+    return Clock(before, shared, time.monotonic())
+
+
+def seen_between(began: float | None, ended: float | None, first: Clock | None, last: Clock | None) -> str:
+    """When something was seen, as "<start>/<end>" on the shared folder's clock.
+
+    `began` and `ended` are this PC's monotonic clock around it, `first` and `last` the shared clock
+    read before and after. The interval may be wider than the truth, never narrower. Without all of
+    that only the end is known ("/<end>"), or nothing ("").
+    """
+    if last is None:
+        return ""
+    if began is None or ended is None or first is None or ended < began:
+        return "/" + _stamp(last.shared + CLOCK_SLACK) if _stamp(last.shared + CLOCK_SLACK) else ""
+    lows, highs = ([c.shared - c.after for c in (first, last)], [c.shared - c.before for c in (first, last)])
+    if max(highs) - min(lows) > CLOCK_DRIFT:  # the clock was set meanwhile
+        return ""
+    start, end = _stamp(began + min(lows) - CLOCK_SLACK), _stamp(ended + max(highs) + CLOCK_SLACK)
+    return f"{start}/{end}" if start and end else ""
 
 
 def new_op() -> str:
@@ -650,11 +709,68 @@ def waiting(folder: Path, alias: sync.Case, case: sync.Case, known: Listing | No
 # ------------------------------------------------------------------ imaged side
 
 
-IMAGED = ("B", "R", "L", "")
-BATCH = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?")
-# 1 did not say which published version it belonged to, 2 had the time of each computer's own
-# clock, which cannot be compared. Neither proves anything.
-SIDE_SCHEMA = 3
+# What one PACS query showed: both breasts, one of them, images that cannot be assigned ("?"), or
+# no image data at all ("", which says nothing about the breasts).
+IMAGED = ("B", "R", "L", "?", "")
+_MOMENT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?"
+# When it was seen on the shared folder's clock: at one moment, between two, or only not after one.
+BATCH = re.compile(rf"{_MOMENT}|(?:{_MOMENT})?/{_MOMENT}")
+# 1 did not say which published version it belonged to, 2 had the time of each computer's own clock,
+# 3 the end of the whole batch, and it kept only the winner. None of them proves a side any more.
+SIDE_SCHEMA = 4
+Seen = tuple[str, str]  # (side, when)
+
+
+def _span(stamp: str) -> tuple[str, str]:
+    """(not before, not after), "" for a limit nobody knows."""
+    start, slash, end = stamp.partition("/")
+    return (start, end) if slash else (stamp, stamp)
+
+
+def _obsolete(old: Seen, by: Seen) -> bool:
+    """Whether `old` adds nothing next to `by`: `by` was certainly seen later, or says the same and
+    outlives it in every comparison that is still to come."""
+    (old_start, old_end), (start, end) = _span(old[1]), _span(by[1])
+    if start and old_end and start > old_end:
+        return True
+    return ((old_start, old_end) != (start, end) and old[0] == by[0] and start >= old_start
+            and (not end or (bool(old_end) and end >= old_end)))
+
+
+def settle_seen(seen) -> tuple[Seen, ...]:
+    """Everything seen of one examination, without what a certainly later query replaced.
+
+    The result depends only on what was seen, never on the order or the number of the merges.
+    A query without image data next to one that had some does not mean "no images": it is unclear.
+    """
+    seen = set(seen)
+    if any(side for side, _when in seen):
+        seen = {(side or "?", when) for side, when in seen}
+    return tuple(sorted(one for one in seen if not any(_obsolete(one, by) for by in seen)))
+
+
+NO_EVIDENCE, PROVEN, UNCLEAR, CONTRADICTED = "none", "proven", "unclear", "contradicted"
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """All that is known about the images of one examination, for one published version of it."""
+    seen: tuple[Seen, ...] = ()
+    bound: bool = True  # False: this very version was published without storing its evidence
+
+    @property
+    def state(self) -> str:
+        sides = {side for side, _when in self.seen}
+        if not sides - {""}:
+            return NO_EVIDENCE
+        if len(sides - {"", "?"}) > 1:
+            return CONTRADICTED
+        return PROVEN if self.bound and len(sides) == 1 and "?" not in sides else UNCLEAR
+
+    @property
+    def side(self) -> str:
+        """B, R or L when proven, else ""."""
+        return self.seen[0][0] if self.state == PROVEN else ""
 
 
 @dataclass(frozen=True)
@@ -662,21 +778,47 @@ class Side:
     """What PACS showed for exactly this examination when one prior or draft revision was published."""
     case: sync.Case
     revision: int
-    side: str        # B, R, L or "" when unclear
     prior: int       # the prior_sync revision it was published with
     draft: int       # the draft revision it was published with, 0 for a prior without a draft
-    batch: str = ""  # when the PACS batch ran that counted the images, see batch_stamp
+    seen: tuple[Seen, ...]
 
     def __post_init__(self):
-        if (self.side not in IMAGED or any(type(n) is not int for n in (self.revision, self.prior, self.draft))
-                or self.revision < 1 or self.prior < 1 or self.draft < 0 or not isinstance(self.batch, str)
-                or (self.batch and not BATCH.fullmatch(self.batch))):
+        if (any(type(n) is not int for n in (self.revision, self.prior, self.draft))
+                or self.revision < 1 or self.prior < 1 or self.draft < 0 or not self.seen
+                or any(side not in IMAGED or not BATCH.fullmatch(when) or not _ordered(when)
+                       for side, when in self.seen)
+                or settle_seen(self.seen) != self.seen):
             raise ValueError("攝影側別無效。")
+
+    @property
+    def side(self) -> str:
+        return Evidence(self.seen).side
+
+    @property
+    def batch(self) -> str:
+        """The latest moment any of it can be from."""
+        return self.seen[0][1] if len(self.seen) == 1 else max(_span(when)[1] for _side, when in self.seen)
+
+
+def _ordered(when: str) -> bool:
+    start, end = _span(when)
+    return start <= end
 
 
 def _side_doc(side: Side) -> bytes:
     return json.dumps({"schema": SIDE_SCHEMA, "kind": "side", **asdict(side)},
                       sort_keys=True, separators=(",", ":")).encode()
+
+
+def _stored_side(folder: Path, case: sync.Case, revision: int) -> Side | None:
+    """None for a record that is damaged or from another build. No answer raises OSError."""
+    try:
+        data = _read_file(_path(folder, "side", case.key, revision), LIMIT)
+        doc = json.loads(data)
+        found = Side(case, revision, doc["prior"], doc["draft"], tuple((side, when) for side, when in doc["seen"]))
+        return found if _side_doc(found) == data else None
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return None
 
 
 def read_side(folder: Path, case: sync.Case, prior: int, draft: int = 0, known: Listing | None = None) -> Side | None:
@@ -686,17 +828,38 @@ def read_side(folder: Path, case: sync.Case, prior: int, draft: int = 0, known: 
     folder that does not answer raises: no answer is not "nothing there".
     """
     for revision in range((known or listing(folder)).sides.get(case.key, 0), 0, -1):
-        try:
-            data = _read_file(_path(folder, "side", case.key, revision), LIMIT)
-            doc = json.loads(data)
-            found = Side(case, revision, doc["side"], doc["prior"], doc["draft"], doc["batch"])
-            if _side_doc(found) != data:
-                return None
-        except (ValueError, TypeError, KeyError, RecursionError):
-            return None
-        if (found.prior, found.draft) == (prior, draft):
+        found = _stored_side(folder, case, revision)
+        if found is None or (found.prior, found.draft) == (prior, draft):
             return found
     return None
+
+
+def side_evidence(folder: Path, case: sync.Case, prior: int, draft: int = 0, known: Listing | None = None,
+                  alias: sync.Case | None = None) -> Evidence:
+    """Everything the folder says about the images of this examination, for this published version.
+
+    Whichever version it was stored with, it is the same examination. A record nobody can read is
+    something unclear, seen before the folder stored it. `alias` is the order's proven PACS form.
+    """
+    known = known or listing(folder)
+    seen: set[Seen] = set()
+    bound = complete = False
+    for revision in range(known.sides.get(case.key, 0), 0, -1):
+        found = _stored_side(folder, case, revision)
+        if found is None:
+            when = _stamp(_path(folder, "side", case.key, revision).stat().st_mtime + CLOCK_SLACK)
+            seen.add(("?", "/" + when))
+            continue
+        if not complete:  # it already holds what the records before it said, see record_side
+            seen.update(found.seen)
+            complete = True
+        if (found.prior, found.draft) == (prior, draft):
+            bound = True
+            break
+    if alias is not None and alias.key != case.key and alias.key in known.sides and (
+            alias.key not in known.links or resolve(folder, alias, known) == case):
+        seen.update(side_evidence(folder, alias, 0, 0, known).seen)
+    return Evidence(settle_seen(seen), bound)
 
 
 def bound_draft(folder: Path, case: sync.Case, prior: int, known: Listing | None = None) -> int:
@@ -717,34 +880,36 @@ def version_in_use(folder: Path, case: sync.Case, prior: int, known: Listing | N
         return case, prior, 0  # a damaged draft is reported where it is read
 
 
-def merge_sides(one: tuple[str, str], two: tuple[str, str]) -> tuple[str, str]:
-    """(side, batch) that counts when both were seen for one examination, in whatever order.
-
-    The newer batch wins. Where the order of two that disagree is unknown, or they are one and the
-    same batch, neither side is proven until a later batch says more.
-    """
-    if one[1] and two[1] and one[1] != two[1]:
-        return max(one, two, key=lambda item: item[1])
-    return one[0] if one[0] == two[0] else "", max(one[1], two[1])
-
-
 def record_side(folder: Path, case: sync.Case, side: str, *, prior: int, draft: int = 0, batch: str = "",
                 attempts: int = 10) -> Side:
     """Store what the images show, for a revision that is already published. Raises when it cannot.
 
-    Never before publishing: a publication that is refused may not change what the physician gets.
-    Each attempt weighs `side` against what counts at that moment, and only one computer can write
-    the next revision. So an older batch that comes in last never takes the place of a newer one.
+    `batch` says when it was seen, see BATCH. Without that it was certainly seen before now.
     """
+    return _record_seen(folder, case, {(side, batch)}, prior, draft, attempts)
+
+
+def _record_seen(folder: Path, case: sync.Case, seen, prior: int, draft: int, attempts: int = 10) -> Side:
+    """Never before publishing: a publication that is refused may not change what the physician gets.
+
+    Each attempt adds to everything that is stored at that moment, and only one computer can write
+    the next revision. So nothing gets lost, and nothing depends on who comes in last.
+    """
+    if any(not when for _side, when in seen):
+        now = "/" + _stamp(shared_now(folder) + CLOCK_SLACK)
+        seen = {(side, when or now) for side, when in seen}
     for _ in range(attempts):
         known = listing(folder)
         old = read_side(folder, case, prior, draft, known)
-        now = (side, batch) if old is None else merge_sides((old.side, old.batch), (side, batch))
-        if old is not None and (old.side, old.batch) == now:
+        now = settle_seen({*seen, *side_evidence(folder, case, prior, draft, known).seen})
+        if old is not None and old.seen == now:
             return old
-        new = Side(case, known.sides.get(case.key, 0) + 1, now[0], prior, draft, now[1])
+        new = Side(case, known.sides.get(case.key, 0) + 1, prior, draft, now)
+        data = _side_doc(new)
+        if len(data) > LIMIT:
+            raise ValueError("影像側別紀錄超過上限。")
         try:
-            sync._publish(_path(folder, "side", case.key, new.revision), _side_doc(new))
+            sync._publish(_path(folder, "side", case.key, new.revision), data)
             return new
         except FileExistsError:
             continue
@@ -762,16 +927,16 @@ def publish_side(folder: Path, case: sync.Case, side: str | None, batch: str, *,
     """
     try:
         for _ in range(10):
-            found = [read_side(folder, *version) for version in replaced if version[1]]
-            seen = [(old.side, old.batch) for old in found if old is not None]
-            if side is not None:
-                seen.append((side, batch))
+            seen = set() if side is None else {(side, batch)}
+            for old_case, old_prior, old_draft in replaced:
+                if old_prior:
+                    old = side_evidence(folder, old_case, old_prior, old_draft)
+                    seen.update(old.seen)
+                    if old.seen and not old.bound:  # what that version was published with is lost
+                        seen.add(("?", ""))
             if not seen:
                 return True
-            now = seen[0]
-            for other in seen[1:]:
-                now = merge_sides(now, other)
-            record_side(folder, case, now[0], prior=prior, draft=draft, batch=now[1])
+            _record_seen(folder, case, seen, prior, draft)
             known = listing(folder)
             home = resolve(folder, case, known)
             newest = version_in_use(folder, home, known.priors.get(home.key, 0), known)
@@ -782,6 +947,55 @@ def publish_side(folder: Path, case: sync.Case, side: str | None, batch: str, *,
     except (OSError, ValueError):
         logging.getLogger(__name__).warning("imaged side (ms-side) not stored", exc_info=True)
     return False
+
+
+# ------------------------------------------------------------------ one accession, one exam day
+
+LISTS_CHECKED = 14  # newest day lists that are looked at for another exam day
+
+
+def listed_days(folder: Path, known: Listing | None = None) -> dict[str, set[str]]:
+    """{case key: exam days} of the newest day lists. A damaged list says nothing here."""
+    known = known or listing(folder)
+    days: dict[str, set[str]] = {}
+    for day in sorted(known.lists, reverse=True)[:LISTS_CHECKED]:
+        try:
+            work = read_list(folder, f"{day[:4]}-{day[4:6]}-{day[6:]}", known)
+        except ValueError:
+            continue
+        for entry in work.entries if work else ():
+            days.setdefault(entry.key, set()).add(entry.exam)
+    return days
+
+
+def _days_of(folder: Path, key: str, known: Listing) -> set[str]:
+    """The exam days in the newest shared records of this case key, whatever day was expected."""
+    paths = [_path(folder, kind, key, known.revision(kind, key)) for kind in KIND_TYPES if known.revision(kind, key)]
+    if known.priors.get(key):
+        paths.append(sync._path(folder, key, known.priors[key]))
+    if key in known.links:
+        paths.append(folder / f"ms-link-{key}.json")
+    days = set()
+    for path in paths:
+        try:
+            days.add(sync.day(json.loads(_read_file(path, max(LIMIT, sync.LIMIT)))["case"]["exam"]))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            pass  # damaged: reported where that record is read
+    return days
+
+
+def check_day(folder: Path, *cases: sync.Case | None, known: Listing | None = None,
+              listed: dict[str, set[str]] | None = None) -> None:
+    """Raise DayClash when the folder knows one of these accessions with another exam day.
+
+    The one check for every path that opens, publishes, shows, claims or writes a case. `listed` is
+    listed_days(), read here when it is not given.
+    """
+    known = known or listing(folder)
+    listed = listed_days(folder, known) if listed is None else listed
+    for case in cases:
+        if case is not None and (_days_of(folder, case.key, known) | listed.get(case.key, set())) - {case.exam}:
+            raise DayClash
 
 
 # ------------------------------------------------------------------ worklist index
@@ -879,26 +1093,41 @@ def publish_day_list(folder: Path | None, rows, day: str) -> str:
 
     Returns "" on success, or when no shared folder is configured. On failure
     the error is logged and a Traditional Chinese warning for the assistant is
-    returned instead of being swallowed, so the window can show it.
+    returned instead of being swallowed, so the window can show it. An order that
+    is known with another exam day is left out and reported; what is stored stays.
     """
     if not folder:
         return ""
+    clashes = 0
     try:
+        folder = Path(folder)
         cases = [sync.Case.identify(r.pid, r.acc, r.exam) for r in rows]
-        publish_list(Path(folder), day, cases)
+        known = listing(folder)
+        listed = listed_days(folder, known)
+        for case in cases:
+            listed.setdefault(case.key, set()).add(case.exam)
+        sound = []
+        for case in cases:
+            try:
+                check_day(folder, case, known=known, listed=listed)
+                sound.append(case)
+            except DayClash:
+                clashes += 1
+        publish_list(folder, day, sound)
     except Exception as exc:  # never let the index break the PACS review result
         logging.getLogger(__name__).warning(
             "daily list index (ms-list) publish failed: %s", exc, exc_info=True)
         detail = str(exc).strip()
         return LIST_PUBLISH_FAILED + (f"\n原因：{detail}" if detail else "")
-    return ""
+    return f"當日名單有 {clashes} 筆未加入。" + DAY_CLASH if clashes else ""
 
 
 def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int = 3) -> WorkList:
     """Publish the day's index after the assistant confirmed the checked orders.
 
     A peer's concurrent publish is merged, never overwritten. Returns the
-    current index even when nothing new had to be added.
+    current index even when nothing new had to be added. The caller has already
+    left out every order whose exam day is in doubt, see publish_day_list().
     """
     for _ in range(attempts):
         base = read_list(folder, day)

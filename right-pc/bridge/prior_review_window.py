@@ -359,8 +359,9 @@ class ReviewWindow:
         self.show(None)   # nothing to edit (or publish) while the list is rewritten
 
         def go():
+            clock = handoff_store.read_clock(self.folder)  # and again when it is done: when was what seen
             run = batch.execute(proc, people, progress.put)
-            counts = review.save_batch(rows, people, run.outcomes, batch.why, shared=self.folder)
+            counts = review.save_batch(rows, people, run.outcomes, batch.why, shared=self.folder, clock=clock)
             # The day's index is still published right after the batch query;
             # a failure is reported to the assistant instead of ignored.
             list_warning = handoff_store.publish_day_list(
@@ -397,6 +398,8 @@ class ReviewWindow:
         problems = [f"　查詢失敗 {n} 位：{label}" for label, n in batch.reasons(run.outcomes).items()]
         if counts["errors"]:
             problems.append(f"{counts['errors']} 筆無法儲存，請核對。")
+        if counts.get("clashes"):
+            problems.append(f"{counts['clashes']} 筆未儲存。{handoff_store.DAY_CLASH}")
         if run.stop:
             problems.append(f"批次提前停止：{run.stop}")
         self.import_btn.configure(state="normal")

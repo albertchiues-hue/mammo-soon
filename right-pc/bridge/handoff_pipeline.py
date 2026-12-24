@@ -76,14 +76,18 @@ def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draf
     """Step 3: prior version first, then the draft that makes it ready, then its image evidence.
 
     `alias_base` is the result under the PACS accession that the assistant started from, if any.
-    `imaged` is the side counted in this examination's images by the PACS query of `batch` (see
-    store.batch_stamp), None without a PACS query here.
+    `imaged` is what the PACS query of `batch` (when, see store.BATCH) showed of this examination's
+    images, see prior_review.observed_side. None without a PACS query here.
     """
     alias = prepared.target.alias
     known = store.listing(folder)
+    store.check_day(folder, prepared.case, alias, known=known)
     store.refuse_alias(prepared.case, known)
     if alias_base is not None and not alias_base.revision:
         alias_base = None
+    if alias_base is not None and (alias is None or alias_base.case != alias):
+        # The content started from a result that RIS no longer says belongs to this order.
+        raise sync.Conflict(ALIAS_CHANGED)
     replaced = tuple(store.version_in_use(folder, base.case, base.revision, known)
                      for base in (prior_base, alias_base) if base is not None)
     if alias is not None:
@@ -184,6 +188,10 @@ def _write_check(folder: Path, published: store.Published, *, retry: bool = Fals
     case, revision = published.case, published.draft.revision
     known = store.listing(folder)
     base = known.revision("ris", case.key)
+    try:
+        store.check_day(folder, case, known=known)
+    except store.DayClash as exc:
+        return str(exc), base
     if known.revision("draft", case.key) != revision:
         return "備稿版本已更動，不自動寫入 RIS，請重新核對。", base
     if store.read_draft(folder, case, revision, known) != published:  # damaged files raise
@@ -212,13 +220,10 @@ def blocked(folder: Path, published: store.Published, *, retry: bool = False) ->
     return _write_check(folder, published, retry=retry)[0]
 
 
-def _shared_side(folder: Path, published: store.Published) -> store.Side | None:
-    """The shared image evidence of exactly this version. None only when the case never had any."""
-    known = store.listing(folder)
-    proof = store.read_side(folder, published.case, published.prior.revision, published.draft.revision, known)
-    if proof is None and published.case.key in known.sides:
-        raise ValueError("共用資料夾的影像側別紀錄不屬於這一版或無法讀取。")
-    return proof
+def _shared_side(folder: Path, published: store.Published, target: Target) -> store.Evidence:
+    """Everything the shared folder says about this examination's images, for this very version."""
+    return store.side_evidence(folder, published.case, published.prior.revision, published.draft.revision,
+                               alias=target.alias)
 
 
 def verify_and_stage(folder: Path, published: store.Published, target: Target, port: RisPort | None,
@@ -239,9 +244,9 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         return Outcome(MANUAL, MANUAL_MESSAGE)
     try:
         comparison, side = stage_comparison(published.result), stage_side(published.prior, imaged)
-        proof = _shared_side(folder, published)
-        if proof is not None and proof.side != side:  # a newer batch on another computer
-            raise ValueError("共用資料夾的影像側別與本機不符。")
+        proof = _shared_side(folder, published, target)
+        if proof.state != store.NO_EVIDENCE and proof.side != side:  # another computer saw something else
+            raise ValueError("共用資料夾的影像側別與本機不符，或無法判定。")
     except OSError:
         return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
     except ValueError as exc:
@@ -280,7 +285,7 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         store.record_text(folder, intent, report)
         # Last look: the physician or another draft may have come in meanwhile.
         reason = _write_check(folder, published, retry=retry, own_op=op)[0]
-        if not reason and _shared_side(folder, published) != proof:
+        if not reason and _shared_side(folder, published, target) != proof:
             reason = "共用資料夾的影像側別剛有更新，請重新核對。"
         if not reason and _unseen_result(folder, published, reading.target) is not None:
             reason = "PACS 單號另有一份不同的舊片資料，請重新核對。"

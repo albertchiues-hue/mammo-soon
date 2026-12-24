@@ -279,7 +279,16 @@ class AssistantHandoffWindow(QDialog):
 
     def _keep_edits(self) -> None:
         """Newer data came in next to edits: name the differences and ask before the edits win."""
-        if not self._sync_reference_from_ui() or self.session.work is None or self.session.work.newer is None:
+        if not self._sync_reference_from_ui() or self.session.work is None:
+            return
+        if self.session.work.due:  # compare first; what was shown before is no longer the question
+            try:
+                self.session.recheck()
+            except ValueError as exc:
+                self.session.message = str(exc)
+            self.refresh_view()
+            return
+        if self.session.work.newer is None:
             return
         about = self.session.work.newer
         if self._confirm("保留我的修改", f"{self.session.work.newer_why}\n以下差異將以目前修改為準"
@@ -423,7 +432,9 @@ class AssistantHandoffWindow(QDialog):
         for btn in (self.btn_add_prior, self.btn_remove_prior, self.btn_first, self.btn_none,
                     self.btn_save_local, self.btn_discard):
             btn.setEnabled(has_work)
-        self.btn_keep.setVisible(work is not None and work.newer is not None)
+        owed = work is not None and work.due is not None
+        self.btn_keep.setVisible(owed or (work is not None and work.newer is not None))
+        self.btn_keep.setText("重新核對" if owed else "保留我的修改")
         self.btn_keep.setEnabled(has_work and not self.session.pending)
         self.btn_complete.setEnabled(not self.session.blocked())
         has_pub = self.session.published is not None

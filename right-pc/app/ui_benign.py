@@ -230,9 +230,10 @@ class ScreeningDialog(BenignDialog):
         self._mark_reading(result, result.token if action == "apply" else self.applied_prior)
         # The side is looked at for every reply, see prior_comparison.settle_side.
         declined = action == "ask" and not self._confirm_apply_prior(result)
+        doubt = prior_comparison.unsupported(self.applied_prior, result)
         side_note = self._settle_side(result, declined)
         self.prior_status.setText("　".join(filter(None, [
-            "保留現有內容，請確認比較段" if declined else result.message, side_note, ref_line])))
+            "保留現有內容，請確認比較段" if declined else result.message, doubt, side_note, ref_line])))
         if action == "skip" or declined:
             return
         self.mastectomy = result.mastectomy

@@ -154,10 +154,12 @@ def classify(*, has_prior: bool, draft: int, receipts: list[store.Receipt],
 
 
 def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,
-               known: store.Listing | None = None, auto_stage: bool = False) -> CaseState:
+               known: store.Listing | None = None, auto_stage: bool = False,
+               listed: dict[str, set[str]] | None = None) -> CaseState:
     known = known or store.listing(folder)
     seq, batch = (entry.seq, entry.batch) if entry else (0, 0)
     try:
+        store.check_day(folder, case, known=known, listed=listed)
         draft = known.revision("draft", case.key)
         corrected = False
         if draft:  # verify, never trust a name alone
@@ -168,6 +170,8 @@ def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,
             receipts=store.receipts(folder, case, known), progress=progress, auto_stage=auto_stage)
         if corrected:
             note = "；".join(filter(None, ["舊片資料另有新版，請核對並重新完成備稿", note]))
+    except store.DayClash as exc:
+        return CaseState(case.key, case.exam, seq, batch, CHECK, 0, str(exc))
     except (OSError, ValueError):
         return CaseState(case.key, case.exam, seq, batch, CHECK, 0, "協作檔無法讀取，請核對")
     return CaseState(case.key, case.exam, seq, batch, state, draft, note, terminal)
@@ -205,6 +209,7 @@ def board(folder: Path, day: str, auto_stage: bool = False) -> Board:
     if work is None:
         return Board(sync.day(day), False, ())
     cases: dict[str, CaseState] = {}
+    days = store.listed_days(folder, known)
     for entry in work.entries:
         listed = sync.Case(entry.key, entry.exam)
         try:
@@ -213,7 +218,7 @@ def board(folder: Path, day: str, auto_stage: bool = False) -> Board:
             cases[entry.key] = CaseState(entry.key, entry.exam, entry.seq, entry.batch, CHECK, 0, "檢單對照無法讀取，請核對")
             continue
         if case.key not in cases:  # both forms of one order may be listed
-            cases[case.key] = replace(case_state(folder, case, entry, known, auto_stage),
+            cases[case.key] = replace(case_state(folder, case, entry, known, auto_stage, days),
                                       list_key="" if case == listed else entry.key)
         if case != listed:
             try:

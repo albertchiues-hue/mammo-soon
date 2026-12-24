@@ -103,6 +103,9 @@ def same(target: Target, pid: str, acc: str, exam: str) -> bool:
 
 def match(records, target: Target):
     """(record, reason). Exactly one local record, or none; never a guess."""
+    from .handoff_store import DAY_CLASH
+    if any(r.pid == target.pid and target.names(r.acc) and r.exam != target.exam for r in records):
+        return None, DAY_CLASH
     hits = [r for r in records if same(target, r.pid, r.acc, r.exam)]
     if len(hits) > 1:
         return None, "本機有多筆相同檢查，無法唯一確認，已停止。"
