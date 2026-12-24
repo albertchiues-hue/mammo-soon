@@ -85,6 +85,7 @@ class Rig:
                 run, notify, read_clipboard=lambda: self.clip[0], read_sequence=lambda: self.clip[1]
             ),
             guard=self.guard,
+            spawn=lambda work: work(),
         )
 
     def settle(self, app) -> None:

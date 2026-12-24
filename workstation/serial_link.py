@@ -24,7 +24,8 @@ search requests right to left over the same cable at the same time:
                              "status": "cancelled|not_received|unknown|opening|finished|disabled|error"}
   Either way ask:           {"mammo_serial": 1, "type": "ask", "what": "<feature>", "n": <int>, ...}
   Either way answer:        {"mammo_serial": 1, "type": "answer", "what": "<feature>", "n": <of the ask>, ...}
-  Either way nack:          {"mammo_serial": 1, "type": "nack", "after": "<q of the last line that arrived whole>"}
+  Either way nack:          {"mammo_serial": 1, "type": "nack", "after": "<q of the last line that arrived whole>",
+                             "from": "<stream>"}
 
 "listening" is the workstation's offer to take searches. It is repeated as a heartbeat, so the
 right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
@@ -40,7 +41,8 @@ Either side may be an older version: unknown fields and frame types are ignored,
 
 Versions after the first 1.4.23 also say in ping and pong who is there:
 
-  ping and pong: "version", "proto" and "features", the names of what this side answers when asked, and "crc"
+  ping and pong: "version", "proto" and "features", the names of what this side answers when asked, and "crc".
+        "stream": new every time this side opens its port
   ping: "state": "off|ready|busy|paused", what automatic retrieval is doing. Only while the workstation program
         keeps the port open; "closing": true with the last one. "skew": its clock minus the right PC's, seconds
   pong: "sender", "upto" and "wanted": the running right-PC app, the number of the last search it has made, and
@@ -51,8 +53,11 @@ An "ask" goes only to a side that has named the feature, so an older one is neve
 answer is up to who asks. Asked by the right PC: "status", "screen", "stop". Asked by the workstation: "open",
 "result", "case", "draft", "window". See com_answers.py on either side.
 Once both sides have named "crc", each line ends with a "crc" of itself, and all but heartbeats have a "q", the
-place of the line in what this side sends. A damaged line is answered with "nack", and the lines after "after" are
-sent again as they were. Whoever gets one twice takes it once.
+place of the line in what this side sends: its stream and a number. A damaged line is answered with "nack", and the
+lines after "after" are sent again as they were. Whoever gets one twice takes it once.
+A side that has opened its port anew does not know what it took before. Lines are therefore repeated only to the
+stream they were sent to, and only while somebody waits for what becomes of them. A line that could not be written
+whole is never repeated: whoever sent it has been told that it was not sent.
 """
 
 from __future__ import annotations
@@ -463,14 +468,16 @@ class SerialChannel:
         self.port = port
         self.stats = stats if stats is not None else LinkStats()
         self._ser = ser
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.Lock()  # also for what is kept for repeating, and for whom
         self._waiters_lock = threading.Lock()
         self._waiters: list[_Waiter] = []
         self._closed = threading.Event()
         self.greeted = False  # the program we look for has been heard here
         # Set once the other side has said that it understands "crc", "q" and "nack"
         self.peer_checks = False
-        self._stream = secrets.token_hex(3)  # of this open port: the places start again with every one
+        self._peer_stream = ""  # who the kept lines were sent to; "": it does not say, so nothing is kept
+        self._peer: tuple[Peer, float] | None = None  # who has answered here, and until when that counts
+        self.stream = secrets.token_hex(3)  # of this open port: the places start again with every one
         self._places = itertools.count(1)
         self._sent_lines: deque[_SentLine] = deque(maxlen=_KEPT_LINES)
         # What has arrived of the other side's stream: all up to a place, and some after it. Reading thread only
@@ -483,22 +490,57 @@ class SerialChannel:
     def is_open(self) -> bool:
         return not self._closed.is_set()
 
-    def send(self, frame: dict[str, Any]) -> None:
+    @property
+    def peer(self) -> Peer | None:
+        """The program at the other end of this very port, as it has answered lately, or None."""
+        known = self._peer
+        return known[0] if known is not None and self.is_open and time.monotonic() < known[1] else None
+
+    def note_peer(self, peer: Peer) -> None:
+        """What the other side has just said about itself. One that has opened its port anew may have taken
+        the lines kept here before that, without knowing it any more: they are not for it."""
+        with self._write_lock:
+            if peer.stream != self._peer_stream:
+                self._sent_lines.clear()
+                self._peer_stream = peer.stream
+            self.peer_checks = FEATURE_CRC in peer.features
+        self._peer = peer, time.monotonic() + LISTENING_TTL_S
+
+    def send(self, frame: dict[str, Any]) -> int:
+        """Returns the place of the line for withdraw(). After an exception the line did not go out whole,
+        and it never will."""
         with self._write_lock:
             if self._closed.is_set():
                 raise OSError("Serial port is closed")
-            self._ser.write_line(self._line(frame))
+            if not self.peer_checks:
+                self._write(encode_frame(frame))
+                return 0
+            if frame.get("type") in _NOT_REPEATED:
+                self._write(add_check(encode_frame(frame)))
+                return 0
+            place = next(self._places)
+            text = add_check(encode_frame({**frame, "q": f"{self.stream}.{place}"}))
+            self._write(text)
+            if self._peer_stream:
+                self._sent_lines.append(_SentLine(place, text, time.monotonic()))
+            return place
 
-    def _line(self, frame: dict[str, Any]) -> str:
-        """Under the write lock."""
-        if not self.peer_checks:
-            return encode_frame(frame)
-        if frame.get("type") in _NOT_REPEATED:
-            return add_check(encode_frame(frame))
-        place = next(self._places)
-        text = add_check(encode_frame({**frame, "q": f"{self._stream}.{place}"}))
-        self._sent_lines.append(_SentLine(place, text, time.monotonic()))
-        return text
+    def _write(self, text: str) -> None:
+        """Under the write lock. After a failure nobody knows how much of the line is on its way, so nothing
+        may follow it here: the port has to be opened again, and the other side has to answer there."""
+        try:
+            self._ser.write_line(text)
+        except Exception:
+            self.close()
+            raise
+
+    def withdraw(self, place: int) -> None:
+        """Nobody waits any more for what becomes of this line, so it is not sent again."""
+        with self._write_lock:
+            for sent in self._sent_lines:
+                if sent.place == place:
+                    self._sent_lines.remove(sent)
+                    return
 
     # --- received lines; reading thread only ---
     def accept(self, line: str) -> dict[str, Any] | None:
@@ -514,7 +556,7 @@ class SerialChannel:
                     self._ask_again()
             return None
         if msg.get("type") == "nack":
-            self._send_again(str(msg.get("after") or ""))
+            self._send_again(str(msg.get("from") or ""), str(msg.get("after") or ""))
             return None
         if self._seen_before(str(msg.get("q") or "")):
             return None
@@ -526,7 +568,9 @@ class SerialChannel:
             return
         self._nacks.append(now)
         self.stats.count("nacks")
-        self.send({"mammo_serial": 1, "type": "nack", "after": f"{self._their_stream}.{self._whole_to}"})
+        self.send({
+            "mammo_serial": 1, "type": "nack", "after": f"{self._their_stream}.{self._whole_to}", "from": self.stream,
+        })
 
     def _seen_before(self, q: str) -> bool:
         stream, _, place_text = q.partition(".")
@@ -546,16 +590,20 @@ class SerialChannel:
             self._ahead.remove(self._whole_to)
         return False
 
-    def _send_again(self, after: str) -> None:
+    def _send_again(self, asker: str, after: str) -> None:
+        """`asker`: the stream of the side that asks. It may not have had a whole line of ours yet; then all
+        that is kept is for it."""
         stream, _, place_text = after.partition(".")
-        place = int(place_text) if stream == self._stream and place_text.isdecimal() else 0
+        place = int(place_text) if stream == self.stream and place_text.isdecimal() else 0
         oldest = time.monotonic() - _REPEAT_WITHIN_S
         with self._write_lock:
+            if not asker or asker != self._peer_stream:
+                return
             for sent in self._sent_lines:
                 if sent.place > place and sent.at >= oldest and sent.repeats < _REPEATS and self.is_open:
                     sent.repeats += 1
                     self.stats.count("resent")
-                    self._ser.write_line(sent.text)
+                    self._write(sent.text)
 
     # --- questions ---
     def ask(self, what: str, timeout_s: float, **fields: Any) -> dict[str, Any] | None:
@@ -591,13 +639,15 @@ class SerialChannel:
     ) -> dict[str, Any] | None:
         """Send `frame` and wait for the reply that `matches`; None on timeout or a lost port."""
         with self.replies(matches, once=True) as replies:
-            self.send(frame)
+            place = self.send(frame)
             try:
                 return replies.get(timeout=max(0.0, timeout_s))
             except queue.Empty:
                 if self.greeted:  # not while looking for the port
                     self.stats.count("timeouts")
                 return None
+            finally:
+                self.withdraw(place)
 
     @contextmanager
     def replies(
@@ -653,6 +703,7 @@ class Peer:
     version: str = ""  # "" for an older version, which does not tell and knows no questions
     features: frozenset[str] = frozenset()
     state: str = ""  # of automatic retrieval on the workstation; "" when it does not keep the port open
+    stream: str = ""  # of its open port; "" when it does not tell
 
     @classmethod
     def of(cls, msg: dict[str, Any]) -> Peer:
@@ -661,6 +712,7 @@ class Peer:
             str(msg.get("version") or "")[:20],
             frozenset(f for f in features if isinstance(f, str)) if isinstance(features, list) else frozenset(),
             str(msg.get("state") or "")[:20],
+            str(msg.get("stream") or "")[:20],
         )
 
     @property
@@ -668,8 +720,10 @@ class Peer:
         return not self.version
 
 
-def _about_us(answers: Mapping[str, Answerer]) -> dict[str, Any]:
-    return {"version": __version__, "proto": PROTO, "features": [FEATURE_CRC, *sorted(answers)]}
+def _about_us(answers: Mapping[str, Answerer], channel: SerialChannel) -> dict[str, Any]:
+    return {
+        "version": __version__, "proto": PROTO, "features": [FEATURE_CRC, *sorted(answers)], "stream": channel.stream,
+    }
 
 
 @dataclass(frozen=True)
@@ -755,8 +809,6 @@ class WorkstationComLink:
         self._kept: str | None = None  # the port setting to stay connected with, also when not listening
         self._keeper: _Keeper | None = None
         self._closed = False
-        self._peer: Peer | None = None
-        self._peer_until = 0.0
         self.stats = LinkStats()
         self._answers: dict[str, Answerer] = {}
         self.retrieval_state: Callable[[], str] = lambda: "off"  # told to the right PC while kept open
@@ -851,7 +903,7 @@ class WorkstationComLink:
         number, asked = next(_message_numbers), time.monotonic()
         ping = {
             "mammo_serial": 1, "type": "ping", "listening": offer, "session": self.session, "n": number,
-            **_about_us(self._answers),
+            **_about_us(self._answers, channel),
         }
         if self._keeper is not None:
             ping["state"] = self._state()
@@ -863,8 +915,7 @@ class WorkstationComLink:
         if reply is None:
             return False
         took = time.monotonic() - asked
-        self._peer, self._peer_until = Peer.of(reply), time.monotonic() + LISTENING_TTL_S
-        channel.peer_checks = FEATURE_CRC in self._peer.features
+        channel.note_peer(Peer.of(reply))
         if reply.get("n") == number:  # nobody knows how old the answer to another ping is
             self.stats.answered(took)
             self._note_pong(reply, took)
@@ -889,15 +940,15 @@ class WorkstationComLink:
     # --- questions to the right PC ---
     @property
     def peer(self) -> Peer | None:
-        """The right PC as it has answered lately on the open port, or None."""
+        """The right PC as it has answered lately on the port that is open now, or None. What was heard on
+        another port, or before this one was opened again, does not count: something else may be there."""
         channel = self._channel
-        here = channel is not None and channel.is_open and time.monotonic() < self._peer_until
-        return self._peer if here else None
+        return channel.peer if channel is not None else None
 
     @property
     def port(self) -> str:
         channel = self._channel
-        return channel.port if channel is not None and self.peer is not None else ""
+        return channel.port if channel is not None and channel.peer is not None else ""
 
     def knows(self, what: str) -> bool:
         """Is there a right PC now that can be asked this?"""
@@ -907,8 +958,9 @@ class WorkstationComLink:
     def ask(self, what: str, timeout_s: float, **fields: Any) -> dict[str, Any] | None:
         """Ask the right PC over the port that is open. None when there is none, when the right PC is a
         version that does not know the question, or does not answer. Not for the GUI thread."""
-        channel = self._channel
-        if channel is None or not self.knows(what):
+        channel = self._channel  # looked at once: the one that is asked is the one that has answered
+        peer = channel.peer if channel is not None else None
+        if channel is None or peer is None or what not in peer.features:
             return None
         try:
             return channel.ask(what, timeout_s, **fields)
@@ -1147,26 +1199,31 @@ class WorkstationComLink:
 
         with channel.replies(about_this) as replies:
             try:
-                channel.send(frame)
+                place = channel.send(frame)
             except Exception as exc:
-                return self._offline(str(exc))  # the end of the line is missing, so nobody takes it for a message
-            deadline = time.monotonic() + self._ack_timeout_s
-            while True:
-                try:
-                    msg = replies.get(timeout=max(0.0, deadline - time.monotonic()))
-                except queue.Empty:
-                    break
-                if msg is None:
-                    break
-                if msg.get("type") == "ack":
-                    result = self._payload_result(channel.port, msg)
-                    if result.status == "error" and not received and result.message == _OLD_RIGHT_GAVE_UP:
+                # The end of the line is missing, so nobody takes it for a message, and it is not sent again
+                return self._offline(str(exc))
+            try:
+                deadline = time.monotonic() + self._ack_timeout_s
+                while True:
+                    try:
+                        msg = replies.get(timeout=max(0.0, deadline - time.monotonic()))
+                    except queue.Empty:
                         break
-                    return result
-                if not received:
-                    received = True
-                    deadline = time.monotonic() + self._result_timeout_s
-                    on_received()
+                    if msg is None:
+                        break
+                    if msg.get("type") == "ack":
+                        result = self._payload_result(channel.port, msg)
+                        if result.status == "error" and not received and result.message == _OLD_RIGHT_GAVE_UP:
+                            break
+                        return result
+                    if not received:
+                        received = True
+                        deadline = time.monotonic() + self._result_timeout_s
+                        on_received()
+            finally:
+                # Before anybody asks what became of them: after "unknown" they must not arrive any more
+                channel.withdraw(place)
         if received:
             return SerialSendResult(False, "pending", channel.port, message="右機已收到，尚未回覆結果", error="NO_RESULT")
         return SerialSendResult(False, "unconfirmed", channel.port, message="右機沒有回覆", error="ACK_TIMEOUT")
@@ -1333,7 +1390,7 @@ class _RightPort:
         skew = ping.get("skew")
         self.skew_s = float(skew) if type(skew) is int else None
         self.channel.stats.skew_s = self.skew_s
-        self.channel.peer_checks = FEATURE_CRC in self.peer.features
+        self.channel.note_peer(self.peer)
         self.channel.greeted = True
 
 
@@ -1564,7 +1621,7 @@ class SerialReceiverManager:
             if msg.get("n") is not None:
                 pong.update(n=msg["n"], clock=utc_ticks())
             if not rp.peer.old:
-                pong.update({**_about_us(self._answers), **self._order()})
+                pong.update({**_about_us(self._answers, rp.channel), **self._order()})
             rp.channel.send(pong)
         elif mtype == "ask":
             rp.channel.serve(msg, self._answers)
@@ -1754,8 +1811,9 @@ class SerialReceiverManager:
         if not results:
             return "no_listener"
 
-        def rank(status: str) -> int:
-            return _CANCEL_ORDER.index(status if status in _CANCEL_ORDER else "")
+        def rank(status: str) -> tuple[int, bool]:
+            # Of answers that prove nothing, silence first: that workstation has to be asked again
+            return _CANCEL_ORDER.index(status if status in _CANCEL_ORDER else ""), status != "no_listener"
 
         worst = min(results, key=rank)
         return "unknown" if by_clipboard and worst in ("cancelled", "not_received", "finished") else worst

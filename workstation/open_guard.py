@@ -33,6 +33,10 @@ class OpenGuard:
         self._held = False  # by hold(): the end of a search must not remove it
         self._searching = False  # from arm() to the end of that search: release() must not remove it
 
+    def beside(self, name: str) -> OpenGuard:
+        """Another one of its own, in the same folder."""
+        return OpenGuard(lambda: self._path().with_name(name))
+
     @property
     def armed(self) -> bool:
         """Also true when nobody can tell."""

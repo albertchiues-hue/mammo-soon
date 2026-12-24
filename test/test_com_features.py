@@ -314,9 +314,15 @@ class Wire:
         pass
 
 
+def greet(*channels: SerialChannel) -> None:
+    """Each hears the other's ping or pong."""
+    for channel, other in zip(channels, reversed(channels)):
+        channel.note_peer(Peer(__version__, frozenset({"crc"}), "ready", other.stream))
+
+
 def test_lost_line_is_repeated_but_nothing_is_taken_twice() -> None:
     ours, theirs = SerialChannel("A", Wire()), SerialChannel("B", Wire())
-    ours.peer_checks = theirs.peer_checks = True
+    greet(ours, theirs)
     for number in range(3):
         ours.send({"type": "search", "id": str(number)})
     first, second, third = ours._ser.lines
@@ -330,7 +336,7 @@ def test_lost_line_is_repeated_but_nothing_is_taken_twice() -> None:
     # No more than twice, and heartbeats not at all
     ours.send({"type": "ping"})
     for _ in range(4):
-        ours.accept(add_check(encode_frame({"type": "nack", "after": ""})))
+        ours.accept(add_check(encode_frame({"type": "nack", "after": "", "from": theirs.stream})))
     assert ours._ser.lines.count(second) == 3 and sum('"ping"' in line for line in ours._ser.lines) == 1
 
 
@@ -352,6 +358,243 @@ def test_reopened_port_starts_a_new_count() -> None:
         sender.peer_checks = True
         sender.send({"type": "search", "id": "x"})
         assert receiver.accept(sender._ser.lines[0])["id"] == "x"
+
+
+PAYLOAD = {"type": "payload", "id": "1", "payload": "old findings"}
+COMMANDS = [PAYLOAD, {"type": "search", "id": "1"}, {"type": "search_cancel", "id": "1"},
+            {"type": "ask", "what": "window", "n": 1}, {"type": "ask", "what": "stop", "n": 1}]
+
+
+def nack(asker: SerialChannel, after: str = ".0") -> str:
+    return add_check(encode_frame({"type": "nack", "after": after, "from": asker.stream}))
+
+
+@pytest.mark.parametrize("told_first", [True, False])
+@pytest.mark.parametrize("frame", COMMANDS)
+def test_program_started_again_is_not_sent_what_the_last_one_was(frame, told_first) -> None:
+    """C05: only one end has opened its port anew. It does not know what was done before."""
+    ours, before, after = (SerialChannel(name, Wire()) for name in "ABB")
+    greet(ours, before)
+    ours.send(frame)
+    if told_first:
+        greet(ours, after)
+    for place in (".0", f"{ours.stream}.0"):
+        ours.accept(nack(after, place))
+    if not told_first:
+        greet(ours, after)
+        ours.accept(nack(after))
+    ours.accept(nack(before))  # nor is one of the old program's still on its way
+    assert len(ours._ser.lines) == 1
+    # What is sent to the new one is repeated as ever, also the very first line
+    ours.send({"type": "search", "id": "2"})
+    ours.accept(nack(after))
+    assert ours._ser.lines[1:] == [ours._ser.lines[1]] * 2 and '"2"' in ours._ser.lines[1]
+
+
+def test_side_that_does_not_name_its_stream_is_checked_but_gets_nothing_twice() -> None:
+    ours = SerialChannel("A", Wire())
+    ours.note_peer(Peer("1.4.23", frozenset({"crc"})))
+    ours.send(PAYLOAD)
+    ours.accept(add_check(encode_frame({"type": "nack", "after": ".0"})))
+    assert len(ours._ser.lines) == 1 and check(ours._ser.lines[0]) is True
+
+
+def test_line_that_was_not_written_whole_is_never_repeated() -> None:
+    class Failing(Wire):
+        def write_line(self, text: str) -> None:
+            if "old findings" in text:
+                self.lines.append(text[:20])
+                raise OSError("Serial write timed out")
+            super().write_line(text)
+
+    ours, theirs = SerialChannel("A", Failing()), SerialChannel("B", Wire())
+    greet(ours, theirs)
+    with pytest.raises(OSError):
+        ours.send(PAYLOAD)
+    ours.accept(nack(theirs))
+    assert ours._ser.lines == [ours._ser.lines[0]] and not ours.is_open
+    with pytest.raises(OSError):  # nothing follows the fragment
+        ours.send({"type": "search", "id": "2"})
+
+
+def test_line_nobody_waits_for_any_more_is_not_repeated() -> None:
+    """After "unknown" to what became of findings, other ones may be sent. The first must not follow then."""
+    ours, theirs = SerialChannel("A", Wire()), SerialChannel("B", Wire())
+    greet(ours, theirs)
+    assert ours.request(PAYLOAD, lambda _m: False, 0.01) is None
+    ours.accept(nack(theirs))
+    assert len(ours._ser.lines) == 1
+
+
+def report(size: str) -> str:
+    from workstation.schema import encode_payload
+
+    return encode_payload([{"type": "mass", "side": "Rt", "size": size}], pid_candidates=[PATIENT])
+
+
+class Broken:
+    """The first line with findings is cut off, and the driver reports an error."""
+
+    def __init__(self, factory) -> None:
+        self._factory, self.cut = factory, []
+
+    def __call__(self, port, baudrate=115200):
+        real = self._factory(port, baudrate)
+        write = real.write_line
+
+        def write_line(text: str) -> None:
+            if '"type":"payload"' in text and not self.cut:
+                self.cut.append(text)
+                write(text[: len(text) // 2])
+                raise OSError("Serial write timed out")
+            write(text)
+
+        real.write_line = write_line
+        return real
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_findings_said_not_to_be_sent_do_not_turn_up_beside_the_corrected_ones(cable, kept) -> None:
+    """C05 and F6: "offline" stays certain. Whatever the other side asks for again, the first never arrive."""
+    broken = cable.left._port_factory = Broken(cable.left._port_factory)
+    if kept:
+        cable.left.keep_connected("auto")
+        assert wait_for(lambda: cable.left.peer is not None)
+    first, corrected = report("1.2"), report("2.1")
+    result = cable.left.send_payload(first)
+    assert (result.status, result.fallback_needed) == ("offline", True) and broken.cut
+    assert wait_for(lambda: cable.left.send_payload(corrected).ok)
+    rp = cable.right._open_ports["COM6"]
+    rp.channel.accept("garbage")  # one more damaged line: asks for all it may have missed
+    time.sleep(0.2)
+    assert cable.reports == [corrected]
+
+
+def test_right_pc_started_again_does_not_get_the_last_findings_once_more(cable) -> None:
+    cable.left.keep_connected("auto")
+    assert wait_for(lambda: cable.left.peer is not None)
+    channel, first = cable.left._channel, report("1.2")
+    assert cable.left.send_payload(first).ok
+    cable.right.stop()
+    again, got = SerialReceiverManager(
+        lambda _p, raw: got.append(raw) or {"status": "applied"}, port_factory=cable.bus.make_factory("right"),
+        port_lister=lambda: cable.bus.listed_ports("right"), scan_interval_s=0.05), []
+    again.start()
+    try:
+        assert wait_for(again.peers)
+        for _ in range(3):
+            again._open_ports["COM6"].channel.accept("garbage")
+        time.sleep(0.2)
+        assert cable.left._channel is channel and got == []  # its end of the cable was open all the time
+        assert cable.left.send_payload(report("2.1")).ok and len(got) == 1
+    finally:
+        again.stop()
+
+
+def test_everything_at_once_on_a_bad_line(cable) -> None:
+    """Findings, searches, questions and heartbeats together, on a line that damages many of them, but fewer
+    than it takes for two sides to stop asking."""
+    lock, written, spoiled = threading.Lock(), set(), []
+
+    def spoil(text: str) -> str:
+        with lock:
+            if '"q":"' not in text or text in written:
+                return text
+            written.add(text)
+            if len(written) % 5 or len(spoiled) == 18:
+                return text
+            spoiled.append(text)
+            return text.replace('"mammo_serial":1', '"mammo_serial":7')
+
+    def slow_report(_port: str, raw: str) -> dict:
+        time.sleep(0.01)
+        cable.reports.append(raw)
+        return {"status": "applied"}
+
+    cable.right._on_payload = slow_report
+    for side in (cable.left, cable.right):
+        side._port_factory = Noise(side._port_factory, spoil)
+    cable.right.stop()  # opened before the noise
+    cable.right._answers = {
+        "open": lambda msg, reply: reply(status="same", id=msg["id"]),
+        "draft": lambda msg, reply: threading.Timer(0.005, lambda: reply(status="ok", pid=msg["pid"])).start(),
+    }
+    cable.right.start()
+    searches, wrong, stop = [], [], threading.Event()
+    cable.listen(lambda packet_: searches.append(packet_) or "accepted")
+
+    def ask(what: str, field: str) -> None:
+        number = 0
+        while not stop.is_set():
+            number += 1
+            time.sleep(0.005)
+            answer = cable.left.ask(what, 0.5, **{field: str(number)})
+            if answer is not None and answer[field] != str(number):
+                wrong.append(answer)
+
+    def search() -> None:
+        while not stop.is_set():
+            time.sleep(0.005)
+            cable.right.send_search(encode_request(new_request()))
+
+    threads = [threading.Thread(target=ask, args=a) for a in (("open", "id"), ("draft", "pid"))]
+    threads.append(threading.Thread(target=search))
+    for thread in threads:
+        thread.start()
+    reports = [report(f"{n}.5") for n in range(1, 16)]
+    try:
+        results = [cable.left.send_payload(text).status for text in reports]
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(3.0)
+    assert results == ["applied"] * len(reports) and cable.reports == reports
+    assert not wrong and len(spoiled) > 5
+    assert len(searches) == len({request_id_of(text) for text in searches}) > 0
+
+
+# ---------------------------------------------------------------- C06: what one port has said counts for that one only
+
+
+def test_port_that_has_not_answered_yet_is_sent_no_patient_data(qapp) -> None:
+    """The cable is pulled out, and another device's port is tried while the right PC still counts as present."""
+    bus, lines = MockSerialBus(), []
+    bus.connect("COM3", "COM6")
+    bus.silent_ports.add("COM4")
+    factory = bus.make_factory("left")
+
+    def listed(port, baudrate=115200):
+        real = factory(port, baudrate)
+        write = real.write_line
+        real.write_line = lambda text: lines.append((port, text)) or write(text)
+        return real
+
+    case = lambda _msg, reply: reply(status="match")  # noqa: E731
+    right = SerialReceiverManager(
+        lambda *_a: {}, port_factory=bus.make_factory("right"), port_lister=lambda: ["COM6"], scan_interval_s=0.05,
+        answers={"case": case, "draft": case, "window": case})
+    left = WorkstationComLink(port_factory=listed, port_lister=lambda: bus.listed_ports("left"),
+                              heartbeat_s=0.05, rescan_s=0.05, ping_timeout_s=0.1)
+    right.start()
+    try:
+        left.keep_connected("auto")
+        assert wait_for(lambda: left.knows("case") and left.port == "COM3")
+        assert left.ask("case", 1.0, pid=PATIENT, date="2026-12-17")["status"] == "match"
+        left._ping_timeout_s = 0.6  # COM4 is open and waited for this long
+        bus.unplug("COM3", "COM6")
+        assert wait_for(lambda: left._channel is not None and left._channel.port == "COM4")
+        assert left._channel.is_open and left.peer is None and left.port == ""
+        check_ = RisCheck(left.ask, left.knows)
+        check_.look(PATIENT, "2026-12-17")
+        process_until(lambda: False, 0.1)
+        assert not left.knows("case")
+        for what in ("case", "draft", "window"):
+            assert left.ask(what, 0.05, pid=PATIENT, date="2026-12-17") is None
+        there = [text for port, text in lines if port == "COM4"]
+        assert there and all('"type":"ping"' in text and PATIENT not in text for text in there)
+    finally:
+        left.close()
+        right.stop()
 
 
 # ---------------------------------------------------------------- F2: findings left on the workstation
@@ -593,6 +836,84 @@ def test_result_of_an_earlier_order_does_not_change_the_status() -> None:
     assert s.said == before
 
 
+def test_result_of_an_earlier_request_for_the_same_order_does_not_hide_the_latest() -> None:
+    """C04: the first search failed and its result comes only after the second has opened the images."""
+    for earlier, latest, said_last in (("failed", "opened", "核對相符"), ("opened", "failed", "未能開片")):
+        s, one, two, _ = sent_twice("accepted")
+        s.service._stop = threading.Event()  # running
+        s.service.note_result(two, latest, False)
+        s.run()
+        s.service.note_result(one, earlier, False)
+        s.run()
+        assert said_last in s.said[-1][0]
+        s.service.note_result(one, earlier, False)
+        # It is still wanted, so that it can be called off
+        assert s.post.requester.order_state["wanted"] == [one, two]
+
+
+def test_earlier_request_for_the_same_order_still_warns_when_a_person_has_to_look() -> None:
+    s, one, two, _ = sent_twice("accepted")
+    s.service._stop = threading.Event()
+    s.service.note_result(two, "opened", False)
+    s.service.note_result(one, "failed", True)
+    s.run()
+    assert len(s.service.warnings) == 1 and "人工確認" in s.service.warnings[0]
+
+
+def dropped_by(what: str, bench: Bench, second: SearchRequest) -> None:
+    receiver = bench.receiver
+    {
+        "findings": lambda: receiver.set_blocked(True), "calibration": lambda: receiver.set_paused(True),
+        "off": receiver.stop, "right PC": receiver.halt, "cancel": lambda: receiver.cancel(second.request_id),
+        "heartbeat": lambda: receiver.note_order(*origin_of(second.request_id), []),
+        "newer": lambda: receiver.submit(encode_request(new_request("3"))),
+        "unsafe": lambda: setattr(bench, "outcome", SearchOutcome("failed", "x", safe_to_continue=False)),
+    }[what]()
+
+
+@pytest.mark.parametrize("what", ["findings", "calibration", "off", "right PC", "cancel", "heartbeat", "newer", "unsafe"])
+def test_accepted_search_that_never_started_is_reported_once(what) -> None:
+    """C08: the right PC has been told "accepted", so it must hear how that ended."""
+    bench, first, second = Bench(), new_request("1"), new_request("2")
+    # Whoever is told may ask something here at once
+    bench.receiver._notify = lambda event: (bench.receiver.searching, bench.receiver.cancel("0" * 32),
+                                            bench.events.append(event))
+
+    def during(_control) -> None:
+        if len(bench.ran) == 1:
+            assert bench.receiver.submit(encode_request(second)) == "accepted"
+            dropped_by(what, bench, second)
+
+    bench.during = during
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+    bench.receiver.stop()
+    told = [(e.kind, e.outcome.status) for e in bench.events if e.request == second]
+    assert told == [("dropped", "superseded" if what == "newer" else "cancelled")]
+    assert [r.accession for r in bench.ran] == (["1", "3"] if what == "newer" else ["1"])
+    assert bench.receiver.cancel(second.request_id) == "cancelled"
+
+
+def test_dropped_search_reaches_the_right_pc(rig, qapp) -> None:  # noqa: F811
+    r = rig()
+    r.link.replies = {"result": {"status": "ok"}}
+    r.auto.set_enabled(True)
+    go, search = threading.Event(), r.auto._search
+    r.auto.receiver._run = lambda *a: go.wait(5) and search(*a)
+    first, second = packet(), packet()
+    assert r.link.handle(first) == r.link.handle(second) == "accepted"
+    r.popup_open = True
+    r.auto._tick()
+    go.set()
+
+    def told() -> list:
+        return [(f["id"], f["status"], f["check"]) for what, f in getattr(r.link, "asked", []) if what == "result"]
+
+    assert process_until(lambda: len(told()) == 2)
+    assert sorted(told()) == sorted([
+        (request_id_of(second), "cancelled", False), (request_id_of(first), "superseded", False)])
+
+
 def test_workstation_reports_each_search_without_patient_data(rig, qapp) -> None:  # noqa: F811
     r = rig()
     r.link.replies = {"result": {"status": "ok"}}
@@ -722,7 +1043,8 @@ def test_older_order_is_still_refused_after_the_workstation_was_restarted(tmp_pa
     assert fresh.submit(encode_request(first)) == "accepted"
 
     text = path.read_text(encoding="utf-8")
-    assert PATIENT not in text and "2026-12-17" not in text and set(json.loads(text)) == {"version", "ticks", "numbers"}
+    assert PATIENT not in text and "2026-12-17" not in text and set(json.loads(text)) == {
+        "version", "ticks", "numbers", "done"}
 
 
 @pytest.mark.parametrize("content", ["", "{", "[]", '{"version":1,"ticks":"5","numbers":[]}',
@@ -765,17 +1087,141 @@ def test_lost_cancel_is_made_up_for_by_the_next_heartbeat() -> None:
         bench.receiver.note_order(origin.sender, origin.number, [request.request_id])
         seen.append(control())
         bench.receiver.note_order(origin.sender, origin.number - 1, [])  # older than this search
-        bench.receiver.note_order("ef" * 6, 10_000, [])  # another right PC knows nothing about it
         seen.append(control())
         bench.receiver.note_order(origin.sender, origin.number, [])
         seen.append(control())
 
-    # "ef…" is another program, so the order of this one has to be said again
     bench.during = during
     bench.receiver.submit(encode_request(request))
     bench.work()
     assert seen == [False, False, True]
     assert bench.receiver.cancel(request.request_id) == "cancelled"
+
+
+@pytest.mark.parametrize("route", ["com", "clipboard"])
+def test_search_that_arrives_after_the_heartbeat_that_called_it_off_is_refused(route) -> None:
+    """C01: it waited on the clipboard while findings were entered, and the cancel was lost."""
+    bench, request = Bench(), new_request()
+    origin = origin_of(request.request_id)
+    if route == "clipboard":
+        bench.receiver.set_blocked(True)
+        bench.clip.put(encode_request(request))
+        bench.receiver.poll_clipboard()
+    bench.receiver.note_order(origin.sender, origin.number, [])
+    bench.receiver.note_order(origin.sender, origin.number - 1, [])  # an older one changes nothing
+    bench.receiver.note_order(origin.sender, origin.number, [request.request_id])
+    if route == "clipboard":
+        bench.receiver.set_blocked(False)
+        bench.receiver.poll_clipboard()
+    else:
+        assert bench.receiver.submit(encode_request(request)) == "cancelled"
+    assert not bench.jobs and bench.receiver.cancel(request.request_id) == "cancelled"
+    # A newer one, which that heartbeat could not know, is taken
+    assert bench.receiver.submit(encode_request(new_request("2"))) == "accepted"
+
+
+def test_wanted_search_is_taken_whatever_came_before_it() -> None:
+    bench, (first, second) = Bench(), (new_request("1"), new_request("2"))
+    sender, number = origin_of(second.request_id)
+    bench.receiver.note_order(sender, number, [first.request_id, second.request_id])  # sent twice for one order
+    assert bench.receiver.submit(encode_request(first)) == "accepted"
+    bench.receiver.note_order(sender, number - 2, [])
+    assert bench.receiver.submit(encode_request(second)) == "accepted"
+    bench.receiver.note_order(sender, number + 1, [])  # called off, and one more made meanwhile
+    third = SearchRequest(f"{sender}80008{number + 2:015x}", PATIENT, "3", "2026-12-17")
+    bench.work()
+    assert second not in bench.ran and bench.receiver.cancel(second.request_id) == "cancelled"
+    assert bench.receiver.submit(encode_request(third)) == "accepted"
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_search_of_a_right_pc_that_was_started_again_is_called_off(waiting) -> None:
+    """C02: the new run says that it wants nothing, and answers "unknown" when asked about the old one's."""
+    bench, seen, requests = Bench(), [], [new_request("1"), new_request("2")]
+
+    def during(control) -> None:
+        if waiting:
+            assert bench.receiver.submit(encode_request(requests[1])) == "accepted"
+        bench.receiver.note_order("ef" * 6, 0, [])
+        seen.append((control(), control.begin_opening()))
+
+    bench.during = during
+    bench.receiver.submit(encode_request(requests[0]))
+    bench.work()
+    assert seen == [(True, False)] and len(bench.ran) == 1
+    for request in requests[:1 + waiting]:
+        assert bench.receiver.cancel(request.request_id) == "cancelled"
+    assert bench.receiver.submit(encode_request(requests[1])) in ("stale", "cancelled")
+    fresh = SearchRequest(f"{'ef' * 6}80008{1:015x}", PATIENT, "3", "2026-12-17")
+    bench.during = lambda _c: None
+    assert bench.receiver.submit(encode_request(fresh)) == "accepted"
+
+
+def test_search_of_another_program_is_not_the_right_pcs_to_call_off() -> None:
+    """tools/RisSearchSender.ps1 gives random ids, which no heartbeat can name."""
+    bench, seen = Bench(), []
+
+    def during(control) -> None:
+        bench.receiver.note_order("ef" * 6, 10_000, [])
+        seen.append(control())
+
+    bench.during = during
+    assert bench.receiver.submit(encode_request(SearchRequest("0" * 32, PATIENT, "1", "2026-12-17"))) == "accepted"
+    bench.work()
+    assert seen == [False]
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+@pytest.mark.parametrize("became", ["taken", "cancelled", "busy", "paused", "disabled"])
+def test_same_request_after_the_workstation_was_restarted(tmp_path, became, ordered) -> None:
+    """C02: the newest one is not searched for again, unless it was only refused for now."""
+    path = tmp_path / "order.json"
+    request = new_request() if ordered else SearchRequest("0" * 32, PATIENT, "1", "2026-12-17")
+    text = encode_request(request)
+    r = receiver(SearchOrderStore(path))
+    if became != "disabled":
+        r.start()
+    r.set_blocked(became == "busy")
+    r.set_paused(became == "paused")
+    if became == "cancelled":
+        r.cancel(request.request_id)
+    else:
+        assert r.submit(text) == {"taken": "accepted"}.get(became, became)
+    assert r.flush(3.0)
+
+    again = receiver(SearchOrderStore(path))
+    again.start()
+    if became in ("taken", "cancelled"):
+        assert again.submit(text) == "unknown" and not again.searching
+        assert again.cancel(request.request_id) == "unknown"  # it may have been opened before
+    else:
+        assert again.submit(text) == "accepted"
+    assert again.submit(encode_request(new_request())) == "accepted"
+
+
+def test_order_file_holds_nothing_but_ids_and_reads_one_without_them(tmp_path) -> None:
+    path = tmp_path / "order.json"
+    path.write_text('{"version":1,"ticks":5,"numbers":[["abababababab",7]]}', encoding="utf-8")
+    store = SearchOrderStore(path)
+    assert store.load() == NewestSearch(5, (("ab" * 6, 7),))
+    r = receiver(store)
+    r.cancel(PATIENT)  # whatever a cancel may name
+    for _ in range(40):
+        r.cancel(new_request().request_id)
+    assert r.flush(3.0)
+    text = path.read_text(encoding="utf-8")
+    assert PATIENT not in text and len(json.loads(text)["done"]) == 32 and len(store.load().done) == 32
+
+
+def test_flush_waits_for_the_last_order_but_not_for_ever(tmp_path) -> None:
+    jobs = []
+    store = SearchOrderStore(tmp_path / "o.json", spawn=jobs.append)
+    assert store.flush(0.0)
+    store.save(NewestSearch(1))
+    started = time.monotonic()
+    assert not store.flush(0.05) and time.monotonic() - started < 1.0
+    threading.Timer(0.05, jobs.pop()).start()
+    assert store.flush(3.0) and store.load() == NewestSearch(1)
 
 
 def test_heartbeat_carries_the_wanted_searches_of_the_right_pc() -> None:
@@ -871,13 +1317,105 @@ def test_late_answer_may_also_confirm_the_worse(answer, said) -> None:
     assert len(s.service.warnings) == 1 and said in s.service.warnings[0]
 
 
-def test_warning_for_a_request_from_the_clipboard_stays_as_it_is() -> None:
-    s, rid = sent_search("no_listener")
+@pytest.mark.parametrize("answer", ["cancelled", "not_received", "finished", "unknown"])
+def test_warning_for_a_request_from_the_clipboard_stays_as_it_is(answer) -> None:
+    """Whoever answers speaks for itself only; another workstation may have it from the clipboard."""
+    s, _ = sent_search("no_listener")
     s.row = row("2")
     s.run(1.0)
-    s.post.cancel_answer = "cancelled"
+    before = s.service.warnings
+    s.said.clear()
+    s.post.cancel_answer = answer
+    s.run(30.0)
+    assert s.service.warnings == before and "未確認取消" in before[0]
+    assert not any("已確認" in text for text, _ in s.said)
+
+
+def test_cancel_of_a_request_from_the_clipboard_is_repeated_until_a_workstation_has_heard_it() -> None:
+    s, rid = sent_search("no_listener")
+    s.row = row("2")
     s.run(10.0)
-    assert s.post.cancelled.count(rid) == 1 and "未確認取消" in s.service.warnings[0]
+    assert s.post.cancelled.count(rid) >= 3  # nobody there
+    s.post.cancel_answer = "unknown"  # one is back and refuses it from now on; that is all it can say
+    s.run(31.0)
+    asked = s.post.cancelled.count(rid)
+    s.run(60.0)
+    assert s.post.cancelled.count(rid) == asked and all(s.post.by_clipboard)
+
+
+def test_late_answer_that_a_request_from_the_clipboard_is_being_opened_is_shown() -> None:
+    s, _ = sent_search("no_listener")
+    s.row = row("2")
+    s.run(1.0)
+    s.post.cancel_answer = "opening"
+    s.run(8.0)
+    assert len(s.service.warnings) == 1 and "已開始開啟" in s.service.warnings[0] and s.said[-1][1]
+
+
+def sent_twice(first: str, second: str = "accepted") -> tuple[Station, str, str, dict[str, str]]:
+    """The same order asked for twice, and RIS has left it since. How each cancel is answered is in the last."""
+    s, one = sent_search(first, second)
+    s.service.send_again()
+    s.run()
+    two, said = request_id_of(s.post.packets[-1]), {}
+    assert one != two
+    s.post.requester._cancel_com = lambda rid, _by_clipboard: s.post.cancelled.append(rid) or said.get(
+        rid, "no_listener")
+    return s, one, two, said
+
+
+def test_one_confirmed_request_does_not_speak_for_another_from_the_clipboard() -> None:
+    """C03: the first went by clipboard, the second by COM, and only the second is confirmed."""
+    s, one, two, said = sent_twice("no_listener")
+    s.row = row("2")
+    s.run(1.0)
+    assert len(s.service.warnings) == 1
+    s.said.clear()
+    said.update({one: "unknown", two: "cancelled"})
+    s.run(30.0)
+    assert s.post.cancelled.count(two) == 2  # settled
+    assert len(s.service.warnings) == 1 and "未確認取消" in s.service.warnings[0]
+    assert not any("已確認" in text for text, _ in s.said)
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_warning_is_confirmed_only_when_every_request_is(acknowledged) -> None:
+    s, one, two, said = sent_twice("accepted")
+    s.row = row("2")
+    s.run(1.0)
+    if acknowledged:
+        s.service.acknowledge(1)
+    s.said.clear()
+    said[two] = "cancelled"
+    s.run(10.0)
+    assert not any("已確認" in text for text, _ in s.said) and "已確認" not in "".join(s.service.warnings)
+    said[one] = "cancelled"
+    s.run(31.0)
+    assert ("已確認：左機沒有開啟上一筆影像", False) in s.said
+    assert s.service.warnings == (() if acknowledged else ("已確認：左機沒有開啟上一筆影像",))
+
+
+@pytest.mark.parametrize("known_at_once", [False, True])
+def test_a_request_that_may_have_opened_the_images_outweighs_one_that_has_not(known_at_once) -> None:
+    s, one, two, said = sent_twice("accepted")
+    if known_at_once:
+        said[two] = "finished"
+    s.row = row("2")
+    s.run(1.0)
+    said.update({one: "cancelled", two: "finished"})
+    s.run(31.0)
+    assert len(s.service.warnings) == 1 and "可能已開啟" in s.service.warnings[0]
+    assert not any("沒有開啟" in text for text, _ in s.said)
+
+
+def test_result_from_one_workstation_does_not_settle_a_request_from_the_clipboard() -> None:
+    s, rid = sent_search("no_listener")
+    s.service._stop = threading.Event()  # running
+    s.row = row("2")
+    s.run(1.0)
+    s.service.note_result(rid, "cancelled", False)
+    s.run(5.0)
+    assert "未確認取消" in s.service.warnings[0] and s.post.cancelled.count(rid) >= 2
 
 
 # ---------------------------------------------------------------- F8 and F12: the case in RIS
@@ -1024,6 +1562,63 @@ def test_right_pc_can_stop_the_workstation_but_not_start_it(rig, qapp) -> None: 
     r.auto.set_enabled(True)
     process_until(lambda: False, 0.05)
     assert r.auto.receiver.enabled
+
+
+def saved(r) -> dict:
+    """The settings as another run of the program will find them."""
+    return {key: r.config[key] for key in ("auto_retrieval", "auto_open_images")}
+
+
+@pytest.mark.parametrize("end", ["shutdown", "crash", "shutdown before the note"])
+def test_stop_holds_after_a_restart_although_the_window_had_no_time_for_it(rig, qapp, end) -> None:  # noqa: F811
+    """C07: "stopped" has been answered, and the program ends before its GUI thread hears of it."""
+    r, said, later = rig(), [], []
+    if end == "shutdown before the note":
+        r.auto._spawn = later.append
+    r.auto.set_enabled(True)
+    r.link.answers["stop"]({}, lambda **f: said.append(f))
+    assert said == ([] if later else [{"status": "stopped", "kept": True}])
+    assert r.config["auto_retrieval"] is True  # not saved yet
+    if end != "crash":
+        r.auto.shutdown()
+    for work in later:
+        work()
+
+    again = rig(**saved(r))
+    again.auto.restore()
+    assert not again.auto.receiver.enabled and not again.auto._act_enable.isChecked()
+    assert again.config["auto_retrieval"] is False and again.config["auto_open_images"] is True
+    # Only the user there can switch it on, and then it stays on
+    again.auto.set_enabled(True)
+    process_until(lambda: False, 0.05)
+    third = rig(**saved(again))
+    third.auto.restore()
+    assert third.auto.receiver.enabled
+
+
+def test_stop_that_was_undone_here_at_once_leaves_nothing_behind(rig, qapp) -> None:  # noqa: F811
+    r, later = rig(), []
+    r.auto._spawn = later.append
+    r.auto.set_enabled(True)
+    r.link.answers["stop"]({}, lambda **_f: None)
+    r.auto.set_enabled(True)
+    later.pop()()
+    process_until(lambda: False, 0.05)
+    assert r.auto.receiver.enabled
+    again = rig(**saved(r))
+    again.auto.restore()
+    assert again.auto.receiver.enabled
+
+
+def test_stop_that_could_not_be_written_says_so(rig, qapp, monkeypatch) -> None:  # noqa: F811
+    r, said = rig(), []
+    r.auto.set_enabled(True)
+    monkeypatch.setattr(r.auto._stop_note, "_write", lambda: False)
+    r.link.answers["stop"]({}, lambda **f: said.append(f))
+    assert said == [{"status": "stopped", "kept": False}] and not r.auto.receiver.enabled
+    text, look = left_pc.describe_stop(answers(**said[0]))
+    assert look and "重新啟動後可能恢復" in text
+    assert left_pc.describe_stop(answers(status="stopped", kept=True)) == left_pc.describe_stop(answers(status="stopped"))
 
 
 def test_stop_says_when_the_images_are_already_being_opened() -> None:

@@ -104,6 +104,9 @@ def describe_stop(answers: Sequence[LeftAnswer]) -> tuple[str, bool]:
     if "opening" in said:
         return "左機已關閉接收，但當時已開始開啟影像。請核對左機目前的病人。", True
     if said and all(status in ("stopped", "off") for status in said):
+        if any(a.reply is not None and a.reply.get("kept") is False for a in answers):
+            return ("左機已停止自動換片，但無法存檔，左機程式重新啟動後可能恢復接收。"
+                    "請到左機取消勾選「接收右機 RIS 換片」，並確認磁碟空間。"), True
         return "左機已停止自動換片。要恢復時，須在左機重新勾選「接收右機 RIS 換片」。", False
     return f"無法確認左機已停止自動換片（{_why_unknown(answers)}）。請到左機取消勾選「接收右機 RIS 換片」。", True
 

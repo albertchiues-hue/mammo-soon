@@ -24,9 +24,11 @@ from a clock that is slow. The difference is constant, a delay is not:
   differ by MAX_CLOCK_SKEW_S could not make it new. Its age then counts from when the clipboard changed.
 
 The place of the newest search survives a restart of this program, see SearchOrderStore, so an older order that
-is still on the clipboard is refused then too. Which right-PC app is running, the last search it has made and the
-ones it still wants come with every pong, see SearchReceiver.note_order(). That lets the searches of a restarted
-right PC in, whatever its clock says now, and makes up for a cancel that was lost.
+is still on the clipboard is refused then too, and so do the ids that were taken or given up, so that the newest one
+is not searched for twice. Which right-PC app is running, the last search it has made and the ones it still wants
+come with every pong, see SearchReceiver.note_order(). That lets the searches of a restarted right PC in, whatever
+its clock says now, calls off those of the run before, and makes up for a cancel that was lost, also when the search
+itself arrives only afterwards.
 
 Nobody but the right PC itself can tell a clock that was set back from a delay. Such messages are refused,
 until its next pong or until receiving is switched on again.
@@ -39,11 +41,12 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import replace
+from itertools import islice
 from typing import Callable, NamedTuple
 
 from workstation.clipboard_win import clipboard_sequence, get_clipboard_text
 from workstation.local_search import SearchOutcome
-from workstation.search_order_store import NewestSearch, SearchOrderStore
+from workstation.search_order_store import KEPT_IDS, NewestSearch, SearchOrderStore
 from workstation.search_packet import (
     LONGEST_HIDDEN_DELAY_S,
     MAX_CLOCK_SKEW_S,
@@ -89,7 +92,7 @@ _ACKS = {_Past.MAY_HAVE_OPENED: "duplicate", _Past.NOT_OPENED: "cancelled", _Pas
 
 
 class ReceiverEvent(NamedTuple):
-    kind: str  # "started" | "finished" | "rejected"
+    kind: str  # "started" | "finished" | "rejected" | "dropped": accepted, but given up before it was started
     request: SearchRequest | None = None
     outcome: SearchOutcome | None = None
     message: str = ""
@@ -100,6 +103,30 @@ class _Arrival(NamedTuple):
 
     since: float  # the earliest time it can have been here
     seen: float  # when it was first noticed
+
+
+class _Told(NamedTuple):
+    """What the right PC has said about its searches, see SearchReceiver.note_order()."""
+
+    sender: str = ""
+    upto: int = 0
+    wanted: frozenset[str] = frozenset()
+
+    def called_off(self, request_id: str) -> bool:
+        """Has it said that it does not want this one any more? That is final."""
+        origin = origin_of(request_id)
+        return (
+            origin is not None and origin.sender == self.sender and origin.number <= self.upto
+            and request_id not in self.wanted
+        )
+
+    def and_then(self, said: _Told) -> _Told:
+        """With one more message. The right PC never wants a search again that it has called off, so it does
+        not matter in which order two messages of the same run are looked at."""
+        if said.sender != self.sender:
+            return said
+        wanted = (rid for rid in self.wanted | said.wanted if not self.called_off(rid) and not said.called_off(rid))
+        return _Told(said.sender, max(self.upto, said.upto), frozenset(wanted))
 
 
 class _Taken(NamedTuple):
@@ -166,7 +193,7 @@ class SearchReceiver:
         clock: Callable[[], float] = time.monotonic,
         order: SearchOrderStore | None = None,
     ) -> None:
-        """`order` keeps the place of the newest search for the next run of the program."""
+        """`order` keeps the place of the newest search and what became of it for the next run of the program."""
         self._run = run
         self._notify = notify
         self._read_clipboard = read_clipboard
@@ -186,7 +213,10 @@ class SearchReceiver:
         self._newest_ticks = known.ticks
         # The newest request number of every sender; the last one is the right PC that is running now
         self._newest_numbers: OrderedDict[str, int] = OrderedDict(known.numbers)
-        self._seen: OrderedDict[str, _Past] = OrderedDict()
+        # Those of the last run may have opened something or not, but are not searched for again
+        self._seen: OrderedDict[str, _Past] = OrderedDict((rid, _Past.UNKNOWN) for rid in known.done)
+        self._told = _Told()
+        self._dropped: list[tuple[SearchRequest, str]] = []  # still to be told, see _tell_dropped()
         self._forgot = False  # an id had to be dropped from _seen
         self._last_bad = ""
         self._clip_seq = 0
@@ -227,6 +257,11 @@ class SearchReceiver:
         with self._lock:
             self._enabled = False
             self._call_off()
+        self._tell_dropped()
+
+    def flush(self, timeout_s: float) -> bool:
+        """At the end of the program: wait until the order is on the disk, but no longer than this."""
+        return self._order is None or self._order.flush(timeout_s)
 
     def halt(self) -> str:
         """stop() for the right PC. Never blocks; what it can be told: "off" when nothing was taken anyway,
@@ -236,6 +271,7 @@ class SearchReceiver:
             was_on = self._enabled or self._running is not None
             self._enabled = False
             self._call_off()
+        self._tell_dropped()
         return "opening" if opening else "stopped" if was_on else "off"
 
     def set_paused(self, paused: bool) -> None:
@@ -248,6 +284,7 @@ class SearchReceiver:
             self._paused = paused
             if paused:
                 self._call_off()
+        self._tell_dropped()
 
     def set_blocked(self, blocked: bool) -> None:
         """Blocked while findings are being entered or not sent yet: COM gets "busy", a clipboard
@@ -256,23 +293,34 @@ class SearchReceiver:
             self._blocked = blocked
             if blocked:
                 self._call_off()
+        self._tell_dropped()
 
     def forbid_opening(self) -> None:
         """The search running now may only find the patient, whatever is allowed again later."""
         with self._lock:
             self._control.only_find = True
 
-    def _call_off(self) -> None:
+    def _call_off(self, why: str = "cancelled") -> None:
         """Under the lock: the waiting request is dropped and the running search ends early."""
-        self._drop_waiting()
+        self._drop_waiting(why)
         self._control.cancelled = True
         if self._running is not None and not self._control.opening:
             self._remember(self._running.request_id, _Past.NOT_OPENED)
 
-    def _drop_waiting(self) -> None:
+    def _drop_waiting(self, why: str = "cancelled") -> None:
+        """Under the lock. The right PC has been told that it was accepted, so it hears of the end as well:
+        `why` is "cancelled", or "superseded" by a newer order. Followed by _tell_dropped()."""
         dropped, self._waiting = self._waiting, None
         if dropped is not None:
             self._remember(dropped.request.request_id, _Past.NOT_OPENED)
+            self._dropped.append((dropped.request, why))
+
+    def _tell_dropped(self) -> None:
+        """Without the lock, because whoever is told may ask something here."""
+        with self._lock:
+            dropped, self._dropped = self._dropped, []
+        for request, why in dropped:
+            self._notify(ReceiverEvent("dropped", request, SearchOutcome(why, "")))
 
     # --- time ---
     def note_clock(self, ticks: int, delay_s: float = 0.0) -> None:
@@ -344,14 +392,17 @@ class SearchReceiver:
         Only after the first two may the right PC send the same order again by itself. It has to
         check itself that this is still the program it sent the request to.
         """
-        with self._lock:
-            if given_up := self._give_up(request_id):
-                return given_up
-            if request_id in self._seen:
-                return self._seen[request_id].value
-            self._refuse_unseen(request_id)  # a late copy from the clipboard is not wanted
-            self._note_number(request_id)
-            return "unknown" if self._forgot else "not_received"
+        try:
+            with self._lock:
+                if given_up := self._give_up(request_id):
+                    return given_up
+                if request_id in self._seen:
+                    return self._seen[request_id].value
+                self._refuse_unseen(request_id)  # a late copy from the clipboard is not wanted
+                self._note_number(request_id)
+                return "unknown" if self._forgot else "not_received"
+        finally:
+            self._tell_dropped()
 
     def _give_up(self, request_id: str) -> str:
         """Under the lock: "cancelled" or "opening" for the waiting or running request, "" for any other."""
@@ -371,19 +422,25 @@ class SearchReceiver:
         has made, and only those with the ids `wanted` are for the order RIS shows now.
 
         That calls off its other searches, unless they are later than `upto`: such a one was made after this
-        message. Requests of another sender are left alone, because the right PC knows nothing about them."""
+        message. It is remembered, because one of them may still be on the clipboard or on its way.
+
+        Searches of another sender are called off too: the right PC has been started again since and does not
+        want them. One without a sender is another program's, which the right PC knows nothing about."""
         if not valid_sender(sender):
             return
+        said = _Told(sender, upto, frozenset(
+            rid for rid in wanted if (origin := origin_of(rid)) is not None and origin.sender == sender))
         with self._lock:
+            self._told = self._told.and_then(said)
             newest = self._newest_numbers
             if not newest or next(reversed(newest)) != sender:
                 newest[sender] = newest.pop(sender, 0)
                 self._keep_order()
             for request in (self._waiting and self._waiting.request, self._running):
                 origin = origin_of(request.request_id) if request is not None else None
-                if origin is not None and origin.sender == sender and origin.number <= upto:
-                    if request.request_id not in wanted:
-                        self._give_up(request.request_id)
+                if origin is not None and (origin.sender != sender or self._told.called_off(request.request_id)):
+                    self._give_up(request.request_id)
+        self._tell_dropped()
 
     def poll_clipboard(self) -> None:
         """Call regularly from one thread while enabled."""
@@ -423,6 +480,12 @@ class SearchReceiver:
     def _take(self, packet: str, arrival: _Arrival | None = None) -> str:
         """`arrival`: when it was put on the clipboard; None for a message that came by COM just now."""
         try:
+            return self._decide(packet, arrival)
+        finally:
+            self._tell_dropped()
+
+    def _decide(self, packet: str, arrival: _Arrival | None) -> str:
+        try:
             request = decode_request(packet)
         except PacketError as exc:
             return self._refuse_bad(packet, str(exc))
@@ -433,6 +496,9 @@ class SearchReceiver:
                 return _ACKS[self._seen[request.request_id]]
             if self._outdated(request):
                 return "stale"
+            if self._told.called_off(request.request_id):  # by a pong that overtook it
+                self._refuse_unseen(request.request_id)
+                return _ACKS[self._seen[request.request_id]]
             now = self._clock()
             arrival = arrival or _Arrival(now, now)
             since = self._sent_since(request, arrival)
@@ -444,7 +510,7 @@ class SearchReceiver:
                     expired = _EXPIRED_BY_STAMP
                 self._refuse_unseen(request.request_id)
                 self._note_number(request.request_id)
-                self._call_off()  # too late itself, but RIS has left the order that is being searched for
+                self._call_off("superseded")  # too late itself, but RIS has left the order that is searched for
             else:
                 self._newest_ticks = request.ticks
                 self._note_number(request.request_id)
@@ -457,7 +523,7 @@ class SearchReceiver:
                     return "busy"
                 self._remember(request.request_id, _Past.MAY_HAVE_OPENED)
                 if self._running is not None:
-                    self._call_off()
+                    self._call_off("superseded")
                     self._waiting = taken
                     return "accepted"
                 control = self._begin(taken)
@@ -499,7 +565,8 @@ class SearchReceiver:
     def _keep_order(self) -> None:
         """Under the lock, but this only hands it over."""
         if self._order is not None:
-            self._order.save(NewestSearch(self._newest_ticks, tuple(self._newest_numbers.items())))
+            done = tuple(islice(reversed(self._seen), KEPT_IDS))[::-1]
+            self._order.save(NewestSearch(self._newest_ticks, tuple(self._newest_numbers.items()), done))
 
     def _begin(self, taken: _Taken) -> SearchControl:
         """Under the lock: this is now the running one."""
@@ -513,11 +580,16 @@ class SearchReceiver:
         self._remember(rid, _Past.UNKNOWN if self._forgot else _Past.NOT_OPENED)
 
     def _remember(self, rid: str, past: _Past) -> None:
+        """Under the lock: this id has had its turn, also for the next run of the program. Not called for one
+        that was only refused for now, for example as "busy": it may be sent again."""
+        new = rid not in self._seen
         self._seen[rid] = past
         self._seen.move_to_end(rid)
         while len(self._seen) > _REMEMBERED_IDS:
             self._seen.popitem(last=False)
             self._forgot = True
+        if new:
+            self._keep_order()
 
     def _skip_clipboard(self) -> None:
         """Whatever is on the clipboard now was not meant for this moment."""
@@ -567,5 +639,6 @@ class SearchReceiver:
                 # A human has to look at SecurView before anything else is clicked
                 self._enabled = False
                 self._drop_waiting()
+        self._tell_dropped()
         # Still the running one: a request that arrives now waits for this worker
         self._notify(ReceiverEvent("finished", request, outcome))

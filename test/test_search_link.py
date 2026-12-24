@@ -1027,8 +1027,13 @@ def test_pong_tells_the_clock_and_only_the_answer_to_this_ping_counts(cable) -> 
     assert abs(search_packet.utc_ticks() - ticks) < 5 * 10_000_000 and 0 <= delay < 0.2
 
     class Channel:
+        stream = "a"
+
         def __init__(self, change) -> None:
             self.change = change
+
+        def note_peer(self, _peer) -> None:
+            pass
 
         def request(self, frame, matches, _timeout):
             pong = {"type": "pong", "app": serial_link.APP_RIGHT_ID, "n": frame["n"], "clock": 5, **self.change}

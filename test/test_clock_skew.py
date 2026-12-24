@@ -67,6 +67,22 @@ def computers(monkeypatch):
 # ---------------------------------------------------------------- new requests
 
 
+@pytest.mark.parametrize("minutes", [-20, -15, -11, 11, 15, 20])
+@pytest.mark.parametrize("route", ["com", "clipboard"])
+def test_with_com_there_is_no_limit_to_the_difference(computers, minutes, route) -> None:
+    b = computers(minutes * 60.0)
+    b.pong()
+    for held_up, taken in ((0.0, True), (50.0, True), (70.0, False)):
+        text = b.send()
+        b.now += held_up
+        if route == "com":
+            assert (b.receiver.submit(text) == "accepted") is taken
+            b.work()
+        else:
+            assert b.paste(text) is taken
+    assert all("逾時" in text for text in b.rejected()) and len(b.rejected()) == 1
+
+
 @pytest.mark.parametrize("ahead", [*ALMOST_TEN_MINUTES, -603.0, 603.0, -5000.0, 5000.0])
 @pytest.mark.parametrize("held_up, taken", [(0.0, True), (8.0, True), (59.0, True), (61.0, False), (599.0, False)])
 def test_com_goes_by_the_right_pcs_own_clock(computers, ahead, held_up, taken) -> None:
