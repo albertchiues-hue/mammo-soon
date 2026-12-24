@@ -158,6 +158,10 @@ class ScreeningDialog(BenignDialog):
         self.prior_reference.setWordWrap(True)
         self.prior_reference.hide()
         layout.insertWidget(3, self.prior_reference)
+        # What the workstation says about findings that have not been sent. It never keeps anyone from writing
+        self.left_status = QLabel("正在確認左機有無未送出的病灶…")
+        self.left_status.setWordWrap(True)
+        layout.insertWidget(layout.count() - 1, self.left_status)  # above the buttons
         density_row = QHBoxLayout()
         density_row.addWidget(QLabel("乳房密度"))
         self.density = density_selector(self)
@@ -183,6 +187,11 @@ class ScreeningDialog(BenignDialog):
         self.extra.textChanged.connect(self.refresh_preview)
         self.copy_button.setText("確認寫入 RIS  Enter")
         self.refresh_preview()
+
+    def show_left(self, text, warning):
+        """`warning`: there may be findings on the workstation for this report."""
+        self.left_status.setText(("⚠ " if warning else "") + text)
+        self.left_status.setStyleSheet("color: #DC2626; font-weight: 600;" if warning else "")
 
     def _confirm_apply_prior(self, result) -> bool:
         reply = QMessageBox.question(

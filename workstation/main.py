@@ -14,6 +14,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 from workstation import __version__
+from workstation.com_answers import Entry, answer_screen, answer_status, read_chart_numbers
 from workstation.config import load_config, save_config
 from workstation.ocr_engine import (
     MonitorInfo,
@@ -208,6 +209,9 @@ class WorkstationApp:
         self.events: queue.Queue[str] = queue.Queue()
 
         from workstation.auto_retrieval import AutoRetrieval
+        from workstation.com_menu import ComMenu
+        from workstation.search_order_store import SearchOrderStore
+        from workstation.search_receiver import SearchReceiver
         from workstation.serial_link import WorkstationComLink
         from workstation.ui_popup import PopupWindow
 
@@ -247,9 +251,21 @@ class WorkstationApp:
             unsent=lambda: self.popup.has_staged_findings,
             settings_open=lambda: self._calibrate_dlg is not None,
             notify=self._show_notification,
+            receiver=lambda run, notify: SearchReceiver(run, notify, order=SearchOrderStore()),
             parent=self.qt_app,
         )
         menu.addMenu(self.auto_retrieval.menu)
+        self.com_menu = ComMenu(
+            self.com_link, self._uses_com,
+            lambda text, warning: self._show_notification(text, warning, "左右機連線"), parent=self.qt_app,
+        )
+        menu.addMenu(self.com_menu.menu)
+        self._entry = Entry()
+        self.com_link.answer("status", answer_status(lambda: self._entry))
+        self.com_link.answer("screen", answer_screen(
+            lambda: read_chart_numbers(dict(self.config)),
+            lambda: self._entry.open or self.auto_retrieval.receiver.searching,
+        ))
         menu.addSeparator()
         menu.addAction(act_quit)
         self._tray.setContextMenu(menu)
@@ -263,6 +279,25 @@ class WorkstationApp:
         self._poll_timer.timeout.connect(self._poll_events)
         self._poll_timer.start(30)
         self.auto_retrieval.restore()
+        self._connect()
+
+    def _uses_com(self) -> bool:
+        return str(self.config.get("transport")) != "clipboard"
+
+    def _connect(self) -> None:
+        """Stay connected as long as the program runs. That does not take any searches: only the tray menu
+        switches receiving on."""
+        self.com_link.keep_connected(str(self.config.get("serial_port") or "auto") if self._uses_com() else None)
+
+    def _open_right_report(self) -> None:
+        """Asks the right PC to open its BI-RADS window. It writes nothing by itself."""
+
+        def work() -> None:
+            answer = self.com_link.ask("window", 1.0)
+            if answer is None or answer.get("status") != "ok":
+                self.events.put("no_right_report")
+
+        threading.Thread(target=work, daemon=True, name="MammoRightReport").start()
 
     def _on_tray_activated(self, reason) -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
@@ -312,10 +347,12 @@ class WorkstationApp:
             self._mouse_listener = None
 
         hk = _to_pynput_hotkey(self.config.get("hotkey", "Ctrl+S"))
+        keys = {hk: lambda: self.events.put("trigger")}
+        report_key = str(self.config.get("report_hotkey") or "")
+        if report_key and _to_pynput_hotkey(report_key) != hk:
+            keys[_to_pynput_hotkey(report_key)] = lambda: self.events.put("right_report")
         try:
-            self._key_listener = keyboard.GlobalHotKeys(
-                {hk: lambda: self.events.put("trigger")}
-            )
+            self._key_listener = keyboard.GlobalHotKeys(keys)
             self._key_listener.daemon = True
             self._key_listener.start()
         except Exception:
@@ -337,6 +374,7 @@ class WorkstationApp:
                 pass
 
     def _poll_events(self) -> None:
+        self._entry = self.popup.entry
         try:
             while True:
                 ev = self.events.get_nowait()
@@ -345,6 +383,12 @@ class WorkstationApp:
                     self.popup.trigger_at_cursor(mx, my)
                 elif ev == "settings":
                     self._open_settings()
+                elif ev == "right_report":
+                    self._open_right_report()
+                elif ev == "no_right_report":
+                    self._show_notification(
+                        "右機沒有開啟報告視窗：序列線未連線，或右機程式沒有回應。", True, "左右機連線"
+                    )
                 elif ev == "quit":
                     self._shutdown()
                     return
@@ -400,12 +444,14 @@ class WorkstationApp:
         if any(self.config.get(key) != value for key, value in current.items()):
             self._save_config_keys(current)
         self.auto_retrieval.config_changed()
+        self._connect()
         self._bind_listeners()
         self.popup.apply_config(self.config)
         self._tray.setToolTip(f"乳攝結構化小工具 v{__version__} ({self.config.get('hotkey', 'Ctrl+S')})")
 
     def _shutdown(self) -> None:
         self._poll_timer.stop()
+        self.com_menu.stop()
         self.auto_retrieval.shutdown()
         for listener in (self._key_listener, self._mouse_listener):
             if listener is not None:

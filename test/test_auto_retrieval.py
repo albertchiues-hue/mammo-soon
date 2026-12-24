@@ -50,6 +50,17 @@ class Link:
     def close(self) -> None:
         self.closed, self.handle = True, None
 
+    def answer(self, what, answerer) -> None:
+        self.answers = {**getattr(self, "answers", {}), what: answerer}
+
+    def knows(self, what) -> bool:
+        return what in getattr(self, "replies", {})
+
+    def ask(self, what, _timeout_s, **fields):
+        """No right PC, or an older one. A test may give answers in `replies`."""
+        self.asked = [*getattr(self, "asked", []), (what, fields)]
+        return getattr(self, "replies", {}).get(what)
+
 
 class Rig:
     def __init__(self, cal, folder, **config) -> None:

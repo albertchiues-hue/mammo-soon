@@ -25,12 +25,16 @@ if __package__ in (None, ""):
 
 from app import __version__, handoff_progress
 from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, data_dir, is_radiologist_allowed, load_config, save_config
+from app.com_answers import CaseAnswers
 from app.image_request import ImageRequester, ImageRequestService, no_com
+from app import left_pc
+from app.left_pc import LeftQuestion
 from app.odt_exporter import generate_odt_bytes
 from app.report_generator import build_form_data, generate_birads_report
 from app.stats_store import StatsStore
 from bridge import mammo_ris_inject, ris_bridge_setup, ris_private_jre
 from workstation.clipboard_win import get_clipboard_text
+from workstation.link_health import skew_reminder, write_diagnostics
 from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta, payload_key
 from workstation.serial_link import SerialReceiverManager
 
@@ -276,6 +280,9 @@ class RightPcController:
     _handoff_board = None
     _assistant_window = None  # may have a RIS temp-save under way
     _image_box = None  # the warnings of the image service that wait for the user
+    _serial_mgr = None
+    _left_box = None  # findings left on the workstation when a report was written
+    _told_of_old_left = _told_of_clocks = False
 
     def __init__(self, *, minimized: bool = False) -> None:
         from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -287,6 +294,8 @@ class RightPcController:
             priorClosed = Signal(bool)
             payloadReceived = Signal(str, str, object)
             imageStatus = Signal(str, bool)
+            leftAnswered = Signal(object, object)  # what to do with them, and the answers of the workstation
+            reportWanted = Signal()  # by the hotkey on the workstation
 
         _set_dpi_aware()
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -361,6 +370,8 @@ class RightPcController:
         self._image_toggle.setCheckable(True)
         self._image_toggle.triggered.connect(self._toggle_images)
         self._image_again = image_menu.addAction("重送目前檢單")
+        image_menu.addSeparator()
+        image_menu.addAction("立即停止左機自動換片").triggered.connect(lambda _=False: self._stop_left())
 
         stats_act = QAction("篩檢統計查詢", menu)
         stats_act.triggered.connect(self._open_stats)
@@ -370,9 +381,17 @@ class RightPcController:
         test_ris_act.triggered.connect(self._test_ris_popup)
         menu.addAction(test_ris_act)
 
+        self._left_status = QAction("左機：未連線", menu)
+        self._left_status.setEnabled(False)
+        menu.addAction(self._left_status)
+
         serial_act = QAction("查看序列埠連線狀態", menu)
         serial_act.triggered.connect(self._serial_status_popup)
         menu.addAction(serial_act)
+
+        diagnose_act = QAction("匯出連線診斷檔（不含病人資料）", menu)
+        diagnose_act.triggered.connect(lambda _=False: self._export_diagnostics())
+        menu.addAction(diagnose_act)
 
         repair_act = QAction("安裝／修復 Java RIS 外掛", menu)
         repair_act.triggered.connect(self._repair_java_popup)
@@ -438,10 +457,9 @@ class RightPcController:
             self._on_serial_payload_bg,
             port_setting=str(self.config.get("serial_port") or "auto"),
             payload_state=self._payload_state,
+            order_state=lambda: self._image_service.order_state,
+            answers=self._com_answers(),
         )
-        if self.config.get("serial_enabled", True):
-            self._serial_mgr.start()
-
         self._ui_bridge.imageStatus.connect(self._show_image_status)
         self._image_service = ImageRequestService(
             ImageRequester(
@@ -449,6 +467,16 @@ class RightPcController:
             ),
             self._ui_bridge.imageStatus.emit,
         )
+        if self.config.get("serial_enabled", True):  # it answers for the image service from the start
+            self._serial_mgr.start()
+        self._ui_bridge.leftAnswered.connect(
+            lambda done, answers: done(answers), Qt.ConnectionType.QueuedConnection
+        )
+        self._ui_bridge.reportWanted.connect(self._open_benign, Qt.ConnectionType.QueuedConnection)
+        self.window.ask_screen = self._ask_screen
+        self._left_timer = QTimer(self.qt_app)
+        self._left_timer.timeout.connect(self._refresh_left)
+        self._left_timer.start(1000)
         self._image_again.triggered.connect(self._image_service.send_again)
         self._apply_image_setting()
 
@@ -491,6 +519,8 @@ class RightPcController:
             self._image_status.setText(text)
         if self._closing:
             return  # quit() asks for the warnings nobody has acknowledged itself and waits for that
+        if self._image_box is not None:
+            self._show_image_warnings()  # one of them may have been answered meanwhile
         if problem:  # also after switching off: the last search may not have been called off
             self.tray.showMessage("PACS 自動換病例號", text)
             self._show_image_warnings()
@@ -549,6 +579,92 @@ class RightPcController:
             return "no_listener"
         return self._serial_mgr.cancel_search(request_id, by_clipboard)
 
+    # --- the workstation, over COM ---
+    def _com_answers(self) -> dict:
+        """What the workstation may ask. On the threads that read the ports."""
+        case = CaseAnswers()
+
+        def is_open(msg, reply) -> None:
+            reply(status=self._image_service.check_open(str(msg.get("id") or "")))
+
+        def result(msg, reply) -> None:
+            reply(status="ok")
+            self._image_service.note_result(
+                str(msg.get("id") or ""), str(msg.get("status") or ""), msg.get("check") is True
+            )
+
+        def window(_msg, reply) -> None:
+            reply(status="closing" if self._closing else "ok")
+            if not self._closing:
+                self._ui_bridge.reportWanted.emit()  # opens the window and nothing else
+
+        return {"open": is_open, "result": result, "case": case.case, "draft": case.draft, "window": window}
+
+    def _ask_left(self, what: str, timeout_s: float, done=None, **fields) -> LeftQuestion:
+        """`done(answers)` is called on the GUI thread."""
+        manager = self._serial_mgr
+        if manager is None or not self.config.get("serial_enabled", True):
+            return LeftQuestion(None, what, timeout_s, done or (lambda _answers: None))
+        told = (lambda answers: self._ui_bridge.leftAnswered.emit(done, answers)) if done is not None else (
+            lambda _answers: None)
+        return LeftQuestion(manager.ask, what, timeout_s, told, **fields)
+
+    def _ask_screen(self, patient_id: str) -> LeftQuestion:
+        return self._ask_left("screen", left_pc.SCREEN_ANSWER_S, pid=patient_id)
+
+    def _refresh_left(self) -> None:
+        enabled = bool(self.config.get("serial_enabled", True))
+        peers = self._serial_mgr.peers() if enabled else []
+        self._left_status.setText(left_pc.describe_left(peers, enabled))
+        if self._closing:
+            return
+        if not self._told_of_old_left and any(left.peer.old for left in peers):
+            self._told_of_old_left = True  # a reminder only: searches go on
+            self.tray.showMessage(APP_TITLE, left_pc.OLD_LEFT)
+        clocks = next(filter(None, (skew_reminder(left.skew_s) for left in peers)), "")
+        if clocks and not self._told_of_clocks:
+            self._told_of_clocks = True
+            self.tray.showMessage(APP_TITLE, clocks)
+
+    def _stop_left(self) -> None:
+        """Only makes the workstation more careful. Receiving can be switched on again there alone."""
+        self._ask_left("stop", left_pc.QUICK_ANSWER_S, self._left_stopped)
+
+    def _left_stopped(self, answers) -> None:
+        text, look = left_pc.describe_stop(answers)
+        self.tray.showMessage("PACS 自動換病例號", text)
+        if look:
+            self._show_left_warning(text)
+
+    def _show_left_warning(self, text: str) -> None:
+        """Stays in front until closed, but holds up nothing and does not take the focus."""
+        from PySide6.QtCore import Qt
+
+        if self._left_box is not None:
+            self._left_box.close()
+        box = self._QMessageBox(self._QMessageBox.Icon.Warning, "左機", text)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        box.setModal(False)
+        box.finished.connect(lambda _=0: setattr(self, "_left_box", None))
+        self._left_box = box
+        box.show()
+
+    def _export_diagnostics(self) -> None:
+        manager = self._serial_mgr
+        try:
+            path = write_diagnostics(
+                data_dir(), "right", __version__, {port: s.snapshot() for port, s in manager.stats().items()},
+                enabled=bool(self.config.get("serial_enabled", True)),
+                workstations=[{"port": left.port, "version": left.peer.version, "state": left.peer.state}
+                              for left in manager.peers()],
+            )
+        except OSError as exc:
+            self._QMessageBox.warning(self.window, APP_TITLE, f"無法寫入診斷檔（{type(exc).__name__}）。")
+            return
+        self._QMessageBox.information(self.window, APP_TITLE, f"診斷檔已存到：\n{path}")
+
     def _clipboard_consumed(self, seq: int) -> bool | None:
         """On the image service's thread: has _poll_clipboard dealt with this clipboard change?"""
         if not self.config.get("auto_clipboard", True):
@@ -596,9 +712,21 @@ class RightPcController:
             self._benign_dialog.loader.load(demo["patientId"], mammo_ris_inject.order_accession(demo),
                                             demo.get("examDate", ""), demo.get("imageAccession", ""),
                                             bool(demo.get("screenAccession")))
+        self._look_for_staged(self._benign_dialog, case[0])
         self._benign_dialog.showNormal()
         self._benign_dialog.raise_()
         self._benign_dialog.activateWindow()
+
+    def _look_for_staged(self, dialog, pid) -> None:
+        """Say in the dialog whether the workstation has findings that were not sent."""
+        self._staged_look = look = object()
+
+        def show(answers) -> None:
+            if self._staged_look is look:  # not a late answer from before the window was opened again
+                dialog.show_left(*left_pc.describe_staged(answers, pid))
+
+        dialog.show_left("正在詢問左機有無未送出的病灶…", False)
+        self._ask_left("status", left_pc.QUICK_ANSWER_S, show)
 
     @staticmethod
     def _exam_key(state):
@@ -648,6 +776,10 @@ class RightPcController:
         case = self._exam_key(original)
         if not dialog.isVisible() or self._route_structured(case):
             return False
+        # Both are answered while RIS is read. Findings on the workstation only bring a warning, also when
+        # nobody can tell; another patient on its screen is asked about before anything is written
+        staged_left = self._ask_left("status", left_pc.QUICK_ANSWER_S)
+        screen = self._ask_screen(original["patientId"])
         current = mammo_ris_inject.read_ris_patient_demographics()
         if (not self._on_screen(current, case) or current.get("examDate") != demo.get("examDate")
                 or current.get("orderName") != demo.get("orderName")
@@ -661,6 +793,9 @@ class RightPcController:
             return False
         if getattr(dialog, "prior_clash", ""):  # whatever role this computer has, see _claim_ris()
             self._QMessageBox.warning(dialog, APP_TITLE, dialog.prior_clash + "未注入。")
+            return False
+        on_screen = left_pc.screen_verdict(screen.wait(left_pc.SCREEN_ANSWER_S))
+        if on_screen == "mismatch" and not (self._write_despite_screen(dialog) and dialog.isVisible()):
             return False
         if not self.window._claim_ris(dialog.loader, getattr(dialog, "current_prior_case", None), current, dialog):
             return False
@@ -695,8 +830,27 @@ class RightPcController:
             return False
         if self.window._claimed_case:
             dialog._handoff_recorder.mark(*self.window._claimed_case, "sent")
-        self.tray.showMessage(APP_TITLE, "已寫入 RIS，請確認後自行存檔。")
+        self._tell_written(staged_left.wait(left_pc.QUICK_ANSWER_S), original["patientId"], on_screen)
         return True
+
+    def _write_despite_screen(self, dialog) -> bool:
+        buttons = self._QMessageBox.StandardButton
+        return self._QMessageBox.question(
+            dialog, APP_TITLE, left_pc.SCREEN_MISMATCH + "\n\n仍要把這份報告寫入 RIS 嗎？",
+            buttons.Yes | buttons.No, buttons.No,
+        ) == buttons.Yes
+
+    def _tell_written(self, left, pid, on_screen) -> None:
+        """The report is in RIS. What the workstation says about it comes with that, and holds up nothing."""
+        text, warning = left_pc.describe_staged(left, pid)
+        notes = ["已寫入 RIS，請確認後自行存檔。"]
+        if warning or left_pc.staged_unknown(left):
+            notes.append(text)
+        if left and on_screen != "match":
+            notes.append("左機畫面上的病人未能核對。" if on_screen == "unsure" else left_pc.SCREEN_MISMATCH)
+        self.tray.showMessage(APP_TITLE, "\n".join(notes))
+        if warning:
+            self._show_left_warning("BI-RADS 1/2 報告已寫入 RIS。" + text)
 
     def show_window(self) -> None:
         if self._closing:
@@ -891,11 +1045,14 @@ class RightPcController:
         if not self.config.get("serial_enabled", True):
             self._QMessageBox.information(self.window, APP_TITLE, "目前設定為停用 USB 序列線接收。")
             return
-        ports = self._serial_mgr.active_ports()
+        ports, stats = self._serial_mgr.active_ports(), self._serial_mgr.stats()
+        lines = [left_pc.describe_left(self._serial_mgr.peers())]
         if ports:
-            msg = f"USB 序列線監聽中：{', '.join(ports)}"
+            lines.append(f"右機已開啟的序列埠：{', '.join(ports)}（已開啟不代表左機在線）")
+            lines += [f"{port}：{stats[port].summary()}" for port in ports if port in stats]
         else:
-            msg = "目前未偵測到可用序列埠（僅監聽剪貼簿）"
+            lines.append("目前未偵測到可用序列埠（僅監聽剪貼簿）")
+        msg = "\n".join(lines)
         self._QMessageBox.information(self.window, APP_TITLE, msg)
 
     def _ris_bridge_install_loop(self) -> None:
@@ -979,6 +1136,9 @@ class RightPcController:
         self._image_service.stop()
         self._clip_timer.stop()
         self._ris_timer.stop()
+        self._left_timer.stop()
+        if self._left_box is not None:
+            self._left_box.close()
         self._stop_handoff()
         self._benign_key.set_enabled(False)
         self._close_screening()

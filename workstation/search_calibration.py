@@ -106,17 +106,17 @@ _STAMP_FIELDS = ("list_button_stamp", "dialog_button_stamp")
 _PROGRAM_FIELDS = ("list_program", "dialog_program", "viewer_program")
 
 
-def _folder() -> Path:
+def local_folder() -> Path:
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
     return Path(base) / "MammoSoon"
 
 
 def calibration_path() -> Path:
-    return _folder() / "auto-retrieval-calibration.json"
+    return local_folder() / "auto-retrieval-calibration.json"
 
 
 def trial_calibration_path() -> Path:
-    return _folder() / "LocalSearchTrial-v1.xml"
+    return local_folder() / "LocalSearchTrial-v1.xml"
 
 
 def to_json(cal: Calibration) -> str:

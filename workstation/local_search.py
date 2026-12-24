@@ -48,6 +48,7 @@ class SearchSuperseded(SearchStopped):
 
 
 _MOVED_ON = "RIS 已換下一筆或接收已暫停，略過這次開片。"
+_LEFT_IN_RIS = "右機回覆 RIS 已不是同一筆，略過這次開片。"
 
 
 # ---------------------------------------------------------------- text
@@ -293,12 +294,15 @@ class LocalSearch:
         superseded: Callable[[], bool] = lambda: False,
         may_open: Callable[[], bool] = lambda: True,
         begin_opening: Callable[[], bool] | None = None,
+        ris_has_left: Callable[[], bool] = lambda: False,
     ) -> SearchOutcome:
         """`may_open` is asked again before each click on the patient: the user may switch opening
         off during the search. `begin_opening` is the last question before the first click; False
-        means called off, and after True nobody may report the search as cancelled any more."""
+        means called off, and after True nobody may report the search as cancelled any more.
+        `ris_has_left` asks the right PC and may take a moment, so it comes before the mouse is moved to
+        the patient. Only True, its express word that RIS shows another order, ends the search."""
         run = _Run(self._desk, self._read_line, self._t, cal, request, superseded, may_open,
-                   begin_opening or (lambda: not superseded()))
+                   begin_opening or (lambda: not superseded()), ris_has_left)
         try:
             summary, detail = run.execute(open_images)
             return SearchOutcome(
@@ -321,7 +325,7 @@ class LocalSearch:
 class _Run:
     def __init__(self, desk: Desktop, read_line: LineReader, timing: Timing, cal: Calibration,
                  request: SearchRequest, superseded: Callable[[], bool], may_open: Callable[[], bool],
-                 begin_opening: Callable[[], bool]) -> None:
+                 begin_opening: Callable[[], bool], ris_has_left: Callable[[], bool]) -> None:
         self.desk = desk
         self.read_line = read_line
         self.t = timing
@@ -330,6 +334,7 @@ class _Run:
         self.superseded = superseded
         self.may_open = may_open
         self.begin_opening = begin_opening
+        self.ris_has_left = ris_has_left
         self.touched = False   # a key or click has been sent
         self.clicks = 0        # clicks on the patient row
         self.marks: dict[str, float] = {}
@@ -610,6 +615,9 @@ class _Run:
             self.guard(window)
             self.check(on_target(), "滑鼠位置改變或反白列被遮住，停止點擊。")
 
+        if self.ris_has_left():
+            raise SearchSuperseded(_LEFT_IN_RIS)
+        self.mark("asked")
         self.guard(window)
         self.check(self.desk.move(point), "反白列滑鼠定位失敗，未開片。")
         deadline = self.desk.now() + self.t.pointer_timeout

@@ -340,8 +340,9 @@ class SettingsDialog(QDialog):
         self._rad_combo.setCurrentText(str(cfg.get("default_radiologist") or DEFAULT_RADIOLOGIST))
         lay.addWidget(self._rad_combo)
 
-        self._serial_chk = QCheckBox("啟用 USB 序列線自動接收左側病灶（優先於剪貼簿）", self)
+        self._serial_chk = QCheckBox("啟用 USB 序列線（接收左機病灶、叫片與取消、查詢左機狀態）", self)
         self._serial_chk.setChecked(bool(cfg.get("serial_enabled", True)))
+        self._serial_chk.setToolTip("關閉後，叫片與病灶只能走剪貼簿，也無法取消叫片、確認左機狀態或遠端停止。")
         lay.addWidget(self._serial_chk)
 
         port_row = QHBoxLayout()
@@ -1934,6 +1935,20 @@ class RightPcMainWindow(QWidget):
             return "append"
         return None
 
+    ask_screen = None  # asks the workstation whose images it shows: LeftQuestion for a chart number
+
+    def _write_despite_screen(self, question) -> bool:
+        """Asks only when the workstation certainly shows another patient."""
+        from app.left_pc import SCREEN_ANSWER_S, SCREEN_MISMATCH, screen_verdict
+
+        if screen_verdict(question.wait(SCREEN_ANSWER_S)) != "mismatch":
+            return True
+        reply = QMessageBox.question(
+            self, "左機畫面是其他病人", SCREEN_MISMATCH + "\n\n仍要把這份報告寫入 RIS 嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def finish_and_submit(self) -> bool:
         """Submit to RIS independently of the order-specific ODT upload."""
         if not self._validate_before_output(require_pid=True):
@@ -1982,6 +1997,7 @@ class RightPcMainWindow(QWidget):
         self._refresh_stats_pill()
 
         # 5. Inject into RIS Exam box if radiologist allowed & checkbox enabled
+        screen = self.ask_screen(pinfo["patientId"]) if self.ask_screen is not None else None
         ris_msg = ""
         ris_tone = "success"
         injected = unconfirmed = False
@@ -1990,6 +2006,8 @@ class RightPcMainWindow(QWidget):
         other = self._other_order(shown)
         if other:
             ris_msg, ris_tone = other, "warning"
+        elif inject and screen is not None and not self._write_despite_screen(screen):
+            ris_msg, ris_tone = "左機畫面是其他病人，已取消注入 RIS", "warning"
         elif inject and not self._claim_ris(self._prior_loader, self._current_prior_case, shown):
             ris_msg = "已取消注入 RIS"
             ris_tone = "warning"

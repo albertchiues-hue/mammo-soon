@@ -134,6 +134,7 @@ class OrderWatcher:
         self._since = 0.0
         self._confirmed = False  # the candidate has been read the same for long enough
         self._empty_since: float | None = None  # RIS has certainly shown no order since then
+        self._empty = False  # and that has been so for long enough
         self._previous: RisOrder | None = None  # the last confirmed one, also after RIS closed it
         self._first_reading = True
         self._undecided = False  # the open order has neither been sent nor ruled out
@@ -153,6 +154,11 @@ class OrderWatcher:
         """The order RIS shows now, confirmed since the last reading that said anything else."""
         return self.current if self._confirmed else None
 
+    @property
+    def nothing_open(self) -> bool:
+        """RIS shows no order now, confirmed in the same way. Neither this nor `showing`: nobody can tell."""
+        return self._empty
+
     def observe(
         self, order: RisOrder | None, asked: float, answered: float | None = None, *, known: bool = True
     ) -> RisOrder | None:
@@ -166,15 +172,16 @@ class OrderWatcher:
         if order is None:
             self._candidate, self._confirmed = None, False
             if not known:
-                self._empty_since = None
+                self._empty_since, self._empty = None, False
                 return None
             self._first_reading = False
             if self._empty_since is None:
                 self._empty_since = answered
             elif asked - self._empty_since >= self._settle_s:
                 self.current = self._on_screen_at_start = None  # whatever opens next was opened just then
+                self._empty = True
             return None
-        self._empty_since = None
+        self._empty_since, self._empty = None, False
         if self._first_reading:
             # Already open before anyone asked for automatic retrieval
             self._on_screen_at_start = order.key

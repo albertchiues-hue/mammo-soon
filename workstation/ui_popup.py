@@ -24,8 +24,10 @@ from PySide6.QtWidgets import (
 
 from workstation import __version__
 from workstation.clipboard_win import set_clipboard_text
+from workstation.com_answers import Entry
 from workstation.config import save_config
 from workstation.serial_link import SerialSender, SerialSendResult
+from workstation.ris_check import RisCheck, RisView
 from workstation.ocr_engine import (
     CaptureResult,
     MeasurementCandidate,
@@ -195,6 +197,9 @@ class PopupWindow(QWidget):
         self._arrived.connect(self._on_arrived)
         self._answered.connect(self._on_answered)
         self._followed.connect(self._on_followed)
+        self._ris_check = RisCheck(
+            lambda *a, **k: self._serial_sender.ask(*a, **k), self._right_pc_knows, self)
+        self._ris_check.changed.connect(self._show_ris_view)
 
         self._apply_theme_and_scale(self._theme, 1.0)
         self.switch_tab("mass", relayout=False)
@@ -308,6 +313,18 @@ class PopupWindow(QWidget):
         body_lay.setContentsMargins(16, 12, 16, 12)
         body_lay.setSpacing(12)
 
+        # What the right PC says about this patient. To read only; nothing here goes into a field
+        self._ris_banner = RsBanner("danger", theme_name=self._theme, parent=self._body_content)
+        body_lay.addWidget(self._ris_banner)
+        self._draft_lbl = QLabel("", self._body_content)
+        self._draft_lbl.setObjectName("EmptyHint")
+        self._draft_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._draft_lbl.setWordWrap(True)
+        self._draft_lbl.hide()
+        body_lay.addWidget(self._draft_lbl)
+        self._draft_banner = RsBanner("warning", theme_name=self._theme, parent=self._body_content)
+        body_lay.addWidget(self._draft_banner)
+
         # 4 Finding Tabs
         self._tab_seg = RsSegmentedControl(_POPUP_TAB_LABELS, parent=self._body_content)
         self._tab_seg.changed.connect(lambda ft: self.switch_tab(ft, relayout=True))
@@ -371,6 +388,7 @@ class PopupWindow(QWidget):
             "病歷號 (PID)", placeholder="例: 0291880", parent=self._fields_host
         )
         self._pid_field.edit.textEdited.connect(self._on_pid_edited)
+        self._date_field.edit.textEdited.connect(lambda _t: self._compare_with_ris(typing=True))
 
         self._fields_flow.addWidget(self._dist_field)
         self._fields_flow.addWidget(self._size_field)
@@ -614,7 +632,8 @@ class PopupWindow(QWidget):
 
         for grp in self._groups.values():
             grp.refresh_theme(self._theme)
-        self._error_banner.refresh_theme(self._theme)
+        for banner in (self._error_banner, self._ris_banner, self._draft_banner):
+            banner.refresh_theme(self._theme)
         # Room for the side stripe on either edge of the header
         edge = max(16, round(8 * scale_mult) + 10)
         self._header.layout().setContentsMargins(edge, 11, edge, 10)
@@ -648,6 +667,11 @@ class PopupWindow(QWidget):
     def has_staged_findings(self) -> bool:
         """Findings of a patient that have not been sent, whether or not the window is open."""
         return bool(self._queue)
+
+    @property
+    def entry(self) -> Entry:
+        """For the right PC, see answer_status(). On the GUI thread."""
+        return Entry(len(self._queue), self.in_use, self._queue_case[0] if self._queue_case is not None else "")
 
     def trigger_at_cursor(self, mx: int, my: int) -> None:
         """Grab the PACS screen under physical (mx, my), then open the popup and run OCR.
@@ -683,6 +707,7 @@ class PopupWindow(QWidget):
         mult = compute_scale_multiplier(cfg.get("ui_scale", "auto"), dpr)
         self._apply_theme_and_scale(cfg.get("theme", "dark"), mult)
 
+        self._ris_check.clear()
         self._complete_staged_case()  # the fields still show the capture that ends now
         self._reset_current_fields(keep_side=False, relayout=False)
         self._measurements = []
@@ -751,6 +776,7 @@ class PopupWindow(QWidget):
         self._auto_fill_measurements()
         self._complete_staged_case()
         self._show_case_conflict()
+        self._compare_with_ris()
         if self.isVisible():
             self._fit_and_position(preserve_pos=True)
 
@@ -884,6 +910,7 @@ class PopupWindow(QWidget):
 
     def _refresh_side_banner(self, how: str = "手動選擇") -> None:
         """The banner must never contradict the side that will be sent, so it follows the chips."""
+        self._warn_of_removed_side()
         side, (ocr, source) = self._groups["side"].get(), self._ocr_side
         if side in _SIDE_LABELS:
             self._set_side_banner(side, source if side == ocr else how)
@@ -1614,6 +1641,28 @@ class PopupWindow(QWidget):
             self._set_error("")
         self._update_pid_badge(self._pid_field.text())
         self._show_case_conflict()
+        self._compare_with_ris(typing=True)
+
+    # --- what the right PC says about this patient ---
+    def _right_pc_knows(self, what: str) -> bool:
+        knows = getattr(self._serial_sender, "knows", None)  # a sender may be able to send only
+        return knows is not None and knows(what)
+
+    def _compare_with_ris(self, *, typing: bool = False) -> None:
+        """Early, so that nobody enters findings for another patient than the one in RIS. Sending is still
+        checked by the right PC."""
+        self._ris_check.look(self._pid_field.text(), self._date_field.text(), typing=typing)
+
+    def _show_ris_view(self, view: RisView) -> None:
+        self._ris_banner.set_message(view.problem)
+        self._draft_lbl.setText(f"助理備稿（僅供參考，不會填入病灶）\n{view.draft}" if view.draft else "")
+        self._draft_lbl.setVisible(bool(view.draft))
+        self._warn_of_removed_side()
+        if self.isVisible():
+            self._fit_and_position(preserve_pos=True)
+
+    def _warn_of_removed_side(self) -> None:
+        self._draft_banner.set_message(self._ris_check.view.side_problem(self._groups["side"].get()))
 
     def _update_pid_badge(self, pid_text: str) -> None:
         clean = pid_text.strip()

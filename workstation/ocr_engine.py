@@ -1537,6 +1537,12 @@ def grab_monitor_at(mx: int, my: int) -> ScreenGrab:
     )
 
 
+def read_monitor(monitor: MonitorInfo, engine: OcrEngine, det_max_dim: int = 1600) -> list[OcrBox]:
+    """All text on one monitor, as the first pass of analyze_image_2pass reads it."""
+    image = _grab_rgb({"left": monitor.left, "top": monitor.top, "width": monitor.width, "height": monitor.height})
+    return _ocr_detect_once(np.ascontiguousarray(image), engine, det_max_dim)
+
+
 def analyze_grab(grab: ScreenGrab, config: dict[str, Any], include_preview: bool = False) -> CaptureResult:
     """Run OCR analysis on a screen grab taken earlier with grab_monitor_at."""
     try:

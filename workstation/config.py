@@ -20,6 +20,8 @@ ZONE_MODE_LABELS = {
 }
 
 HOTKEY_CHOICES = ["Ctrl+S", "F2", "F3", "F4", "F6", "Alt+Q", "Ctrl+Shift+M"]
+# Opens the BI-RADS window on the right PC. Off unless chosen
+REPORT_HOTKEY_CHOICES = [("", "停用"), *((h, h) for h in ("F8", "F9", "Ctrl+Shift+R", "Ctrl+Alt+R"))]
 MOUSE_BUTTON_CHOICES = [
     ("none", "停用"),
     ("x1", "滑鼠側鍵 1 (X1 / Back)"),
@@ -49,6 +51,7 @@ UI_SCALE_CHOICES = [
 DEFAULT_CONFIG: dict[str, Any] = {
     "hotkey": "Ctrl+S",
     "mouse_button": "none",
+    "report_hotkey": "",
     "theme": "dark",
     "ui_scale": "auto",
     "transport": "serial_then_clipboard",

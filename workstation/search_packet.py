@@ -46,6 +46,7 @@ _UNIX_EPOCH_TICKS = 621_355_968_000_000_000  # DateTime(1970, 1, 1).Ticks
 _RE_IDENTIFIER = re.compile(r"[A-Za-z0-9-]{1,40}")
 _RE_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 _RE_ORDERED_ID = re.compile(r"([0-9a-f]{12})80008([0-9a-f]{15})")
+_RE_SENDER = re.compile(r"[0-9a-f]{12}")
 _RE_TICKS = re.compile(r"[0-9]{1,19}")
 _RE_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -73,6 +74,15 @@ class Origin(NamedTuple):
 
     sender: str
     number: int
+
+
+def this_sender() -> str:
+    """The name of this run of the program in its request ids."""
+    return _SENDER
+
+
+def valid_sender(value: object) -> bool:
+    return isinstance(value, str) and _RE_SENDER.fullmatch(value) is not None
 
 
 def new_request_id() -> str:

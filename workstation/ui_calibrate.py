@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from workstation.config import (
     HOTKEY_CHOICES,
+    REPORT_HOTKEY_CHOICES,
     MOUSE_BUTTON_CHOICES,
     THEME_CHOICES,
     TRANSPORT_CHOICES,
@@ -222,6 +223,16 @@ class CalibrateDialog(QDialog):
         port_row.addWidget(self._serial_test_btn)
         port_vl.addLayout(port_row)
         grid.addWidget(port_box, 2, 1)
+        self._report_hotkey_cb = self._make_labeled_combo(
+            grid, 3, 0, "開啟右機報告視窗的熱鍵", REPORT_HOTKEY_CHOICES, self._config.get("report_hotkey", ""), body
+        )
+        port_note = QLabel(
+            "除「僅使用剪貼簿」外，程式開著就會一直占用序列埠以保持連線；這不會開啟接收換片或自動開片。"
+            "找到線後建議指定 COM 編號，以免占用其他設備的埠。", body
+        )
+        port_note.setObjectName("SectionHint")
+        port_note.setWordWrap(True)
+        grid.addWidget(port_note, 3, 1)
 
         self._theme_cb.currentIndexChanged.connect(self._on_theme_combo_changed)
         self._scale_cb.currentIndexChanged.connect(self._on_scale_combo_changed)
@@ -551,6 +562,7 @@ class CalibrateDialog(QDialog):
     def _collect_config(self) -> dict[str, Any]:
         cfg = dict(self._config)
         cfg["hotkey"] = str(self._hotkey_cb.currentData() or "F2")
+        cfg["report_hotkey"] = str(self._report_hotkey_cb.currentData() or "")
         cfg["mouse_button"] = str(self._mouse_cb.currentData() or "none")
         cfg["theme"] = str(self._theme_cb.currentData() or "dark")
         cfg["ui_scale"] = str(self._scale_cb.currentData() or "auto")

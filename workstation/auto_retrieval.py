@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMenu, QMessageBox
 
+from workstation.com_answers import RESULT_RETRY_S, ResultReporter
 from workstation.local_search import LineReader, LocalSearch, SearchOutcome, rapidocr_line_reader
 from workstation.open_guard import OpenGuard
 from workstation.search_calibration import Calibration, load_calibration
@@ -19,10 +20,13 @@ from workstation.win_desktop import Desktop, WindowsDesktop
 # Set from the tray menu, so the settings window must not write back its older copy
 CONFIG_KEYS = ("auto_retrieval", "auto_open_images")
 _POLL_MS = 100
+# How long the right PC may take to say whether RIS still shows the order. It answers from its last reading
+OPEN_CHECK_S = 0.3
 
 
 class AutoRetrieval(QObject):
     _happened = Signal(object)
+    _halted = Signal(str)  # by the right PC, on the link's thread: what receiver.halt() said
 
     def __init__(
         self,
@@ -66,10 +70,19 @@ class AutoRetrieval(QObject):
         self._alert: QMessageBox | None = None
 
         self.receiver = receiver(self._search, self._happened.emit)
-        self._link.on_right_clock = self.receiver.note_clock  # on the link's threads
+        # All on the link's threads
+        self._link.on_right_clock = self.receiver.note_clock
+        self._link.on_right_order = self.receiver.note_order
+        self._link.retrieval_state = lambda: self.receiver.state
+        self._link.answer("stop", self._stop_for_right_pc)
+        self._results = ResultReporter(self._link.ask, self._link.knows)
         self._happened.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
+        self._halted.connect(self._stopped_by_right_pc, Qt.ConnectionType.QueuedConnection)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
+        self._results_timer = QTimer(self)
+        self._results_timer.setInterval(int(RESULT_RETRY_S * 1000))
+        self._results_timer.timeout.connect(self._retry_results)
 
         self.menu = QMenu("PACS 自動換病例號")
         self._act_status = QAction("未啟用", self.menu)
@@ -114,6 +127,23 @@ class AutoRetrieval(QObject):
         else:
             self._stop("未啟用")
             self._save_off("auto_retrieval")
+
+    def _stop_for_right_pc(self, _msg: dict[str, Any], reply: Callable[..., None]) -> None:
+        """On the link's reading thread. In effect at once; the menu and the settings follow. Only the user
+        here can switch it on again."""
+        said = self.receiver.halt()
+        reply(status=said)
+        self._halted.emit(said)
+
+    def _stopped_by_right_pc(self, said: str) -> None:
+        if self.receiver.enabled:
+            return  # switched on again here meanwhile
+        self._stop("已由右機停止")
+        self._save_off("auto_retrieval")
+        if said == "opening":
+            self._notify("右機要求停止自動換片，但已開始開啟影像。請核對 SecurView 目前的病人。", True)
+        elif said == "stopped":
+            self._notify("右機已停止自動換片。要恢復時，請在這台勾選「接收右機 RIS 換片」。", True)
 
     def _save_off(self, key: str) -> None:
         """Switched off stays off after a restart, also when the settings cannot be written."""
@@ -190,6 +220,7 @@ class AutoRetrieval(QObject):
     def shutdown(self) -> None:
         """Only signals; no thread is waited for."""
         self._timer.stop()
+        self._results_timer.stop()
         self.receiver.stop()
         self._link.close()
 
@@ -233,6 +264,11 @@ class AutoRetrieval(QObject):
         def may_open() -> bool:
             return not control.only_find and self._opens_images()
 
+        def ris_has_left() -> bool:
+            # No answer, no COM, an older right PC and "unknown" all leave it as it is without the question
+            answer = self._link.ask("open", OPEN_CHECK_S, id=request.request_id)
+            return answer is not None and answer.get("status") == "left"
+
         try:
             return LocalSearch(desktop, self._read_line).run(
                 self._calibration,
@@ -241,6 +277,7 @@ class AutoRetrieval(QObject):
                 superseded=control,
                 may_open=may_open,
                 begin_opening=control.begin_opening,
+                ris_has_left=ris_has_left,
             )
         finally:
             try:
@@ -252,10 +289,24 @@ class AutoRetrieval(QObject):
         if event.kind == "started":
             self._set_status("搜尋中…")
         elif event.kind == "rejected":
+            if event.request is not None:
+                self._tell_result(event.request.request_id, "expired")
             self._set_status(event.message)
             self._notify(f"未接受叫片訊息：{event.message}", True)
         elif event.outcome is not None:
+            if event.request is not None:
+                self._tell_result(
+                    event.request.request_id, event.outcome.status, not event.outcome.safe_to_continue
+                )
             self._finished(event.outcome)
+
+    def _tell_result(self, request_id: str, status: str, check_images: bool = False) -> None:
+        self._results.report(request_id, status, check_images)
+        self._results_timer.start()
+
+    def _retry_results(self) -> None:
+        if not self._results.retry():
+            self._results_timer.stop()
 
     def _finished(self, outcome: SearchOutcome) -> None:
         if not outcome.safe_to_continue:

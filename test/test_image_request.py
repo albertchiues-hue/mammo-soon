@@ -271,7 +271,7 @@ def test_com_success_leaves_the_clipboard_alone(status) -> None:
 
 
 @pytest.mark.parametrize(
-    "status", ["disabled", "no_listener", "write_failed", "ack_timeout", "paused", "busy", "invalid", "error"]
+    "status", ["no_listener", "write_failed", "ack_timeout", "busy", "error"]
 )
 def test_anything_else_falls_back_to_the_clipboard_with_the_same_id(status) -> None:
     post = Post(status)
@@ -304,7 +304,7 @@ def test_com_is_tried_again_while_the_clipboard_is_not_free() -> None:
 
 
 def test_unwatched_clipboard_must_be_quiet_for_two_seconds() -> None:
-    post = Post("disabled", consumed=lambda seq: None)
+    post = Post("no_listener", consumed=lambda seq: None)
     post.requester.request(confirm_row(row()))
     assert post.requester.step(0.0).status == "waiting"
     post.clip.copy("something new")
@@ -315,7 +315,7 @@ def test_unwatched_clipboard_must_be_quiet_for_two_seconds() -> None:
 
 @pytest.mark.parametrize("error", [OSError("busy"), clipboard_win.ClipboardChanged("changed")])
 def test_clipboard_errors_are_retried_then_given_up(error) -> None:
-    post = Post("disabled")
+    post = Post("no_listener")
     post.clip.error = error
     post.requester.request(confirm_row(row()))
     assert post.requester.step(0.0).status == "waiting"
@@ -323,7 +323,7 @@ def test_clipboard_errors_are_retried_then_given_up(error) -> None:
 
 
 def test_own_text_is_cleared_after_30_seconds_but_nobody_elses() -> None:
-    post = Post("disabled")
+    post = Post("no_listener")
     post.requester.request(confirm_row(row()))
     post.requester.step(0.0)
     post.requester.step(29.0)
@@ -430,7 +430,7 @@ def test_report_copied_right_after_our_request_is_not_overwritten(user32) -> Non
 
 
 def test_next_order_may_replace_our_own_unread_text_and_gets_a_new_id() -> None:
-    post = Post("disabled", consumed=lambda seq: seq == 10)
+    post = Post("no_listener", consumed=lambda seq: seq == 10)
     post.requester.request(confirm_row(row("1")))
     assert post.requester.step(0.0).sent
     post.requester.request(confirm_row(row("2")))
@@ -908,7 +908,8 @@ def test_closing_the_order_in_ris_calls_off_its_search(answer) -> None:
     assert s.post.cancelled == [request_id_of(s.post.packets[0])]
     assert s.said[-1][1] is (answer in ("opening", "no_listener"))
     s.run(5.0)
-    assert len(s.post.cancelled) == 1
+    # Nobody answered: repeated in the background, always for that one request
+    assert len(s.post.cancelled) == 1 or (answer == "no_listener" and len(set(s.post.cancelled)) == 1)
     s.row = row("1")  # opened again: sent again only if its images were certainly not opened
     assert s.run() == (1 if answer == "cancelled" else 0)
 
@@ -1095,7 +1096,7 @@ def test_send_again_and_its_answer_for_other_orders() -> None:
 
 
 def test_service_thread_starts_stops_without_waiting_and_clears_the_clipboard() -> None:
-    s = Station("disabled")
+    s = Station("no_listener")
     s.service._clock = time.monotonic
     s.service._poll_s = s.service._busy_poll_s = s.service._offline_poll_s = 0.01
     s.service.start()
@@ -1186,7 +1187,8 @@ def make_controller(monkeypatch, tmp_path):
     monkeypatch.setattr(rp_main, "SerialReceiverManager", lambda *a, **k: SimpleNamespace(
         start=lambda: None, stop=lambda: None, reconfigure=lambda *a: None,
         send_search=lambda packet: SearchSendResult("accepted", "COM5"),
-        cancel_search=lambda request_id, by_clipboard: "cancelled"))
+        cancel_search=lambda request_id, by_clipboard: "cancelled",
+        peers=lambda: [], stats=lambda: {}, active_ports=lambda: [], ask=lambda *_a, **_k: []))
     monkeypatch.setattr(rp_main.ris_bridge_setup, "ris_agent_auto_install_enabled", lambda *_a: False)
     monkeypatch.setattr(rp_main.RightPcController, "_refresh_priors", lambda self: None)
     monkeypatch.setattr(mammo_ris_inject, "STATE_FILE", str(tmp_path / "missing.json"))
