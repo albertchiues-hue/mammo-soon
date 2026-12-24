@@ -304,7 +304,8 @@ def test_n05_changed_text_is_the_physicians_decision(edited):
 
 
 def test_n05_plain_ris_template_is_never_mistaken_for_a_staged_draft():
-    native = "Clinical history: synthetic\n> Breast composition categories: c - dense.\n" + MARKERS
+    native = ("Clinical history: synthetic\n> Comparison with previous study: "
+              "No 第一次篩檢/無法取得舊片/無法獲知是否有舊片Yes:\n") + MARKERS
     assert ris.replace_mammo_boilerplate(native + "\nbelow", FORMAL)[:2] == (None, "STAGED_TEXT_EDITED")
     assert ris.replace_mammo_boilerplate(native, FORMAL)[0] == "Clinical history: synthetic\n" + FORMAL
 
@@ -354,6 +355,7 @@ def physician(env, tmp_path, monkeypatch):
     handoff_role.set_role("doctor")
     out = SimpleNamespace(demo=dict(DEMO), writes=[], asked=[], answer=QMessageBox.StandardButton.No)
     monkeypatch.setattr(QMessageBox, "question", lambda _p, _t, text, *_a: out.asked.append(text) or out.answer)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text, *_a: out.asked.append(text))  # no choice there
 
     def inject(text, pid, **kw):
         out.writes.append(kw)

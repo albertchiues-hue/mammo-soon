@@ -337,8 +337,9 @@ def test_m03_evidence_from_before_the_version_binding_proves_nothing(env):
     v1 = published_with(env, sync.Result("first"), "B", "2026-12-19T09:00:00")
     path, = env.glob("ms-side-*")
     stored = path.read_bytes()
-    for schema in (b"1", b"2"):  # 2 had the batch time of each computer's own clock
-        path.write_bytes(stored.replace(b'"schema":3', b'"schema":' + schema))
+    # 2 had the batch time of each computer's own clock, 3 the end of the whole batch.
+    for schema in (b"1", b"2", b"3"):
+        path.write_bytes(stored.replace(b'"schema":4', b'"schema":' + schema))
         assert store.read_side(env, v1.case, 1, 1) is None and prior.lookup(*ASK).imaged_side == ""
 
 
@@ -504,7 +505,7 @@ def test_m09_without_proof_there_is_no_case(missing):
 
 @pytest.mark.parametrize("agree", [False, True])
 def test_m09_nothing_is_claimed_or_written_for_the_other_order(env, physician, monkeypatch, endpoint, agree):
-    """Same patient, screen A, row B, nothing loaded: ask, and never register B."""
+    """Same patient, screen A, row B, nothing loaded: never register B, and never write the form of A."""
     physician.show()
     physician.win._prior_loader.expected = physician.win._prior_loader.exam = ""
     physician.win._current_prior_case = None
@@ -512,13 +513,12 @@ def test_m09_nothing_is_claimed_or_written_for_the_other_order(env, physician, m
     assert not physician.win.finish_and_submit() and physician.asked == []  # the order name went blank: check again
     if agree:
         physician.answer = QMessageBox.StandardButton.Yes
-    physician.win.finish_and_submit()
-    assert len(physician.asked) == 1 and handoff_progress.UNIDENTIFIED in physician.asked[0]
+    told = []
+    physician.win._set_status = lambda text, _tone="": told.append(text)
+    # The form is known to be about A (Q04). That is no question any more, so agreeing changes nothing.
+    assert not physician.win.finish_and_submit()
+    assert physician.asked == [] and physician.writes == [] and "重新同步" in told[-1]
     assert list(env.glob("ms-read-*")) == []
-    if agree:  # the text in RIS is then never taken for "nothing staged" either
-        assert all(kw["staged"] == (store.UNKNOWN_TEXT,) for kw in physician.writes)
-    else:
-        assert physician.writes == []
 
 
 @pytest.mark.parametrize("typed", ["", PACS, TARGET.acc])

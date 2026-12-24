@@ -216,8 +216,8 @@ def test_p03_text_typed_in_ris_is_never_dropped_without_records(env, monkeypatch
         assert FINDING in result.to_dict()["removedLines"]
 
 
-NATIVE = "Clinical history: synthetic\n> Breast composition categories: c - dense.\n" + MARKERS
 REASONS = "> Comparison with previous study: No 第一次篩檢/無法取得舊片/無法獲知是否有舊片Yes:\n"
+NATIVE = "Clinical history: synthetic\n" + REASONS + MARKERS
 
 
 @pytest.mark.parametrize("native", [TEMPLATE, NATIVE, REASONS + MARKERS])
@@ -456,8 +456,8 @@ def test_p05_contradiction_without_an_order_proves_no_side(env, first, second, s
     for now, batch in (first, second):
         store.record_side(env, pub.case, now, prior=1, draft=1, batch=batch)
     assert in_use(env).side == side
-    if not side:  # only later batches settle it
-        for batch in (T(11), T(12)):
+    if not side:  # only later batches settle it: one without a time was seen before it was stored
+        for batch in ("2999-12-19T11:00:00", "2999-12-19T12:00:00"):
             store.record_side(env, pub.case, "L", prior=1, draft=1, batch=batch)
         assert in_use(env).side == "L"
 
@@ -519,7 +519,7 @@ def test_p05_review_window_says_when_the_side_was_not_stored(env, tmp_path, monk
     folder = tmp_path / "review"
     record = local_record()
     review.save(record, folder)
-    monkeypatch.setattr(store, "record_side", lambda *_a, **_k: (_ for _ in ()).throw(store.Conflict("synthetic")))
+    monkeypatch.setattr(store, "_record_seen", lambda *_a, **_k: (_ for _ in ()).throw(store.Conflict("synthetic")))
     with pytest.raises(ValueError, match="影像側別"):
         review.publish(record, env, folder=folder, assistant=WHO)
     assert review.load_all(folder)[0].status == "pending"

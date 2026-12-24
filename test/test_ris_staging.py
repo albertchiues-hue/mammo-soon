@@ -1096,8 +1096,11 @@ def test_ris_template_without_a_staged_density_line_is_merged_as_before():
 def test_density_typed_as_v2025_without_an_opening_stays_single(density):
     """R06: a report without an opening sentence is recognised by either density label."""
     formal = density_line("B", density) + "\n> Left breast: synthetic finding."
-    native = "Clinical history: synthetic\n> Breast composition categories: c - dense.\n" + MARKERS
-    assert ris.replace_mammo_boilerplate(native, formal)[0] == "Clinical history: synthetic\n" + formal
+    for old, text in ris._OLD_DENSITY_TEXT.items():
+        native = f"Clinical history: synthetic\n> Breast composition categories: {old} - {text}\n" + MARKERS
+        found = ris.replace_mammo_boilerplate(native, formal)[:2]
+        # Only the category that the report has as well may go without a question (Q03).
+        assert found == (("Clinical history: synthetic\n" + formal, "replaced_boilerplate") if old == density else ASKED)
 
 
 def test_edited_staged_draft_is_a_choice_and_nothing_is_written(monkeypatch, endpoint):
