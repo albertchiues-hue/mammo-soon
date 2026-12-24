@@ -80,6 +80,7 @@ class Record:
     study_key: str = ""  # This examination only. Never published.
     images: Images | None = None
     image_error: str = ""
+    stamp: str = ""  # when the batch ran by the shared folder's clock, "" unknown (handoff_store.batch_stamp)
 
     @property
     def case(self) -> sync.Case:
@@ -139,7 +140,7 @@ class Record:
     @property
     def evidence(self) -> tuple:
         """What identifies one PACS query of one examination. A new batch gives another value."""
-        return self.pid, self.acc, self.exam, self.created, self.study_key, self.images
+        return self.pid, self.acc, self.exam, self.created, self.study_key, self.images, self.stamp
 
 
 def image_conflicts(records) -> set[str]:
@@ -237,15 +238,17 @@ def purge(folder: Path | None = None, now: datetime | None = None) -> int:
 
 
 def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
-               folder: Path | None = None) -> dict[str, int]:
+               folder: Path | None = None, shared: Path | None = None) -> dict[str, int]:
     """Store one pending record per worklist row that the batch reached.
+
+    `shared` is the shared folder. Its clock puts this batch in order with those of other computers.
 
     A new batch refreshes the local PACS evidence. Completion and reviewed
     edits are loaded separately from the shared folder.
     """
     index = {pid: i for i, (pid, _) in enumerate(people)}
     counts = {"found": 0, "none": 0, "failed": 0, "errors": 0}
-    created = _now()
+    created, stamp = _now(), store.batch_stamp(shared) if shared else ""
     for row in rows:
         out = outcomes[index[row.pid]]
         if not out.state:
@@ -263,7 +266,7 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
             images, error = out.sides(row)
             record = Record(row.pid, row.acc, exam, state,
                             reasons(out.reason) if state == "failed" else "", items, created,
-                            study_key=key, images=images, image_error=error)
+                            study_key=key, images=images, image_error=error, stamp=stamp)
             record.result()  # validate before storing
             save(record, folder)
         except (ValueError, OSError):
@@ -277,7 +280,8 @@ def scan(shared: Path, records) -> tuple[dict[str, sync.Snapshot], set[str]]:
     """({record key: its newest shared result}, record keys that cannot be read), one listing.
 
     A record under a PACS accession that is linked to a RIS order shows that order's result: it is
-    the one everybody uses from then on.
+    the one everybody uses from then on. Until the order has one, what waits under the PACS
+    accession is still shown.
     """
     known = store.listing(shared)
     targets, errors = {}, set()
@@ -293,6 +297,14 @@ def scan(shared: Path, records) -> tuple[dict[str, sync.Snapshot], set[str]]:
             errors.add(key)
         elif case.key in found:
             snapshots[key] = replace(found[case.key], case=sync.Case(key, case.exam))
+        elif case.key != key:
+            try:
+                left = store.waiting(shared, sync.Case(key, case.exam), case, known)
+            except (OSError, ValueError):
+                errors.add(key)
+            else:
+                if left is not None:
+                    snapshots[key] = left
     return snapshots, errors
 
 
@@ -323,25 +335,36 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
         raise sync.Conflict("本機紀錄已更新，請重新整理並核對。")
     result = record.result()
     case = store.resolve(shared, record.case)
-    base = expected or replace(sync.read(shared, case), case=record.case)
+    own = sync.read(shared, case)
+    # Linked, but the order has no result yet: what waits under the PACS accession is what was shown.
+    left = store.waiting(shared, record.case, case) if case != record.case and own.result is None else None
+    shown = replace(left or own, case=record.case)
+    base = expected or shown
     if base.case != record.case:
         raise sync.Conflict("核對的個案已改變，請重新載入。")
     if base.result is not None and not overwrite:
         raise Exists(base)
-    side, before = counted_side(stored, image_conflicts(load_all(folder))), store.side_in_use(shared, case, base.revision)
-    snapshot = sync.publish(shared, replace(base, case=case), result, assistant=assistant)
+    if base != shown:
+        raise sync.Conflict("已有更新，請重新載入並核對。")
+    side = counted_side(stored, image_conflicts(load_all(folder)))
+    replaced = tuple(store.version_in_use(shared, snap.case, snap.revision) for snap in (own, left) if snap)
+    snapshot = sync.publish(shared, own, result, assistant=assistant)
+    store.record_moved(shared, left, case)
     # Only now, and only for this revision: a refused publication leaves the evidence in use alone.
     # Until it is stored the physician simply gets no side.
     try:
         draft = store.bound_draft(shared, case, snapshot.revision)
     except ValueError:
         draft = 0
-    store.publish_side(shared, case, side, stored.created, prior=snapshot.revision, draft=draft, before=before)
+    sided = store.publish_side(shared, case, side, stored.stamp, prior=snapshot.revision, draft=draft,
+                               replaced=replaced)
     snapshot = replace(snapshot, case=record.case)
     if store.resolve(shared, record.case) != case:
         raise sync.Conflict("發布期間這筆已對應到 RIS 檢單號，請重新整理、核對後再發布一次。")
     if _load(path) != stored:
         raise sync.Conflict("共用資料已發布。本機紀錄有更新，請重新整理。")
+    if not sided:  # an earlier side may still count for this version, so it is not done yet
+        raise ValueError("NAS 已發布，影像側別儲存失敗，請重新整理後再發布一次。")
     done = replace(stored, status="published", published=_now())
     try:
         save(done, folder)

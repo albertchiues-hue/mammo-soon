@@ -14,6 +14,9 @@ strict schema 1-4 encoding). Next to them this module keeps:
                               do not know it still read the receipt.
 * ms-link-<key>.json          the case key of an order's PACS image accession, naming the
                               one of its RIS screen accession, which every record uses.
+* ms-moved-<key>-<rev>.json   that very prior revision under the PACS accession was looked at and the
+                              RIS order was published from there on. Without it the revision still
+                              waits for somebody, linked or not.
 * ms-side-<key>-<rev>.json    which breasts PACS holds images of for exactly this examination
                               (B, R, L, or "" when that is unclear), written after the prior
                               or draft revision it names and valid for that one only. Apart
@@ -40,7 +43,7 @@ import re
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import prior_sync as sync
@@ -132,6 +135,18 @@ def shared_now(folder: Path) -> float:
         return os.stat(name).st_mtime
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def batch_stamp(folder: Path) -> str:
+    """The time on the shared folder's own clock (UTC), to order PACS batches of several computers.
+
+    "" without an answer. Evidence with no stamp is neither older nor newer than any other.
+    """
+    try:
+        now = datetime.fromtimestamp(shared_now(folder), timezone.utc)
+    except (OSError, ValueError, OverflowError):
+        return ""
+    return now.replace(tzinfo=None).isoformat(timespec="microseconds")
 
 
 def new_op() -> str:
@@ -586,12 +601,60 @@ def _read_link(folder: Path, key: str) -> sync.Case:
         raise ValueError(BAD_LINK) from None
 
 
+def _moved_path(folder: Path, seen: sync.Snapshot) -> Path:
+    return _path(folder, "moved", seen.case.key, seen.revision)
+
+
+def _moved_doc(alias: sync.Case, revision: int, case: sync.Case) -> bytes:
+    return json.dumps({"schema": SCHEMA, "kind": "moved", "key": alias.key, "revision": revision,
+                       "case": asdict(case)}, sort_keys=True, separators=(",", ":")).encode()
+
+
+def record_moved(folder: Path, seen: sync.Snapshot | None, case: sync.Case) -> None:
+    """`case` was published by somebody who had `seen`, the result under its PACS accession, in view.
+
+    Only after publishing. A failure is logged only: `seen` then simply goes on waiting().
+    """
+    if seen is None or not seen.revision:
+        return
+    try:
+        sync._publish(_moved_path(folder, seen), _moved_doc(seen.case, seen.revision, case))
+    except FileExistsError:
+        pass
+    except OSError:
+        logging.getLogger(__name__).warning("PACS accession hand-over (ms-moved) not stored", exc_info=True)
+
+
+def waiting(folder: Path, alias: sync.Case, case: sync.Case, known: Listing | None = None) -> sync.Snapshot | None:
+    """The newest result under the PACS accession `alias` that the order `case` has not taken over.
+
+    The link alone does not end it. The link comes before publishing, and a correction may arrive
+    in between, or publishing may fail. None when nothing waits or the alias is another order's.
+    """
+    known = known or listing(folder)
+    revision = known.priors.get(alias.key, 0)
+    if not revision:
+        return None
+    if alias.key in known.links:
+        if resolve(folder, alias, known) != case:
+            return None
+        path = _path(folder, "moved", alias.key, revision)
+        try:
+            if path.exists() and _read_file(path, LIMIT) == _moved_doc(alias, revision, case):
+                return None
+        except ValueError:
+            pass  # damaged: it proves nothing, so the result still waits
+    return sync._read_version(folder, alias.key, revision, alias)
+
+
 # ------------------------------------------------------------------ imaged side
 
 
 IMAGED = ("B", "R", "L", "")
 BATCH = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?")
-SIDE_SCHEMA = 2  # 1 did not say which published version it belonged to and proves nothing
+# 1 did not say which published version it belonged to, 2 had the time of each computer's own
+# clock, which cannot be compared. Neither proves anything.
+SIDE_SCHEMA = 3
 
 
 @dataclass(frozen=True)
@@ -602,7 +665,7 @@ class Side:
     side: str        # B, R, L or "" when unclear
     prior: int       # the prior_sync revision it was published with
     draft: int       # the draft revision it was published with, 0 for a prior without a draft
-    batch: str = ""  # when the PACS batch ran that counted the images
+    batch: str = ""  # when the PACS batch ran that counted the images, see batch_stamp
 
     def __post_init__(self):
         if (self.side not in IMAGED or any(type(n) is not int for n in (self.revision, self.prior, self.draft))
@@ -619,7 +682,8 @@ def _side_doc(side: Side) -> bytes:
 def read_side(folder: Path, case: sync.Case, prior: int, draft: int = 0, known: Listing | None = None) -> Side | None:
     """The newest evidence stored for exactly this prior and draft revision, never for another one.
 
-    None when there is none, or when a newer record is unusable: it might have been the one.
+    None when there is none, or when a newer record is unusable: it might have been the one. A
+    folder that does not answer raises: no answer is not "nothing there".
     """
     for revision in range((known or listing(folder)).sides.get(case.key, 0), 0, -1):
         try:
@@ -628,7 +692,7 @@ def read_side(folder: Path, case: sync.Case, prior: int, draft: int = 0, known: 
             found = Side(case, revision, doc["side"], doc["prior"], doc["draft"], doc["batch"])
             if _side_doc(found) != data:
                 return None
-        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        except (ValueError, TypeError, KeyError, RecursionError):
             return None
         if (found.prior, found.draft) == (prior, draft):
             return found
@@ -642,51 +706,82 @@ def bound_draft(folder: Path, case: sync.Case, prior: int, known: Listing | None
     return revision if revision and read_record(folder, "draft", case, revision).prior_revision == prior else 0
 
 
-def side_in_use(folder: Path, case: sync.Case, prior: int, known: Listing | None = None) -> Side | None:
-    """The evidence that counts now for this prior revision and the draft on it, if any."""
-    known = known or listing(folder)
+Version = tuple[sync.Case, int, int]  # case, prior revision, draft revision (0 for none)
+
+
+def version_in_use(folder: Path, case: sync.Case, prior: int, known: Listing | None = None) -> Version:
+    """This prior revision together with the newest draft on it."""
     try:
-        return read_side(folder, case, prior, bound_draft(folder, case, prior, known), known) if prior else None
+        return case, prior, bound_draft(folder, case, prior, known)
     except ValueError:
-        return None  # a damaged draft is reported where it is read
+        return case, prior, 0  # a damaged draft is reported where it is read
+
+
+def merge_sides(one: tuple[str, str], two: tuple[str, str]) -> tuple[str, str]:
+    """(side, batch) that counts when both were seen for one examination, in whatever order.
+
+    The newer batch wins. Where the order of two that disagree is unknown, or they are one and the
+    same batch, neither side is proven until a later batch says more.
+    """
+    if one[1] and two[1] and one[1] != two[1]:
+        return max(one, two, key=lambda item: item[1])
+    return one[0] if one[0] == two[0] else "", max(one[1], two[1])
 
 
 def record_side(folder: Path, case: sync.Case, side: str, *, prior: int, draft: int = 0, batch: str = "",
-                attempts: int = 3) -> None:
+                attempts: int = 10) -> Side:
     """Store what the images show, for a revision that is already published. Raises when it cannot.
 
     Never before publishing: a publication that is refused may not change what the physician gets.
+    Each attempt weighs `side` against what counts at that moment, and only one computer can write
+    the next revision. So an older batch that comes in last never takes the place of a newer one.
     """
     for _ in range(attempts):
         known = listing(folder)
         old = read_side(folder, case, prior, draft, known)
-        if old is not None and (old.side, old.batch) == (side, batch):
-            return
-        new = Side(case, known.sides.get(case.key, 0) + 1, side, prior, draft, batch)
+        now = (side, batch) if old is None else merge_sides((old.side, old.batch), (side, batch))
+        if old is not None and (old.side, old.batch) == now:
+            return old
+        new = Side(case, known.sides.get(case.key, 0) + 1, now[0], prior, draft, now[1])
         try:
             sync._publish(_path(folder, "side", case.key, new.revision), _side_doc(new))
-            return
+            return new
         except FileExistsError:
             continue
     raise Conflict("影像側別同時被更新，請重新整理並核對。")
 
 
 def publish_side(folder: Path, case: sync.Case, side: str | None, batch: str, *, prior: int, draft: int,
-                 before: Side | None) -> None:
-    """Give a version that was just published its image evidence.
+                 replaced: tuple[Version, ...] = ()) -> bool:
+    """Give a version that was just published its image evidence. False when that failed.
 
-    `before` is what counted for the version it replaces. It goes on when this computer has no
-    PACS query (`side` is None) or only an older batch. A failure is logged only: the version
-    stands, and without evidence of its own nobody gets a side from it.
+    `side` is None when this computer has no PACS query. The evidence of the `replaced` versions
+    goes on, read only now: another computer may have added to it meanwhile. In turn, a version
+    that was published after this one without having seen this evidence gets it as well, also when
+    the order it belongs to was linked only meanwhile.
     """
-    if before is not None and (side is None or batch < before.batch):
-        side, batch = before.side, before.batch
-    if side is None:
-        return
     try:
-        record_side(folder, case, side, prior=prior, draft=draft, batch=batch)
+        for _ in range(10):
+            found = [read_side(folder, *version) for version in replaced if version[1]]
+            seen = [(old.side, old.batch) for old in found if old is not None]
+            if side is not None:
+                seen.append((side, batch))
+            if not seen:
+                return True
+            now = seen[0]
+            for other in seen[1:]:
+                now = merge_sides(now, other)
+            record_side(folder, case, now[0], prior=prior, draft=draft, batch=now[1])
+            known = listing(folder)
+            home = resolve(folder, case, known)
+            newest = version_in_use(folder, home, known.priors.get(home.key, 0), known)
+            if not newest[1] or (home == case and newest[1] <= prior and newest[2] <= draft):
+                return True
+            replaced, side = ((case, prior, draft),), None
+            case, prior, draft = newest
     except (OSError, ValueError):
         logging.getLogger(__name__).warning("imaged side (ms-side) not stored", exc_info=True)
+    return False
 
 
 # ------------------------------------------------------------------ worklist index

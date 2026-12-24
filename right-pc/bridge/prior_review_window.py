@@ -360,7 +360,7 @@ class ReviewWindow:
 
         def go():
             run = batch.execute(proc, people, progress.put)
-            counts = review.save_batch(rows, people, run.outcomes, batch.why)
+            counts = review.save_batch(rows, people, run.outcomes, batch.why, shared=self.folder)
             # The day's index is still published right after the batch query;
             # a failure is reported to the assistant instead of ignored.
             list_warning = handoff_store.publish_day_list(

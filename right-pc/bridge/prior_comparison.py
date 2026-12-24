@@ -178,28 +178,26 @@ def _lookup(store, case, alias, screen):
             return Lookup(store.LINK_CLASH, case_key=case.key)
         case = store.resolve(folder, case, known)
         published = store.read_draft(folder, case, known=known)
+        # What nobody has taken over from the PACS accession yet, also after the two were linked.
+        other = store.waiting(folder, alias, case, known) if alias else None
+        apart = other.result if other is not None else None
+        others = [store.read_side(folder, alias, other.revision, 0, known)] if other is not None else []
         if published is not None:
             snapshot, notes = published.prior, published.draft.reference.lines()
-        else:
-            snapshot, notes = sync.read(folder, case), ()
-            other = sync.read(folder, alias) if alias else None
-            if other and other.result:
-                if snapshot.result and snapshot.result != other.result:
-                    return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key)
-                snapshot = snapshot if snapshot.result else other
-        unlinked = alias is not None and alias.key not in known.links
-        apart = sync.read(folder, alias).result if published is not None and unlinked else None
-        imaged, conflict = "", False
-        if published is not None:
             proof = store.read_side(folder, case, snapshot.revision, published.draft.revision, known)
             newest = known.priors.get(case.key, 0)
-            newer = store.read_side(folder, case, newest, 0, known) if newest > snapshot.revision else None
-            conflict = bool(proof and newer and proof.side != newer.side)
+            if newest > snapshot.revision:
+                others.append(store.read_side(folder, case, newest, 0, known))
         else:
-            proof = next(filter(None, (store.read_side(folder, snap.case, snap.revision, 0, known)
-                                       for snap in (snapshot, other) if snap and snap.result)), None)
-        if proof is not None:
-            imaged = proof.side
+            snapshot, notes = sync.read(folder, case), ()
+            if apart and snapshot.result and snapshot.result != apart:
+                return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key)
+            proof = store.read_side(folder, case, snapshot.revision, 0, known) if snapshot.result else None
+            if not snapshot.result and other is not None:
+                snapshot = other
+            proof = proof or next(filter(None, others), None)
+        conflict = proof is not None and any(more and more.side != proof.side for more in others)
+        imaged = proof.side if proof is not None else ""
     except OSError:
         return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key, unread=True)
     except ValueError:

@@ -45,6 +45,8 @@ DONE = "已完成"
 DONE_MANUAL = "人工確認完成"
 CHECK = "需核對"
 
+ALIAS_WAITING = "PACS 單號下的舊片資料尚未納入備稿，請在助理備稿視窗核對"
+
 BUCKET_OF = {
     PENDING: "待備稿", PRIOR_ONLY: "待備稿",
     READY_MANUAL: "已備妥待判讀", READY_AUTO: "已備妥待判讀", SAVED: "已備妥待判讀",
@@ -213,6 +215,14 @@ def board(folder: Path, day: str, auto_stage: bool = False) -> Board:
         if case.key not in cases:  # both forms of one order may be listed
             cases[case.key] = replace(case_state(folder, case, entry, known, auto_stage),
                                       list_key="" if case == listed else entry.key)
+        if case != listed:
+            try:
+                left = store.waiting(folder, listed, case, known)
+            except (OSError, ValueError):
+                left = None  # its own reading of the order still stands
+            if left is not None:
+                note = "；".join(filter(None, [ALIAS_WAITING, cases[case.key].note]))
+                cases[case.key] = replace(cases[case.key], note=note)
     return Board(work.day, True, tuple(cases.values()))
 
 

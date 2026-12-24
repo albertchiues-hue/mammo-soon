@@ -76,35 +76,38 @@ def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draf
     """Step 3: prior version first, then the draft that makes it ready, then its image evidence.
 
     `alias_base` is the result under the PACS accession that the assistant started from, if any.
-    `imaged` is the side counted in this examination's images by the PACS query of `batch`, None
-    without a PACS query here.
+    `imaged` is the side counted in this examination's images by the PACS query of `batch` (see
+    store.batch_stamp), None without a PACS query here.
     """
     alias = prepared.target.alias
     known = store.listing(folder)
     store.refuse_alias(prepared.case, known)
-    start = prior_base if prior_base.revision or alias_base is None else alias_base
-    before = store.side_in_use(folder, start.case, start.revision, known)
+    if alias_base is not None and not alias_base.revision:
+        alias_base = None
+    replaced = tuple(store.version_in_use(folder, base.case, base.revision, known)
+                     for base in (prior_base, alias_base) if base is not None)
     if alias is not None:
-        # Once linked, what is stored under the PACS accession is history. So it must be exactly
-        # what the assistant has seen; nothing seen means that nothing may be there.
-        unlinked = store.resolve(folder, alias, known) == alias
-        seen = alias_base or sync.Snapshot(alias)
-        if unlinked and sync.read(folder, alias) != seen:
-            raise sync.Conflict(ALIAS_CHANGED)
-        if unlinked and (known.revision("draft", prepared.case.key) != draft_base
-                         or sync.read(folder, prepared.case) != prior_base):
+        # What waits under the PACS accession must be exactly what the assistant has seen, whether
+        # or not the two are linked by now; nothing seen means that nothing may be waiting.
+        def seen_all() -> None:
+            if store.waiting(folder, alias, prepared.case) != alias_base:
+                raise sync.Conflict(ALIAS_CHANGED)
+
+        seen_all()
+        if known.revision("draft", prepared.case.key) != draft_base or sync.read(folder, prepared.case) != prior_base:
             raise sync.Conflict("已有更新的備稿，請重新整理並核對。")
         store.link(folder, alias, prepared.case)
-        if unlinked and sync.read(folder, alias) != seen:
-            raise sync.Conflict(ALIAS_CHANGED)
+        seen_all()
     published = store.publish_draft(
         folder, prepared.case, prior_base=prior_base, draft_base=draft_base, result=prepared.result,
         reference=prepared.reference, assistant=assistant, source=prepared.source,
         pid=prepared.target.pid, acc=prepared.target.acc)
     if published.draft.fingerprint != prepared.fingerprint:
         raise sync.Conflict("發布內容與核對內容不同，請重新核對。")
+    if alias is not None:  # only now, and only for the revision that was seen: a later one waits
+        store.record_moved(folder, alias_base, prepared.case)
     store.publish_side(folder, prepared.case, imaged, batch, prior=published.prior.revision,
-                       draft=published.draft.revision, before=before)
+                       draft=published.draft.revision, replaced=replaced)
     return published
 
 
@@ -209,6 +212,15 @@ def blocked(folder: Path, published: store.Published, *, retry: bool = False) ->
     return _write_check(folder, published, retry=retry)[0]
 
 
+def _shared_side(folder: Path, published: store.Published) -> store.Side | None:
+    """The shared image evidence of exactly this version. None only when the case never had any."""
+    known = store.listing(folder)
+    proof = store.read_side(folder, published.case, published.prior.revision, published.draft.revision, known)
+    if proof is None and published.case.key in known.sides:
+        raise ValueError("共用資料夾的影像側別紀錄不屬於這一版或無法讀取。")
+    return proof
+
+
 def verify_and_stage(folder: Path, published: store.Published, target: Target, port: RisPort | None,
                      *, auto: bool = False, retry: bool = False, imaged: str = "") -> Outcome:
     """Step 4: re-check everything, then temp-save once (or leave it to the user).
@@ -227,8 +239,8 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         return Outcome(MANUAL, MANUAL_MESSAGE)
     try:
         comparison, side = stage_comparison(published.result), stage_side(published.prior, imaged)
-        shared = store.read_side(folder, published.case, published.prior.revision, published.draft.revision)
-        if shared is not None and shared.side != side:  # a newer batch on another computer
+        proof = _shared_side(folder, published)
+        if proof is not None and proof.side != side:  # a newer batch on another computer
             raise ValueError("共用資料夾的影像側別與本機不符。")
     except OSError:
         return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
@@ -245,7 +257,7 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         # The case was looked up with this pair: its prior result and image counts may come from it.
         return Outcome("refused", "RIS 已不再提供這張檢單的 PACS 單號對照，未寫入 RIS，請重新核對。")
     try:
-        other = _unseen_result(folder, published, reading.target) if not target.image else None
+        other = _unseen_result(folder, published, reading.target)
     except (OSError, ValueError):
         return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
     if other is not None:
@@ -268,6 +280,10 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
         store.record_text(folder, intent, report)
         # Last look: the physician or another draft may have come in meanwhile.
         reason = _write_check(folder, published, retry=retry, own_op=op)[0]
+        if not reason and _shared_side(folder, published) != proof:
+            reason = "共用資料夾的影像側別剛有更新，請重新核對。"
+        if not reason and _unseen_result(folder, published, reading.target) is not None:
+            reason = "PACS 單號另有一份不同的舊片資料，請重新核對。"
     except (OSError, ValueError):
         reason = "無法核對或寫入共用紀錄。"
     if reason:
@@ -288,11 +304,9 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
 
 
 def _unseen_result(folder: Path, published: store.Published, target: Target) -> sync.Result | None:
-    """A different result under a PACS accession that RIS gave only after the case was checked."""
-    if target.alias is None or store.resolve(folder, target.alias) != target.alias:
-        return None
-    result = sync.read(folder, target.alias).result
-    return result if result != published.result else None
+    """A different result under the order's PACS accession that no draft has taken into account."""
+    other = store.waiting(folder, target.alias, published.case) if target.alias else None
+    return other.result if other is not None and other.result != published.result else None
 
 
 def confirm(folder: Path, published: store.Published, state: str, op: str | None = None,

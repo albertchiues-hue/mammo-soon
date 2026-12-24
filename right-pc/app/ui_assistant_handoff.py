@@ -282,7 +282,8 @@ class AssistantHandoffWindow(QDialog):
         if not self._sync_reference_from_ui() or self.session.work is None or self.session.work.newer is None:
             return
         about = self.session.work.newer
-        if self._confirm("保留我的修改", f"{self.session.work.newer_why}\n以下差異將以目前修改為準：\n"
+        if self._confirm("保留我的修改", f"{self.session.work.newer_why}\n以下差異將以目前修改為準"
+                         "（影像側別除外，一律採用最新 PACS 證據）：\n"
                          + "\n".join(self.session.difference())
                          + "\n\n是否已核對，並確定保留目前的修改？"):
             try:
