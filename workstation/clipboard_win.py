@@ -127,7 +127,11 @@ def replace_clipboard_text(text: str, expected_seq: int, cancelled: Callable[[],
     except OSError:
         return written  # at worst our own text is later taken for somebody else's
     try:
-        if _open_text() != text:
+        try:
+            ours = _open_text() == text
+        except OSError:
+            ours = False  # the text has been there all the same: not to be mistaken for "never written"
+        if not ours:
             raise ClipboardOverwritten("Something else was copied right after writing")
         return clipboard_sequence()
     finally:

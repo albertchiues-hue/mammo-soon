@@ -20,7 +20,6 @@ from __future__ import annotations
 import datetime
 import itertools
 import re
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -30,12 +29,14 @@ SEARCH_PREFIX = "MAMMO_SEARCH_V1:"
 _TICKS_PER_SECOND = 10_000_000
 MAX_CLOCK_SKEW_S = 10 * 60
 MAX_CLOCK_SKEW_TICKS = MAX_CLOCK_SKEW_S * _TICKS_PER_SECOND
-# Both computers go by these two. A workstation starts no search for a message it knows to be older than
-# REQUEST_TTL_S. How old one is it knows from its own clock, see SearchReceiver, but not always: a shared
-# clipboard may deliver late. The difference between the clocks then hides up to MAX_CLOCK_SKEW_S, and only
-# this long after the stamp no workstation takes the message any more
+# Both computers go by these. A workstation starts no search for a message older than REQUEST_TTL_S and does
+# not click on the patient once it is older than OPEN_TTL_S, wherever the message waited meanwhile
 REQUEST_TTL_S = 60.0
-LATEST_START_S = 2.0 * MAX_CLOCK_SKEW_S
+OPEN_TTL_S = 90.0
+# How old a message is the workstation knows from its own clock and from the right PC's, see SearchReceiver,
+# but not always: without COM a shared clipboard may deliver late, and the difference between the clocks then
+# hides up to twice MAX_CLOCK_SKEW_S. The rest is for the double click and for loading the images
+LATEST_OPEN_S = 2.0 * MAX_CLOCK_SKEW_S + OPEN_TTL_S + 10.0
 _UNIX_EPOCH_TICKS = 621_355_968_000_000_000  # DateTime(1970, 1, 1).Ticks
 
 _RE_IDENTIFIER = re.compile(r"[A-Za-z0-9-]{1,40}")
@@ -49,25 +50,14 @@ class PacketError(ValueError):
     """Text that claims to be a search message but must not be acted on."""
 
 
+def may_still_open(age_s: float) -> bool:
+    """Can a workstation still open the images of a message that was sent this long ago?"""
+    return age_s <= LATEST_OPEN_S
+
+
 def utc_ticks() -> int:
     """C# DateTime.UtcNow.Ticks."""
     return _UNIX_EPOCH_TICKS + time.time_ns() // 100
-
-
-_stamp_lock = threading.Lock()
-_last_stamp = 0
-
-
-def next_stamp() -> int:
-    """utc_ticks(), but later than every earlier stamp also when the clock was set back a little.
-
-    After a larger correction the clock is followed: the workstation refuses times that far off.
-    """
-    global _last_stamp
-    with _stamp_lock:
-        now = utc_ticks()
-        _last_stamp = now if now > _last_stamp or _last_stamp - now > MAX_CLOCK_SKEW_TICKS else _last_stamp + 1
-        return _last_stamp
 
 
 _SENDER = uuid.uuid4().hex[:12]  # this run of the program
@@ -119,13 +109,15 @@ class SearchRequest:
         return cls(new_request_id(), patient_id, accession, study_date)
 
 
-def stamp_seconds(request: SearchRequest) -> float:
-    """When its message was stamped, by the clock of the computer that sent it."""
-    return request.ticks / _TICKS_PER_SECOND
+def seconds(ticks: int) -> float:
+    return ticks / _TICKS_PER_SECOND
 
 
 def encode_request(request: SearchRequest, ticks: int | None = None) -> str:
-    """The message for `request`, stamped now. Re-encoding keeps the request id."""
+    """The message for `request`, stamped now. Re-encoding keeps the request id.
+
+    The stamp is the plain clock, the one that pongs tell the workstation too: it says how old the message
+    is. The order of the requests is in their ids."""
     if not (
         _RE_REQUEST_ID.fullmatch(request.request_id)
         and valid_identifier(request.patient_id)
@@ -133,7 +125,7 @@ def encode_request(request: SearchRequest, ticks: int | None = None) -> str:
         and valid_study_date(request.study_date)
     ):
         raise PacketError("病歷號、檢單號或攝影日期格式無效。")
-    stamp = next_stamp() if ticks is None else int(ticks)
+    stamp = utc_ticks() if ticks is None else int(ticks)
     return SEARCH_PREFIX + "|".join(
         (request.request_id, str(stamp), request.patient_id, request.accession, request.study_date)
     )

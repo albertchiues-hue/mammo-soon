@@ -250,18 +250,6 @@ def test_newer_order_refused_as_busy_still_outdates_the_older_one() -> None:
     assert not bench.jobs and bench.receiver.submit(newer) == "accepted"
 
 
-def test_stamps_keep_rising_when_the_clock_is_set_back(monkeypatch) -> None:
-    monkeypatch.setattr(search_packet, "_last_stamp", 0)
-    clock = [1_797_465_600_000_000_000]
-    monkeypatch.setattr(search_packet.time, "time_ns", lambda: clock[0])
-    stamps = [search_packet.next_stamp(), search_packet.next_stamp()]
-    clock[0] -= 5_000_000_000
-    stamps += [search_packet.next_stamp(), decode_request(encode_request(new_request())).ticks]
-    assert stamps == sorted(set(stamps))
-    clock[0] -= 3600 * 1_000_000_000  # corrected by an hour: an hour ahead would be refused
-    assert search_packet.next_stamp() == search_packet.utc_ticks()
-
-
 def test_request_arriving_as_a_search_ends_does_not_start_a_second_worker() -> None:
     bench = Bench()
 
@@ -376,7 +364,6 @@ def test_older_order_arriving_after_receiving_was_off_and_on_again_is_stale() ->
 
 
 def test_clock_set_back_by_an_hour_does_not_refuse_every_later_order(monkeypatch) -> None:
-    monkeypatch.setattr(search_packet, "_last_stamp", 0)
     clock = [1_797_465_600_000_000_000]
     monkeypatch.setattr(search_packet.time, "time_ns", lambda: clock[0])
     bench = Bench()
@@ -509,6 +496,148 @@ def test_text_that_a_shared_clipboard_delivers_late_is_recognised_by_its_stamp(c
     bench.clip.put(text)
     bench.receiver.poll_clipboard()
     assert len(bench.jobs) == int(searched)
+
+
+def stamped(request: SearchRequest, seconds_ago: float) -> str:
+    return encode_request(request, search_packet.utc_ticks() - round(seconds_ago * 10_000_000))
+
+
+@pytest.mark.parametrize("route", ["com", "clipboard"])
+@pytest.mark.parametrize("told", [True, False], ids=["by the pong", "by an earlier search"])
+@pytest.mark.parametrize("late, searched", [(59.0, True), (61.0, False), (599.0, False)])
+def test_message_that_was_held_up_is_not_new_by_either_route(route, told, late, searched) -> None:
+    """Q03 A: a COM message is as old as its stamp says, not as new as its arrival."""
+    bench = Bench()
+    if told:
+        bench.receiver.note_clock(search_packet.utc_ticks())
+    else:
+        assert bench.receiver.submit(encode_request(new_request("1"))) == "accepted"
+        bench.work()
+    already, request = len(bench.ran), new_request("2")
+    text = stamped(request, late)
+    if route == "com":
+        assert bench.receiver.submit(text) == ("accepted" if searched else "stale")
+    else:
+        bench.clip.put(text)
+        bench.receiver.poll_clipboard()
+    bench.work()
+    assert len(bench.ran) - already == int(searched)
+    assert ["逾時" in e.message for e in bench.events if e.kind == "rejected"] == [True] * (not searched)
+    if not searched:
+        assert bench.receiver.cancel(request.request_id) == "cancelled"  # certainly never opened
+        # Nor does it make the next late one look new
+        assert bench.receiver.submit(stamped(new_request("3"), late)) == "stale"
+        assert bench.receiver.submit(encode_request(new_request("4"))) == "accepted"
+
+
+def test_late_message_still_ends_the_search_for_the_order_before_it() -> None:
+    bench, seen = Bench(), []
+    bench.receiver.note_clock(search_packet.utc_ticks())
+    first, second = new_request("1"), new_request("2")
+
+    def during(control) -> None:
+        assert bench.receiver.submit(stamped(second, 61.0)) == "stale"
+        seen.append((control(), control.begin_opening()))
+
+    bench.during, bench.outcome = during, SearchOutcome("superseded", "x")
+    bench.receiver.submit(encode_request(first))
+    bench.work()
+    assert seen == [(True, False)]
+
+
+def test_request_that_waited_too_long_for_the_search_before_it_is_not_searched_for() -> None:
+    """Q03 B: taken at second 59, its turn comes at second 70."""
+    for age, ran in ((40.0, ["1", "2"]), (59.0, ["1"])):
+        bench, first, second = Bench(), new_request("1"), new_request("2")
+        bench.receiver.note_clock(search_packet.utc_ticks())
+
+        def during(_control) -> None:
+            if len(bench.ran) == 1:
+                assert bench.receiver.submit(stamped(second, age)) == "accepted"
+                bench.now += 11
+
+        bench.during = during
+        bench.receiver.submit(encode_request(first))
+        bench.work()
+        assert [r.accession for r in bench.ran] == ran
+        assert not bench.receiver.searching
+        if len(ran) == 1:
+            assert "逾時" in bench.events[-1].message and bench.receiver.cancel(second.request_id) == "cancelled"
+        assert bench.receiver.submit(encode_request(new_request("3"))) == "accepted"
+
+
+def test_worker_that_starts_late_does_not_search_either() -> None:
+    bench, request = Bench(), new_request()
+    assert bench.receiver.submit(encode_request(request)) == "accepted"
+    bench.now += 61
+    bench.work()
+    assert bench.ran == [] and [e.kind for e in bench.events] == ["rejected"] and not bench.receiver.searching
+
+
+@pytest.mark.parametrize("took, clicks", [(89.0, True), (91.0, False)])
+def test_search_that_takes_too_long_does_not_click_on_the_patient_any_more(took, clicks) -> None:
+    """Q03 C: the right PC stops answering for the request at some time, so opening has to end before."""
+    bench, request, seen = Bench(), new_request(), []
+
+    def during(control) -> None:
+        bench.now += took
+        seen.append((control(), control.begin_opening()))
+        bench.now += 60
+        seen.append(control())  # after the first click only calling off counts
+        bench.outcome = SearchOutcome("opened" if clicks else "superseded", "x")
+
+    bench.during = during
+    bench.receiver.submit(encode_request(request))
+    bench.work()
+    assert seen == ([(False, True), False] if clicks else [(True, False), True])
+    outcome = bench.events[-1].outcome
+    assert outcome.status == ("opened" if clicks else "failed") and ("逾時" in outcome.summary) == (not clicks)
+    assert bench.receiver.cancel(request.request_id) == ("finished" if clicks else "cancelled")
+
+
+def test_text_put_on_the_clipboard_while_nobody_looked_counts_from_the_last_look() -> None:
+    bench = Bench()
+    bench.receiver.poll_clipboard()
+    bench.clip.put(encode_request(new_request("1")))
+    bench.now += 61  # the program was held up; without COM nobody knows how old the text is
+    bench.receiver.poll_clipboard()
+    assert not bench.jobs and "逾時" in bench.events[-1].message
+    bench.clip.put(encode_request(new_request("2")))
+    bench.now += 0.1
+    bench.receiver.poll_clipboard()
+    assert len(bench.jobs) == 1
+
+
+@pytest.mark.parametrize("change", [-3600, 3600, -300, 300])
+def test_right_pc_whose_clock_was_changed_is_understood_after_its_next_pong(monkeypatch, change) -> None:
+    clock = [1_797_465_600_000_000_000]
+    monkeypatch.setattr(search_packet.time, "time_ns", lambda: clock[0])
+    bench = Bench()
+    bench.receiver.note_clock(search_packet.utc_ticks())
+    assert bench.receiver.submit(encode_request(new_request("1"))) == "accepted"
+    bench.work()
+    clock[0] += change * 1_000_000_000
+    bench.receiver.note_clock(search_packet.utc_ticks())
+    assert bench.receiver.submit(encode_request(new_request("2"))) == "accepted"
+    bench.work()
+    assert bench.receiver.submit(stamped(new_request("3"), 61.0)) == "stale"
+
+
+def test_message_an_hour_old_is_not_new_because_the_workstation_clock_is_an_hour_behind() -> None:
+    """decode_request() alone would take it for a new one."""
+    bench, packet = Bench(), encode_request(new_request())
+    right_now = search_packet.utc_ticks() + 3600 * 10_000_000
+    bench.receiver.note_clock(right_now)
+    assert bench.receiver.submit(packet) == "stale"
+
+
+def test_stamp_is_the_clock_the_pong_tells(monkeypatch) -> None:
+    """Also after the clock was set back: stamps ahead of the clock would hide a delay."""
+    clock = [1_797_465_600_000_000_000]
+    monkeypatch.setattr(search_packet.time, "time_ns", lambda: clock[0])
+    for back in (0, 5, 300):
+        clock[0] -= back * 1_000_000_000
+        assert decode_request(encode_request(new_request())).ticks == search_packet.utc_ticks()
 
 
 def test_opening_forbidden_during_a_search_is_final_for_that_search_only() -> None:
@@ -779,12 +908,12 @@ def test_answer_of_a_second_port_does_not_hide_the_silent_first_one(silence, sec
 
 
 def test_cancel_of_a_search_that_was_on_the_clipboard_needs_everybody_and_proves_nothing() -> None:
-    """P01: COM1 was busy; COM2 was listening too and may have taken the text from the clipboard."""
+    """P01: COM1 was busy; COM2 was listening too and may have taken the text from the clipboard. Q01: so
+    may a third one that is not on COM at all, whatever the other two say about themselves."""
     for first_answer, second_answer, expected in (
         ("not_received", None, "no_listener"), ("not_received", "unknown", "unknown"),
         ("not_received", "disabled", "disabled"), ("not_received", "opening", "opening"),
-        ("not_received", "finished", "finished"), ("finished", None, "no_listener"),
-        # A third one, not on COM at all, may read the clipboard as well
+        ("not_received", "finished", "unknown"), ("finished", None, "no_listener"), ("finished", "finished", "unknown"),
         ("not_received", "not_received", "unknown"), ("cancelled", "cancelled", "unknown"),
     ):
         manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
@@ -844,6 +973,78 @@ def test_replugged_workstation_is_asked_at_its_new_port() -> None:
     assert manager.cancel_search(request.request_id) == "no_listener"  # another workstation cannot tell
     FakePort(manager, "COM2", "1" * 32)
     assert manager.cancel_search(request.request_id) == "cancelled"
+
+
+def test_clipboard_only_workstation_is_not_covered_by_the_two_on_com() -> None:
+    """Q01: COM1 has finished, COM2 never got it; a third workstation without COM still searches."""
+    manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
+    first = FakePort(manager, "COM1", "1" * 32, "busy")
+    second = FakePort(manager, "COM2", "2" * 32)
+    packet = encode_request(request)
+    manager.send_search(packet)
+    com1, third = Bench(), Bench()
+    for bench in (com1, third):
+        bench.clip.put(packet)
+        bench.receiver.poll_clipboard()
+    com1.work()
+    first.cancel_answer, second.cancel_answer = com1.receiver.cancel(request.request_id), "not_received"
+    assert first.cancel_answer == "finished"
+    assert manager.cancel_search(request.request_id, by_clipboard=True) == "unknown"
+    opened = []
+    third.during = lambda control: opened.append(control.begin_opening())
+    third.work()
+    assert opened == [True]
+
+
+def test_late_answer_to_an_earlier_attempt_is_not_the_answer_to_this_one(cable) -> None:
+    """The first "busy" arrives when the same search has been sent again and is accepted."""
+    answers, sent_twice = iter(["busy", "accepted"]), threading.Event()
+    real = cable.left._answer
+    held = []
+
+    def answer(channel, kind, rid, status, number=None) -> None:
+        if status == "busy":
+            held.append((channel, kind, rid, status, number))
+            return
+        for late in held:
+            real(*late)
+        time.sleep(0.05)
+        real(channel, kind, rid, status, number)
+        sent_twice.set()
+
+    cable.left._answer = answer
+    cable.listen(lambda _packet: next(answers))
+    packet = encode_request(new_request())
+    assert cable.right.send_search(packet).status == "ack_timeout"
+    assert wait_for(cable.right.listening_ports)
+    result = cable.right.send_search(packet)
+    assert result.status == "accepted" and sent_twice.is_set()
+
+
+def test_pong_tells_the_clock_and_only_the_answer_to_this_ping_counts(cable) -> None:
+    told = []
+    cable.left.on_right_clock = lambda ticks, delay: told.append((ticks, delay))
+    cable.listen(lambda _packet: "accepted")
+    assert wait_for(lambda: len(told) > 1)
+    ticks, delay = told[-1]
+    assert abs(search_packet.utc_ticks() - ticks) < 5 * 10_000_000 and 0 <= delay < 0.2
+
+    class Channel:
+        def __init__(self, change) -> None:
+            self.change = change
+
+        def request(self, frame, matches, _timeout):
+            pong = {"type": "pong", "app": serial_link.APP_RIGHT_ID, "n": frame["n"], "clock": 5, **self.change}
+            pong = {name: value for name, value in pong.items() if value is not None}
+            return pong if matches(pong) else None
+
+    told.clear()
+    cable.left.stop_listening()
+    time.sleep(0.1)
+    told.clear()
+    for change in ({"n": -1}, {"n": None, "clock": None}, {"clock": "5"}, {"clock": True}):  # late; older version
+        assert cable.left._ping(Channel(change)) and told == []
+    assert cable.left._ping(Channel({})) and told[0][0] == 5
 
 
 def test_no_listener_is_known_without_waiting(cable) -> None:

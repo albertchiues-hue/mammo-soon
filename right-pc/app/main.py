@@ -11,8 +11,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Sequence
 
 if __package__ in (None, ""):
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +40,7 @@ SHOW_EVENT_NAME = "Local\\MammoSoonRightShowEvent"
 ERROR_ALREADY_EXISTS = 183
 # RIS may take 3 s to answer, then a search attempt and the cancel wait for COM and the clipboard
 QUIT_WAIT_S = 12.0
-BALLOON_S = 6.0  # a tray notification that was up this long has been seen; quitting earlier takes it away
+IMAGE_WARNING_READ = "已人工核對，關閉提醒"
 QUIT_UNCONFIRMED = "結束前未能確認左機已取消叫片，左機可能仍會開啟上一筆影像，請核對左機病人"
 
 
@@ -97,6 +98,11 @@ def record_unconfirmed_cancel(text: str) -> None:
             out.write(f"{datetime.now().isoformat(timespec='seconds')} v{__version__} {'；'.join(text.splitlines())}\n")
     except OSError:
         pass
+
+
+def describe_image_warnings(warnings: Sequence[str]) -> str:
+    """Each one once, however often it was given meanwhile."""
+    return "\n".join(f"{text}（{n} 次）" if n > 1 else text for text, n in Counter(warnings).items())
 
 
 def _message_box(text: str, error: bool = False) -> None:
@@ -261,7 +267,9 @@ class RightPcController:
 
     _closing = False   # nothing new is started or accepted
     _quitting = False  # by quit(), which ends the event loop itself
+    _ended = False  # quit() got to its end: COM is closed and nothing is left to say
     _quit_timer = None
+    _image_box = None  # the warnings of the image service that wait for the user
 
     def __init__(self, *, minimized: bool = False) -> None:
         from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -455,13 +463,52 @@ class RightPcController:
         if self._image_service.running:
             self._image_status.setText(text)
         if self._closing:
-            return  # quit() asks for the warnings nobody has seen itself and waits until they are read
+            return  # quit() asks for the warnings nobody has acknowledged itself and waits for that
         if problem:  # also after switching off: the last search may not have been called off
-            from PySide6.QtCore import QTimer
-
             self.tray.showMessage("PACS 自動換病例號", text)
-            service = self._image_service
-            QTimer.singleShot(int(BALLOON_S * 1000), lambda: service.shown(text))
+            self._show_image_warnings()
+
+    def _show_image_warnings(self) -> None:
+        """Keep a window up until the user acknowledges what the image service warns of. A tray
+        notification may be suppressed or replaced, and nobody can tell whether it was read.
+
+        It stays in front but does not take the focus: somebody is typing a report."""
+        from PySide6.QtCore import Qt
+
+        warnings = self._image_service.warnings
+        if not warnings:
+            return
+        if self._image_box is None:
+            box = self._QMessageBox(self._QMessageBox.Icon.Warning, "PACS 自動換病例號", "")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            box.setModal(False)
+            # Not AcceptRole, which Qt makes the default button: Enter meant for the report must not
+            # acknowledge it
+            button = box.addButton(IMAGE_WARNING_READ, self._QMessageBox.ButtonRole.ActionRole)
+            button.setAutoDefault(False)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(lambda _=False: self._image_warnings_read())
+            self._image_box = box
+        self._image_box_count = len(warnings)
+        self._image_box.setText(describe_image_warnings(warnings))
+        self._image_box.show()
+
+    def _image_warnings_read(self) -> None:
+        box, self._image_box = self._image_box, None
+        if box is None:
+            return  # closed by quit(), which shows them once more
+        box.deleteLater()
+        self._image_service.acknowledge(self._image_box_count)  # what came after the text was set stays
+        self._show_image_warnings()
+
+    def _close_image_box(self) -> None:
+        """Without the user: this acknowledges nothing."""
+        box, self._image_box = self._image_box, None
+        if box is not None:
+            box.hide()
+            box.deleteLater()
 
     def _send_search_by_com(self, packet: str):
         """On the image service's thread."""
@@ -833,6 +880,7 @@ class RightPcController:
         self._ris_timer.stop()
         self._benign_key.set_enabled(False)
         self._close_screening()
+        self._close_image_box()
         self.window.hide()
         menu = self.tray.contextMenu()
         if menu is not None:
@@ -848,24 +896,33 @@ class RightPcController:
 
     def _finish_quit(self) -> bool:
         """End the program once the image service is done or has taken too long. False: not yet."""
+        if self._ended:
+            return True
         done = self._image_service.finished
         if not done and time.monotonic() < self._quit_deadline:
             return False
         if self._quit_timer is not None:
             self._quit_timer.stop()  # first: the warning below runs the event loop
-        warning = self._last_image_warning(done)
-        if warning:
-            record_unconfirmed_cancel(warning)
+        unconfirmed = "" if done else QUIT_UNCONFIRMED
+        while True:
+            count = len(self._image_service.warnings)
+            warning = self._last_image_warning(count, unconfirmed)
+            if not warning:
+                break
+            record_unconfirmed_cancel(warning)  # first: Windows may end the program meanwhile
             self._warn_before_quit(warning)
+            self._image_service.acknowledge(count)
+            unconfirmed = ""  # said; the service may have come to an end and given another one meanwhile
+        self._ended = True
         self._stop_serial()
         self.tray.hide()
         self.qt_app.quit()
         return True
 
-    def _last_image_warning(self, done: bool) -> str:
-        """Whatever the user has not seen yet about orders RIS has left, also from before quitting."""
-        known = self._image_service.last_warning
-        return known if done else "\n".join(filter(None, [known, QUIT_UNCONFIRMED]))
+    def _last_image_warning(self, count: int, unconfirmed: str) -> str:
+        """The first `count` warnings nobody has acknowledged yet, also from before quitting."""
+        known = describe_image_warnings(self._image_service.warnings[:count])
+        return "\n".join(filter(None, [known, unconfirmed]))
 
     def _warn_before_quit(self, text: str) -> None:
         """Waits until it has been read: a tray notification would vanish together with the tray icon."""
@@ -887,14 +944,18 @@ class RightPcController:
         return code
 
     def _stop_background(self) -> None:
-        """The event loop ended without quit(), for example because Windows is shutting down. Nothing
-        can be shown any more, but the last search is still called off before COM is closed."""
-        if self._quitting:
+        """The event loop ended before quit() came to its end or without it, for example because Windows
+        is shutting down. Nothing can be shown any more, but the last search is still called off before
+        COM is closed, and what nobody has acknowledged is written down."""
+        if self._ended:
             return
+        self._ended = True
         self._closing = True
+        if self._quit_timer is not None:
+            self._quit_timer.stop()
         self._image_service.stop()
         done = self._image_service.wait_stopped(5.0)
-        warning = self._last_image_warning(done)
+        warning = self._last_image_warning(len(self._image_service.warnings), "" if done else QUIT_UNCONFIRMED)
         if warning:
             record_unconfirmed_cancel(warning)
         self._stop_serial()

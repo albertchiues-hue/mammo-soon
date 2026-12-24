@@ -66,6 +66,7 @@ class AutoRetrieval(QObject):
         self._alert: QMessageBox | None = None
 
         self.receiver = receiver(self._search, self._happened.emit)
+        self._link.on_right_clock = self.receiver.note_clock  # on the link's threads
         self._happened.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)

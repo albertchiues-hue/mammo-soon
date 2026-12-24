@@ -3,12 +3,15 @@
 Protocol (NDJSON lines terminated by '\\n' at 115200 bps, 8N1). Reports go left to right and
 search requests right to left over the same cable at the same time:
 
-  Left -> Right ping:       {"mammo_serial": 1, "type": "ping", "listening": true|false, "session": "<hex>"}
-  Right -> Left pong:       {"mammo_serial": 1, "type": "pong", "app": "MammoSoonRight"}
+  Left -> Right ping:       {"mammo_serial": 1, "type": "ping", "listening": true|false, "session": "<hex>", "n": <int>}
+  Right -> Left pong:       {"mammo_serial": 1, "type": "pong", "app": "MammoSoonRight", "n": <of the ping>,
+                             "clock": <UTC .NET ticks>}
   Left -> Right payload:    {"mammo_serial": 1, "type": "payload", "id": "<id>", "payload": "MAMMO_HELPER_V1:..."}
   Right -> Left ack:        {"mammo_serial": 1, "type": "ack", "id": "<id>", "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
-  Right -> Left search:     {"mammo_serial": 1, "type": "search", "id": "<request id>", "packet": "MAMMO_SEARCH_V1:..."}
-  Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>", "session": "<hex>",
+  Right -> Left search:     {"mammo_serial": 1, "type": "search", "id": "<request id>", "n": <int>,
+                             "packet": "MAMMO_SEARCH_V1:..."}
+  Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>", "n": <of the search>,
+                             "session": "<hex>",
                              "status": "accepted|duplicate|cancelled|stale|busy|paused|disabled|invalid|error"}
   Right -> Left cancel:     {"mammo_serial": 1, "type": "search_cancel", "id": "<request id>"}
   Left -> Right cancel_ack: {"mammo_serial": 1, "type": "cancel_ack", "id": "<request id>", "session": "<hex>",
@@ -18,7 +21,9 @@ search requests right to left over the same cable at the same time:
 right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
 "session" is new for every run of the workstation program, which remembers searches only that long:
 "I never received it" says nothing when it comes from another session than the search was sent to.
-Either side may be an older version: unknown fields and frame types are ignored.
+"n" is new for every message, and an answer repeats it: a late answer to an earlier attempt must not pass for
+the one to this attempt. "clock" lets the workstation tell how old a search is, however long it took to arrive.
+Either side may be an older version: unknown fields and frame types are ignored, and missing ones accepted.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import itertools
 import json
 import queue
 import re
@@ -37,7 +43,7 @@ import uuid
 from typing import Any, Callable, Iterator
 
 from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
-from workstation.search_packet import request_id_of
+from workstation.search_packet import request_id_of, utc_ticks
 
 DEFAULT_BAUDRATE = 115200
 MAX_LINE_BYTES = 262144
@@ -358,6 +364,14 @@ class SerialSendResult:
     fallback_needed: bool = False
 
 
+_message_numbers = itertools.count(1)
+
+
+def _answers(msg: dict[str, Any], number: int) -> bool:
+    """Is this the answer to the message with this "n", as far as its sender tells?"""
+    return msg.get("n", number) == number
+
+
 class _Waiter:
     def __init__(self, matches: Callable[[dict[str, Any]], bool]) -> None:
         self.matches = matches
@@ -484,6 +498,8 @@ class WorkstationComLink:
         self._listener: _Listener | None = None
         self._closed = False
         self.session = uuid.uuid4().hex  # one link per run of the program, like the searches it remembers
+        # Told with every pong: the right PC's clock in .NET ticks and how long the answer took at most
+        self.on_right_clock: Callable[[int, float], None] | None = None
 
     # --- port handling (callers hold _port_lock) ---
     def _candidate_ports(self, port_setting: str) -> list[str]:
@@ -537,12 +553,19 @@ class WorkstationComLink:
 
     def _ping(self, channel: SerialChannel, listening: bool | None = None) -> bool:
         offer = self._listener is not None if listening is None else listening
+        number, asked = next(_message_numbers), time.monotonic()
         reply = channel.request(
-            {"mammo_serial": 1, "type": "ping", "listening": offer, "session": self.session},
+            {"mammo_serial": 1, "type": "ping", "listening": offer, "session": self.session, "n": number},
             lambda m: m.get("type") == "pong" and m.get("app") == APP_RIGHT_ID,
             self._ping_timeout_s,
         )
-        return reply is not None
+        if reply is None:
+            return False
+        # Only from the answer to this very ping: nobody knows how old another one is
+        clock, tell = reply.get("clock"), self.on_right_clock
+        if tell is not None and reply.get("n") == number and type(clock) is int and clock > 0:
+            tell(clock, time.monotonic() - asked)
+        return True
 
     # --- the single reader ---
     def _read_loop(self, channel: SerialChannel) -> None:
@@ -571,7 +594,7 @@ class WorkstationComLink:
                 status = listener.handle(str(msg.get("packet") or ""))
             except Exception:
                 status = "error"
-        self._answer(channel, "search_ack", str(msg.get("id") or ""), status)
+        self._answer(channel, "search_ack", str(msg.get("id") or ""), status, msg.get("n"))
 
     def _answer_cancel(self, channel: SerialChannel, msg: dict[str, Any]) -> None:
         listener, rid = self._listener, str(msg.get("id") or "")
@@ -582,8 +605,9 @@ class WorkstationComLink:
             status = "error"
         self._answer(channel, "cancel_ack", rid, status)
 
-    def _answer(self, channel: SerialChannel, kind: str, rid: str, status: str) -> None:
-        channel.send({"mammo_serial": 1, "type": kind, "id": rid, "status": status, "session": self.session})
+    def _answer(self, channel: SerialChannel, kind: str, rid: str, status: str, number: object = None) -> None:
+        frame = {"mammo_serial": 1, "type": kind, "id": rid, "status": status, "session": self.session}
+        channel.send(frame if number is None else {**frame, "n": number})
 
     # --- taking searches ---
     def start_listening(
@@ -997,7 +1021,10 @@ class SerialReceiverManager:
         if mtype == "ping":
             rp.session = str(msg.get("session") or "")
             rp.listening_until = time.monotonic() + LISTENING_TTL_S if msg.get("listening") is True else 0.0
-            rp.channel.send({"mammo_serial": 1, "type": "pong", "app": APP_RIGHT_ID})
+            pong = {"mammo_serial": 1, "type": "pong", "app": APP_RIGHT_ID}
+            if msg.get("n") is not None:
+                pong.update(n=msg["n"], clock=utc_ticks())
+            rp.channel.send(pong)
         elif mtype == "payload":
             rp.payloads.put((str(msg.get("id") or ""), str(msg.get("payload") or "")))
         else:
@@ -1053,9 +1080,11 @@ class SerialReceiverManager:
             before, sent.uncertain = sent.uncertain, True
             port = rp.channel.port
             try:
+                number = next(_message_numbers)
                 reply = rp.channel.request(
-                    {"mammo_serial": 1, "type": "search", "id": rid, "packet": packet},
-                    lambda m: m.get("type") == "search_ack" and str(m.get("id") or "") == rid,
+                    {"mammo_serial": 1, "type": "search", "id": rid, "n": number, "packet": packet},
+                    lambda m, n=number: m.get("type") == "search_ack" and str(m.get("id") or "") == rid
+                    and _answers(m, n),
                     self._search_ack_timeout_s,
                 )
                 status = "ack_timeout" if reply is None else str(reply.get("status") or "error")
@@ -1091,17 +1120,18 @@ class SerialReceiverManager:
         """Call off a search whose images are not open yet, on every port that may have it.
 
         Returns a cancel_ack status that holds for all of them: "opening" when any has begun, and
-        "cancelled", "not_received" or "finished" only when each has said something of the kind. A
-        port that is gone or does not answer makes it "no_listener", an answer that proves nothing
-        makes it "unknown".
+        "cancelled", "not_received" or "finished" only when each has said something of the kind and no
+        other can have it. A port that is gone or does not answer makes it "no_listener", an answer
+        that proves nothing makes it "unknown".
 
         Ports the search went out on are asked also when their reply was lost and they therefore do
         not count as listening until the next heartbeat.
 
         `by_clipboard`: the search has been on the shared clipboard too, where any workstation may
-        have taken it. Then all that were listening at that time or are now have to answer, and their
-        answers count alike. Nobody can list who else reads the clipboard, so that all of them deny it
-        is "unknown", never a proof that no images were opened."""
+        have taken it. Then all that were listening at that time or are now are asked as well, but
+        nobody can list who else reads the clipboard. Whatever they say, being done with it included,
+        holds for themselves only, so the answer is never one of those three: "opening" is the only
+        thing one workstation can say for certain, everything else leaves it "unknown" at best."""
         with self._ctl_lock:
             records = [sent for sent in self._sent.get(request_id, ()) if sent.sent or by_clipboard]
             open_ports = [rp for rp in self._open_ports.values() if rp.channel.is_open]
@@ -1140,7 +1170,7 @@ class SerialReceiverManager:
             return _CANCEL_ORDER.index(status if status in _CANCEL_ORDER else "")
 
         worst = min(results, key=rank)
-        return "unknown" if by_clipboard and worst in ("cancelled", "not_received") else worst
+        return "unknown" if by_clipboard and worst in ("cancelled", "not_received", "finished") else worst
 
     def _ask_to_cancel(self, rp: _RightPort, request_id: str) -> tuple[str, str]:
         try:

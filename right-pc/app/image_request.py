@@ -11,8 +11,15 @@ clipboard is not a receipt: nobody answers there, so the status then says that t
 not confirmed anything. The same goes for a COM message whose reply is lost: the workstation may
 have it, so it is remembered and called off like an accepted one.
 
-That images may still appear for an order RIS has left is kept as a warning until the user interface
-has shown it, see ImageRequestService.shown().
+Once a request has been on the clipboard, if only for a moment, nobody can list who has it. No answer of
+one workstation, except that it is opening the images, says anything about the others then: that request
+is never certainly over, and nothing is sent under a new id for its order unless the user asks.
+
+The same order never has two examination dates. When RIS shows another one, nothing is sent for it: that is
+a data anomaly for a person to look into.
+
+That images may still appear for an order RIS has left is kept as a warning until the user has
+acknowledged it, see ImageRequestService.warnings.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ from typing import Any, Callable, Mapping, NamedTuple, Protocol
 from app.ris_orders import OrderWatcher, RisOrder, confirm_row, nothing_open
 from bridge import mammo_ris_inject
 from workstation import clipboard_win
-from workstation.search_packet import LATEST_START_S, SearchRequest, encode_request, request_id_of
+from workstation.search_packet import SearchRequest, encode_request, may_still_open, request_id_of
 from workstation.serial_link import NOT_TAKEN, REFUSED, SearchSendResult
 
 
@@ -70,6 +77,8 @@ _UNCONFIRMED = "左機未確認取消，可能仍會開啟上一筆影像，請�
 _OPENING = "取消時左機已開始開啟上一筆影像，請核對左機病人"
 _STILL_ON_CLIPBOARD = "叫片仍留在剪貼簿，左機可能仍會開啟上一筆影像，請核對左機病人"
 _LEFT_ORDER = "無法確認 RIS 仍是同一筆檢單"
+_ASK_AGAIN = "左機已略過這次叫片。叫片曾放上剪貼簿，不會自動重送；仍需影像請按「重送目前檢單」"
+_TWO_DATES = "資料異常：同一檢單出現不同檢查日期，未換片，請人工檢查 RIS"
 
 
 # Longer than this ago RIS may have moved on: read it once more before sending
@@ -127,10 +136,6 @@ class ImageRequester:
     def pending(self) -> bool:
         return self._request is not None
 
-    @property
-    def pending_key(self) -> tuple[str, str] | None:
-        return self._order.key if self._order is not None else None
-
     def is_for(self, order: RisOrder) -> bool:
         """Is the pending request for `order`?"""
         return self._order is not None and _same(self._order, order)
@@ -174,13 +179,15 @@ class ImageRequester:
                 answer = self._cancel_com(rid, handed.by_clipboard)
             except Exception:
                 answer = "error"
+            if handed.by_clipboard and answer != "opening":
+                answer = "unknown"  # whoever answered speaks for itself only
             del self._handed[rid]
             answers.append(answer)
             if answer == "opening":
                 self.cancel_warning = _OPENING
             elif answer in _NOT_OPENED or answer == "finished":
                 continue
-            elif now is None or now - handed.at < LATEST_START_S:  # later no workstation takes it
+            elif now is None or may_still_open(now - handed.at):
                 self.cancel_warning = self.cancel_warning or _UNCONFIRMED
         return answers
 
@@ -202,12 +209,16 @@ class ImageRequester:
         if now >= self._deadline:
             self._request = self._order = None
             reason = self._reason if on_screen and self._reason else _LEFT_ORDER
-            return Delivery("failed", reason, uncertain=request.request_id in self._handed)
+            # Also when only an earlier request for this order may have arrived
+            return Delivery("failed", reason, uncertain=bool(self._handed))
         if not on_screen:
             return None
         # Same id on every attempt and both routes, stamped with the current time
         packet = encode_request(request)
-        com = self._send_com(packet)
+        try:
+            com = self._send_com(packet)
+        except Exception:
+            com = SearchSendResult("error", uncertain=True)  # nobody knows how far it got
         # Earlier ones for this order stay remembered: another port may have them
         settled = com.status in NOT_TAKEN and not com.uncertain
         handed = self._handed.get(request.request_id)
@@ -222,11 +233,16 @@ class ImageRequester:
         elif stopped():
             return None
         elif com.status == "stale":
-            # Only after this app was restarted with the clock set back; the next attempt is stamped later
-            delivery = Delivery("waiting", "左機已收到較新的叫片")
+            # This app was restarted with the clock set back, or the message was held up on its way; the
+            # next attempt is stamped later
+            delivery = Delivery("waiting", "左機已收到較新的叫片，或這次叫片已逾時")
         elif com.status == "cancelled":
             # It gave this id up without opening anything, for example because the report window was
-            # opened, and will not take it by clipboard either. RIS still shows the order: a new one
+            # opened, and will not take it by clipboard either. RIS still shows the order: a new one,
+            # which another workstation that has the earlier one from the clipboard would take as well
+            if any(h.by_clipboard for h in self._handed.values()):
+                self._request = self._order = None
+                return Delivery("failed", _ASK_AGAIN, uncertain=True)
             if settled:
                 self._request = SearchRequest.create(order.patient_id, order.accession, order.study_date)
             delivery = Delivery("waiting", "左機已略過這次叫片，重新傳送")
@@ -243,7 +259,7 @@ class ImageRequester:
         return delivery
 
     def _hand_over(self, request_id: str, order: RisOrder, now: float, by_clipboard: bool = False) -> None:
-        self._handed = {rid: h for rid, h in self._handed.items() if now - h.at < LATEST_START_S}
+        self._handed = {rid: h for rid, h in self._handed.items() if may_still_open(now - h.at)}
         before = self._handed.pop(request_id, None)
         self._handed[request_id] = _Handed(order, now, by_clipboard or (before is not None and before.by_clipboard))
 
@@ -293,6 +309,7 @@ def no_com(_packet: str) -> SearchSendResult:
 
 
 _OFFLINE = "等待 RIS 連線"
+_REMEMBERED_DATES = 5000
 
 
 class ImageRequestService:
@@ -311,8 +328,8 @@ class ImageRequestService:
         offline_poll_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """`on_status(text, is_problem)` is called on the service thread, without patient data. Call
-        shown(text) once the user has seen a problem; until then `last_warning` may repeat it."""
+        """`on_status(text, is_problem)` is called on the service thread, without patient data. The
+        problems that must not be missed are in `warnings` too, until acknowledge()."""
         self._requester = requester
         self._on_status = on_status
         self._read_row = read_row
@@ -326,9 +343,10 @@ class ImageRequestService:
         self._again = threading.Event()
         self._stop: threading.Event | None = None
         self._last_status = ""
-        # Warnings that images of an order RIS has left may still appear, and that the user has not seen
-        self._unshown: list[str] = []
-        self._unshown_lock = threading.Lock()
+        self._dates: dict[tuple[str, str], str] = {}  # the first examination date of each order
+        self._refused: tuple[str, str] | None = None  # the open order, if it has been said to have two
+        self._warnings: tuple[str, ...] = ()
+        self._warnings_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         # start() right after stop() must not leave two threads using the requester
         self._run_lock = threading.Lock()
@@ -338,16 +356,16 @@ class ImageRequestService:
         return self._stop is not None
 
     @property
-    def last_warning(self) -> str:
-        """All such warnings that nobody has shown yet, whenever they were given; "" when none."""
-        with self._unshown_lock:
-            return "\n".join(dict.fromkeys(self._unshown))
+    def warnings(self) -> tuple[str, ...]:
+        """Every warning that images of an order RIS has left may still appear, or that an order has two
+        examination dates, that the user has not acknowledged, the oldest first. Time alone never removes
+        one: that a notification was put up does not mean that anybody has read it."""
+        return self._warnings
 
-    def shown(self, text: str) -> None:
-        """The user has seen one warning with this text. on_status is called once for each."""
-        with self._unshown_lock:
-            if text in self._unshown:
-                self._unshown.remove(text)
+    def acknowledge(self, count: int) -> None:
+        """The user has confirmed the first `count` of `warnings`: those that were on the screen."""
+        with self._warnings_lock:
+            self._warnings = self._warnings[count:]
 
     def start(self) -> None:
         if self._stop is None:
@@ -385,6 +403,7 @@ class ImageRequestService:
         with self._run_lock:
             self._watcher = self._make_watcher()
             self._last_status = ""
+            self._refused = None
             wait = 0.0
             while not stop.wait(wait):
                 try:
@@ -421,6 +440,29 @@ class ImageRequestService:
         if self._requester.cancel_warning:  # at once, whatever becomes of the new request
             self._warn(self._requester.cancel_warning)
 
+    def _has_two_dates(self, order: RisOrder) -> bool:
+        """Has RIS shown this order with another examination date before? The first one counts."""
+        first = self._dates.setdefault(order.key, order.study_date)
+        while len(self._dates) > _REMEMBERED_DATES:
+            del self._dates[next(iter(self._dates))]
+        if first == order.study_date:
+            self._refused = None
+        return first != order.study_date
+
+    def _refuse(self, order: RisOrder, was_to_be_sent: bool, asked_again: bool, now: float) -> None:
+        """Nothing goes out for an order with two dates, and what did is called off."""
+        if was_to_be_sent:
+            self._watcher.not_delivered()
+        if self._refused != order.key:
+            self._refused = order.key
+            if self._requester.cancel(now):
+                self._watcher.not_delivered()
+            if self._requester.cancel_warning:
+                self._warn(self._requester.cancel_warning)
+            self._warn(_TWO_DATES)
+        elif asked_again:
+            self._on_status(_TWO_DATES, True)
+
     def poll(self, stopped: Callable[[], bool] = lambda: False) -> float:
         """One round; returns how long to wait before the next."""
         watcher, requester = self._watcher, self._requester
@@ -436,7 +478,10 @@ class ImageRequestService:
         ready = watcher.observe(order, asked, now, known=known)
         current = watcher.current
         settled = watcher.showing is not None  # confirmed since the last different or failed reading
-        if ready is not None:
+        if settled and self._has_two_dates(current):
+            self._again.clear()
+            self._refuse(current, ready is not None, again, now)
+        elif ready is not None:
             self._again.clear()
             self._ask_for(ready, now)
         elif before is not None and current is None:
@@ -444,8 +489,6 @@ class ImageRequestService:
         elif settled and not current.is_mammography and (again or before != current):
             self._again.clear()
             self._leave("目前檢單不是乳攝，未換片", now)
-        elif settled and requester.pending_key == current.key and not requester.is_for(current):
-            self._ask_for(current, now)  # RIS corrected the examination date meanwhile
         if self._clock() - now > _READING_IS_OLD_S:
             return 0.0  # nobody answered the cancel for a while
 
@@ -489,8 +532,8 @@ class ImageRequestService:
 
     def _warn(self, text: str) -> None:
         """Kept first: the program may be quitting, and then nobody shows what on_status is told."""
-        with self._unshown_lock:
-            self._unshown.append(text)
+        with self._warnings_lock:
+            self._warnings += (text,)
         self._last_status = text
         self._on_status(text, True)
 

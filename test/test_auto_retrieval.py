@@ -20,7 +20,7 @@ from workstation.config import DEFAULT_CONFIG, load_config, save_config
 from workstation.local_search import SearchOutcome
 from workstation.open_guard import OpenGuard
 from workstation.search_calibration import Rect
-from workstation.search_packet import SearchRequest, encode_request
+from workstation.search_packet import SearchRequest, encode_request, utc_ticks
 from workstation.search_receiver import SearchReceiver
 from workstation.ui_search_calibrate import (
     CalibrationError, SearchCalibrationDialog, calibrate_dialog, calibrate_list, calibrate_viewer,
@@ -187,6 +187,41 @@ def test_com_request_opens_the_images(rig, qapp) -> None:
     assert r.link.handle(packet()) == "accepted"
     r.settle(qapp)
     assert len(r.desk.row_clicks) == 2 and "相符" in r.status and not r.balloons
+
+
+def test_com_request_that_was_held_up_is_not_searched_for(rig, qapp) -> None:
+    """Q03: the link has told the receiver the right PC's clock before the first search arrives."""
+    r = rig()
+    r.auto.set_enabled(True)
+    r.link.on_right_clock(utc_ticks(), 0.01)
+    late = encode_request(SearchRequest.create("0012345", "123456789001", "2026-12-17"), utc_ticks() - 61 * 10**7)
+    assert r.link.handle(late) == "stale"
+    r.settle(qapp)
+    assert "逾時" in r.status and r.balloons[-1][1] and not r.desk.row_clicks
+    assert r.link.handle(packet()) == "accepted"
+    r.auto._set_status("搜尋中…")
+    r.settle(qapp)
+    assert len(r.desk.row_clicks) == 2
+
+
+def test_search_that_gets_too_old_on_its_way_ends_before_the_first_click(rig, qapp) -> None:
+    """Q03, with the real search: it was taken in time, but the screen took too long."""
+    r = rig()
+    r.auto.set_enabled(True)
+    clock = r.auto.receiver._clock
+    grab, grabs = r.desk.grab, []
+
+    def slow_grab(*args):
+        grabs.append(True)
+        if len(grabs) == 3:
+            r.auto.receiver._clock = lambda: clock() + 95
+        return grab(*args)
+
+    r.desk.grab = slow_grab
+    assert r.link.handle(packet()) == "accepted"
+    r.settle(qapp)
+    assert len(grabs) >= 3 and not r.desk.row_clicks
+    assert "逾時" in r.status and r.balloons[-1][1] and r.auto.receiver.enabled
 
 
 def test_settings_or_calibration_window_answers_paused(rig) -> None:

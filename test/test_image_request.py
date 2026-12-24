@@ -8,14 +8,15 @@ from types import SimpleNamespace
 
 import app.config as rp_config
 import pytest
-from app.image_request import ImageRequester, ImageRequestService, no_com
+from app.image_request import Delivery, ImageRequester, ImageRequestService, no_com
 from app.ris_orders import OrderWatcher, confirm_row, is_mammography_order, nothing_open
 from bridge import mammo_ris_inject
 from test_search_link import FakePort
 
 from workstation import clipboard_win
 from workstation.search_packet import (
-    LATEST_START_S, MAX_CLOCK_SKEW_TICKS, PacketError, SearchRequest, decode_request, encode_request, request_id_of,
+    LATEST_OPEN_S, MAX_CLOCK_SKEW_S, MAX_CLOCK_SKEW_TICKS, OPEN_TTL_S, PacketError, SearchRequest, decode_request,
+    encode_request, request_id_of,
 )
 from workstation.serial_link import SearchSendResult, SerialReceiverManager
 
@@ -405,6 +406,16 @@ def test_text_copied_right_after_ours_is_not_taken_for_ours(user32) -> None:
     assert ours != user32.seq and user32.text == "a report"
 
 
+def test_text_that_cannot_be_read_back_has_been_on_the_clipboard_all_the_same(user32, monkeypatch) -> None:
+    def broken() -> str:
+        raise OSError("lost")
+
+    monkeypatch.setattr(clipboard_win, "_open_text", broken)
+    with pytest.raises(clipboard_win.ClipboardOverwritten):
+        clipboard_win.replace_clipboard_text("ours", 10)
+    assert user32.text == "ours" and not user32.is_open
+
+
 def test_report_copied_right_after_our_request_is_not_overwritten(user32) -> None:
     from app.image_request import WindowsClipboard
 
@@ -567,8 +578,9 @@ def test_uncertain_port_is_remembered_whatever_the_other_port_answers() -> None:
 
 @pytest.mark.parametrize("status", ["accepted", "no_listener"])
 def test_unconfirmed_cancel_is_a_reason_to_warn_as_long_as_a_workstation_could_take_the_request(status) -> None:
-    """P05: a workstation takes messages much older than a minute when the clocks differ."""
-    for now, warned in ((61.0, True), (LATEST_START_S - 1, True), (LATEST_START_S + 1, False)):
+    """P05: a workstation takes messages much older than a minute when the clocks differ. Q03: and it may
+    need until its last moment to open the images."""
+    for now, warned in ((61.0, True), (1200.0, True), (LATEST_OPEN_S, True), (LATEST_OPEN_S + 1, False)):
         post = Post(status)
         post.requester.request(confirm_row(row()))
         assert post.requester.step(0.0).sent
@@ -577,10 +589,12 @@ def test_unconfirmed_cancel_is_a_reason_to_warn_as_long_as_a_workstation_could_t
 
 
 def test_a_message_can_be_taken_no_later_than_the_right_pc_answers_for_it() -> None:
-    """P05: the workstation's clock is as far behind as allowed, the message as old as allowed."""
+    """P05: the workstation's clock is as far behind as allowed, the message as old as allowed. Q03: taken
+    at that moment it may still be opened until OPEN_TTL_S later."""
     packet = encode_request(SearchRequest.create("0012345", "1001", "2026-12-17"), 10**18)
-    behind = MAX_CLOCK_SKEW_TICKS
-    last = 10**18 + round(LATEST_START_S * 10_000_000)
+    behind, oldest_s = MAX_CLOCK_SKEW_TICKS, 2 * MAX_CLOCK_SKEW_S
+    last = 10**18 + round(oldest_s * 10_000_000)
+    assert oldest_s + OPEN_TTL_S < LATEST_OPEN_S
     decode_request(packet, last - behind)
     with pytest.raises(PacketError):
         decode_request(packet, last - behind + 1)
@@ -617,6 +631,74 @@ def test_cancel_says_whether_the_request_has_been_on_the_clipboard() -> None:
     assert [post.requester.step(t).status for t in (0.0, 1.0, 2.0)] == ["waiting", "waiting", "com"]
     post.requester.cancel(3.0)
     assert post.by_clipboard == [True] and len(post.cancelled) == 1
+
+
+@pytest.mark.parametrize("answer", ["finished", "cancelled", "not_received", "unknown", "no_listener", "opening"])
+def test_no_answer_of_one_workstation_confirms_the_cancel_of_a_request_from_the_clipboard(answer) -> None:
+    """Q01: decided here as well, whatever the link makes of the answers."""
+    post = Post("no_listener")
+    post.cancel_answer = answer
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0).status == "clipboard"
+    assert post.requester.cancel(5.0) is False
+    assert ("已開始開啟" if answer == "opening" else "未確認取消") in post.requester.cancel_warning
+    # The same when the next order takes its place
+    post.requester.request(confirm_row(row("1")))
+    post.requester.step(6.0)
+    post.requester.request(confirm_row(row("2")))
+    assert post.requester.cancel_warning
+
+
+@pytest.mark.parametrize("error", ["overwritten", "written, then sent again by hand"])
+def test_order_that_has_been_on_the_clipboard_gets_no_new_id_by_itself(error) -> None:
+    """Q08: another workstation may have taken the first one; it would search for the new id as well."""
+    post = Post("busy", "cancelled")
+    post.requester.request(confirm_row(row()))
+    if error == "overwritten":
+        post.clip.error = clipboard_win.ClipboardOverwritten("something else was copied right after ours")
+        assert post.requester.step(0.0).status == "waiting"
+    else:
+        assert post.requester.step(0.0).status == "clipboard"
+        post.requester.request(confirm_row(row()))
+    delivery = post.requester.step(1.0)
+    assert (delivery.status, delivery.uncertain) == ("failed", True) and "重送目前檢單" in delivery.reason
+    assert not post.requester.pending and post.requester.step(2.0) is None and len(post.packets) == 2
+    assert post.requester.cancel(3.0) is False and post.requester.cancel_warning  # still answered for
+
+
+def test_order_from_the_clipboard_is_not_sent_again_when_it_is_opened_again() -> None:
+    """Q08, whole service: given up after "cancelled", then left and opened once more."""
+    s = Station("busy", "cancelled")
+    s.post.cancel_answer = "cancelled"
+    s.post.clip.error = clipboard_win.ClipboardOverwritten("something else was copied right after ours")
+    s.run()
+    s.row = row("1")
+    assert s.run(5.0) == 2 and "核對左機病人" in s.said[-1][0]
+    s.row = row("5", name="乳房超音波", code="U1")
+    s.run()
+    assert s.service.warnings
+    s.row = row("1")
+    assert s.run() == 0
+
+
+def test_attempt_that_breaks_off_may_have_arrived() -> None:
+    post = Post()
+    post.requester._send_com = lambda _packet: 1 / 0
+    post.requester._consumed = lambda _seq: False
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0).status == "waiting"
+    assert post.requester.step(20.0).uncertain
+    assert post.requester.cancel(21.0) is False and post.requester.cancel_warning
+
+
+def test_order_is_not_certainly_undelivered_while_an_earlier_request_for_it_is_out() -> None:
+    post = Post("accepted", "no_listener")
+    post.requester.request(confirm_row(row()))
+    assert post.requester.step(0.0).status == "com"
+    post.requester._consumed = lambda _seq: False
+    post.requester.request(confirm_row(row()))  # sent again by hand, and nothing gets through
+    assert post.requester.step(1.0).status == "waiting"
+    assert post.requester.step(17.0) == Delivery("failed", "剪貼簿有尚未處理的新內容", uncertain=True)
 
 
 def test_a_cancel_that_fails_is_an_unconfirmed_one() -> None:
@@ -720,7 +802,7 @@ def test_waiting_request_is_not_sent_once_ris_shows_something_else() -> None:
     assert [decode_request(t).accession for t in s.post.clip.writes] == ["2001"]
 
 
-def test_waiting_request_follows_a_ris_restart_and_a_corrected_date() -> None:
+def test_waiting_request_follows_a_ris_restart() -> None:
     s = Station("no_listener")
     s.run()
     s.post.requester._consumed = lambda seq: False
@@ -728,10 +810,46 @@ def test_waiting_request_follows_a_ris_restart_and_a_corrected_date() -> None:
     s.run()
     s.token = "t2"
     assert s.run(1.0) > 1
-    s.row = row("1", examDate="2026.12.18 09:00")
     s.post.requester._consumed = lambda seq: True
     s.run()
-    assert [decode_request(t).study_date for t in s.post.clip.writes] == ["2026-12-18"]
+    assert [decode_request(t).study_date for t in s.post.clip.writes] == ["2026-12-17"]
+
+
+OTHER_DATE = {"examDate": "2026.12.18 09:00"}
+
+
+@pytest.mark.parametrize("route", ["waiting", "com", "clipboard"])
+def test_order_that_ris_shows_with_a_second_date_is_called_off_and_never_sent_with_it(route) -> None:
+    """TC: the same order has one examination date. The other one is an anomaly, not a correction."""
+    s = Station("accepted" if route == "com" else "no_listener")
+    s.post.cancel_answer = "cancelled"
+    s.run()
+    s.post.requester._consumed = lambda seq: route != "waiting"
+    s.row = row("1")
+    s.run()
+    s.post.requester._consumed = lambda seq: True
+    sent = len(s.post.packets)
+    s.row = row("1", **OTHER_DATE)
+    s.run(5.0)
+    assert len(s.post.packets) == sent and not s.post.requester.pending
+    assert len(s.post.cancelled) == (route != "waiting")
+    assert any("資料異常" in text and problem for text, problem in s.said)
+    assert sum("資料異常" in text for text in s.service.warnings) == 1  # not at every reading
+    assert any("未確認取消" in text for text in s.service.warnings) == (route == "clipboard")
+    s.service.send_again()  # neither when asked for
+    s.run()
+    assert len(s.post.packets) == sent and "資料異常" in s.said[-1][0]
+
+
+def test_order_opened_again_with_a_second_date_is_not_sent_until_ris_shows_the_first_one() -> None:
+    s = Station()
+    s.post.cancel_answer = "finished"
+    s.run()
+    for reading, sent in ((row("1"), 1), (row("2"), 1), (row("1", **OTHER_DATE), 0), (row("2"), 1),
+                          (row("1", **OTHER_DATE), 0), (NOTHING, 0), (row("1"), 1)):
+        s.row = reading
+        assert s.run() == sent, reading
+    assert {decode_request(p).study_date for p in s.post.packets} == {"2026-12-17"}
 
 
 def test_unconfirmed_request_is_given_up_and_sent_when_opened_again() -> None:
@@ -1024,7 +1142,7 @@ def test_switching_off_calls_off_the_last_search_and_says_when_nobody_confirms()
     assert s.post.cancelled == [request_id_of(s.post.packets[0])]
     assert "未確認取消" in s.said[-1][0] and s.said[-1][1]
     assert len(tries) == 3 and not s.post.requester.holds_clipboard
-    assert s.service.finished and s.service.last_warning == s.said[-1][0]
+    assert s.service.finished and s.service.warnings == (s.said[-1][0],)
 
 
 def test_text_that_cannot_be_taken_back_at_the_end_is_said(monkeypatch) -> None:
@@ -1041,7 +1159,7 @@ def test_text_that_cannot_be_taken_back_at_the_end_is_said(monkeypatch) -> None:
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=time.monotonic))
     s.service.start()
     s.service.stop()
-    assert s.service.wait_stopped(3.0) and "剪貼簿" in s.service.last_warning and s.said[-1][1]
+    assert s.service.wait_stopped(3.0) and "剪貼簿" in s.service.warnings[0] and s.said[-1][1]
 
 
 # ---------------------------------------------------------------- application
@@ -1101,8 +1219,9 @@ def test_quitting_shows_what_became_of_the_last_search_before_everything_closes(
 
     qapp, ctrl, order = QApplication.instance(), make_controller(), []
     warning = "取消時左機已開始開啟上一筆影像"
-    service = SimpleNamespace(stop=lambda: order.append("stop"), finished=False, last_warning="", running=False,
+    service = SimpleNamespace(stop=lambda: order.append("stop"), finished=False, warnings=(), running=False,
                               wait_stopped=lambda _s: True)
+    service.acknowledge = lambda count: setattr(service, "warnings", service.warnings[count:])
     monkeypatch.setattr(ctrl, "_image_service", service)
     monkeypatch.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
     monkeypatch.setattr(ctrl.tray, "hide", lambda: order.append("tray hidden"))
@@ -1123,7 +1242,7 @@ def test_quitting_shows_what_became_of_the_last_search_before_everything_closes(
         now[0] += rp_main.QUIT_WAIT_S
     else:
         service.finished = True
-        service.last_warning = warning if ending == "opening" else ""
+        service.warnings = (warning,) if ending == "opening" else ()
         ctrl._show_image_status(warning, True)
     ctrl._finish_quit()
     said = {"confirmed": [], "opening": [warning], "timeout": [rp_main.QUIT_UNCONFIRMED]}[ending]
@@ -1197,27 +1316,108 @@ def test_quitting_while_the_last_order_is_being_called_off_does_not_lose_its_war
     assert expected in (rp_main.data_dir() / "image-request-warnings.log").read_text("utf-8")
 
 
-def test_a_warning_counts_as_seen_only_after_it_has_been_up_for_a_while(make_controller, monkeypatch) -> None:
-    from PySide6 import QtCore
+def test_warning_stays_until_the_user_acknowledges_it(make_controller, monkeypatch) -> None:
+    """Q02: that a notification was put up, however long ago, does not mean that anybody has read it."""
+    from PySide6.QtCore import QCoreApplication, Qt
+    from PySide6.QtTest import QTest
 
-    ctrl, balloons, later = make_controller(), [], []
+    ctrl, balloons = make_controller(), []
     monkeypatch.setattr(ctrl.tray, "showMessage", lambda _title, text: balloons.append(text))
-    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda _ms, call: later.append(call))
     service = ctrl._image_service
-    service._warn("one")
-    service._warn("two")
-    service._warn("one")  # about yet another order
-    QtCore.QCoreApplication.processEvents()
-    assert balloons == ["one", "two", "one"] and service.last_warning == "one\ntwo"
-    later[0]()
-    assert service.last_warning == "two\none"  # the third one is still up
-    for call in later[1:]:
-        call()
-    assert service.last_warning == ""
-    service._warn("three")  # and nobody had the time to show it
-    assert ctrl._last_image_warning(True) == "three"
-    assert ctrl._last_image_warning(False).splitlines()[0] == "three"
-    service.shown("three")
+    for text in ("one", "two", "one"):  # the last one about yet another order
+        service._warn(text)
+    QCoreApplication.processEvents()
+    box = ctrl._image_box
+    assert balloons == ["one", "two", "one"] and box.isVisible() and box.text() == "one（2 次）\ntwo"
+    assert box.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating) and not box.isModal()
+    assert box.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    QTest.keyClick(box, Qt.Key.Key_Return)  # meant for the report that is being typed
+    QTest.keyClick(box, Qt.Key.Key_Space)
+    QTest.qWait(50)
+    assert box.isVisible() and len(service.warnings) == 3
+
+    late = threading.Thread(target=service._warn, args=("three",))  # as the service does it
+    late.start()
+    late.join()  # just before the click, and not on the screen yet
+    box.buttons()[0].click()
+    assert service.warnings == ("three",) and ctrl._image_box.text() == "three"
+    QCoreApplication.processEvents()
+    ctrl._image_box.buttons()[0].click()
+    assert service.warnings == () and ctrl._image_box is None
+
+
+@pytest.fixture
+def quitting(make_controller, monkeypatch):
+    """A controller with a service that ends when the test says so, and what the user gets to see."""
+    from app import main as rp_main
+    from PySide6.QtWidgets import QApplication
+
+    qapp, ctrl, now = QApplication.instance(), make_controller(), [100.0]
+    service, shown = ctrl._image_service, []
+    ended = threading.Event()
+    service._thread = SimpleNamespace(is_alive=lambda: not ended.is_set(), join=lambda _s: None)
+    monkeypatch.setattr(rp_main, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    monkeypatch.setattr(ctrl.tray, "showMessage", lambda *_a: None)
+    monkeypatch.setattr(ctrl, "_warn_before_quit", lambda text: shown.append(text))
+    monkeypatch.setattr(qapp, "quit", lambda: shown.append("quit"), raising=False)
+
+    def logged() -> str:
+        path = rp_main.data_dir() / "image-request-warnings.log"
+        return path.read_text("utf-8") if path.exists() else ""
+
+    yield SimpleNamespace(ctrl=ctrl, service=service, now=now, shown=shown, ended=ended, logged=logged,
+                          events=qapp.processEvents)
+    service._thread = None
+
+
+def test_quitting_five_seconds_after_a_warning_that_nobody_acknowledged_shows_it_again(quitting) -> None:
+    """Q02: the cancel of the next order is still being waited for when six seconds have passed."""
+    q = quitting
+    q.service._warn("A")
+    q.service._warn("B")
+    q.events()
+    box = q.ctrl._image_box
+    q.now[0] += 5
+    q.ctrl.quit()
+    assert not box.isVisible() and q.service.warnings == ("A", "B")  # closed, not acknowledged
+    q.now[0] += 3
+    q.events()
+    assert q.ctrl._finish_quit() is False and q.shown == []
+    q.service._warn("C")
+    q.ended.set()
+    assert q.ctrl._finish_quit() is True
+    assert q.shown == ["A\nB\nC", "quit"] and "A；B；C" in q.logged()
+
+
+def test_warning_that_comes_while_the_last_one_is_read_is_shown_as_well(quitting) -> None:
+    from app import main as rp_main
+
+    q = quitting
+
+    def read(text: str) -> None:
+        q.shown.append(text)
+        if len(q.shown) == 1:  # the service took too long; now it is done
+            q.service._warn("late")
+            q.ended.set()
+
+    q.ctrl._warn_before_quit = read
+    q.service._warn("A")
+    q.ctrl.quit()
+    q.now[0] += rp_main.QUIT_WAIT_S
+    q.ctrl._finish_quit()
+    assert q.shown == ["A\n" + rp_main.QUIT_UNCONFIRMED, "late", "quit"] and "late" in q.logged()
+
+
+def test_windows_shutting_down_while_quitting_still_writes_everything_down(quitting, monkeypatch) -> None:
+    """The event loop ends while quit() waits for the service: nobody comes to _finish_quit() any more."""
+    q, closed = quitting, []
+    monkeypatch.setattr(q.ctrl._serial_mgr, "stop", lambda: closed.append(True))
+    q.service._warn("A")
+    q.ctrl.quit()
+    monkeypatch.setattr(q.ctrl.qt_app, "exec", lambda: 0, raising=False)
+    q.ended.set()
+    assert q.ctrl.run() == 0
+    assert "A" in q.logged() and closed == [True]
 
 
 def test_controller_wiring(make_controller, monkeypatch, tmp_path) -> None:
@@ -1274,7 +1474,7 @@ def test_controller_wiring(make_controller, monkeypatch, tmp_path) -> None:
         order = []
         with monkeypatch.context() as closing:
             closing.setattr(ctrl, "_image_service", SimpleNamespace(
-                stop=lambda: order.append("no more requests"), last_warning="",
+                stop=lambda: order.append("no more requests"), warnings=(),
                 wait_stopped=lambda _s: order.append("called off") or False))
             closing.setattr(ctrl._serial_mgr, "stop", lambda: order.append("COM closed"))
             closing.setattr(qapp, "exec", lambda: 0, raising=False)
