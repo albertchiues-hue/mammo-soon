@@ -5,7 +5,6 @@ comparison here.
 """
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import date
 import tkinter as tk
 from tkinter import ttk
@@ -14,7 +13,7 @@ from . import handoff_store as store
 from . import prior_theme as theme
 from . import prior_review as review
 from . import prior_sync as sync
-from .prior_review_window import Busy, FONT
+from .prior_review_window import DAY_MOVED, NAS_ERROR, Busy, FONT
 
 
 def monthly(snapshots):
@@ -28,35 +27,33 @@ def monthly(snapshots):
 
 
 def one_per_order(folder, snapshots):
-    """(for the totals, for the list) when one order has results under both of its accessions.
-
-    The totals count it once, by its first completion. The list may show either accession.
-    """
+    """The results that count for the totals: an order with one under both of its accessions counts
+    once, by its first completion."""
     known = store.listing(folder)
-    totals, rows = dict(snapshots), dict(snapshots)
+    totals = dict(snapshots)
     for key in known.links:
         old = snapshots.get(key)
         try:
             new = snapshots.get(store.linked_key(folder, key))
         except (OSError, ValueError):
             continue
-        if new is None or not new.completion:
-            continue
-        if old is None or not old.completion:
-            rows[key] = replace(new, case=sync.Case(key, new.case.exam))
-        else:
+        if new is not None and new.completion and old is not None and old.completion:
             later = key if old.completion.at >= new.completion.at else new.case.key
             totals.pop(later, None)
-    return totals, rows
+    return totals
 
 
-def match_rows(rows, snapshots, errors):
+def match_rows(rows, snapshots, errors, moved=()):
+    """`errors` and `moved` as the review list has them, see prior_review.check. An order under its
+    PACS accession shows what the order has."""
     for row in rows:
         case = sync.Case.identify(row.pid, row.acc, row.exam)
         snap = snapshots.get(case.key)
         done = None
-        if case.key in errors or (snap and snap.case != case):
-            state = "NAS 異常"
+        if case.key in moved or (snap and snap.case != case):
+            state = DAY_MOVED
+        elif case.key in errors:
+            state = NAS_ERROR
         elif snap and snap.completion:
             state, done = "已完成", snap.completion
         elif snap:
@@ -104,7 +101,7 @@ class ProgressWindow:
         bar.pack(fill="x", pady=(0, 10))
         ttk.Label(bar, textvariable=self.source, font=(FONT, 12, "bold")).pack(side="left")
         box = ttk.Combobox(bar, textvariable=self.view, width=10, state="readonly",
-                           values=("全部", "待處理", "已完成", "未署名", "NAS 異常", *sync.ASSISTANTS))
+                           values=("全部", "待處理", "已完成", "未署名", DAY_MOVED, NAS_ERROR, *sync.ASSISTANTS))
         box.pack(side="left", padx=12)
         box.bind("<<ComboboxSelected>>", self.render)
         table = ttk.Frame(body)
@@ -114,7 +111,8 @@ class ProgressWindow:
             self.tree.heading(c, text=c, command=lambda i=i: self.sort(i))
             self.tree.column(c, width=w, anchor="center")
         self.tree.tag_configure("已完成", **theme.DONE)
-        self.tree.tag_configure("NAS 異常", **theme.WARN)
+        for state in (DAY_MOVED, NAS_ERROR):
+            self.tree.tag_configure(state, **theme.WARN)
         scroll = ttk.Scrollbar(table, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -139,8 +137,8 @@ class ProgressWindow:
         def load():
             records = review.load_all()
             snapshots, errors = sync.scan(self.folder)
-            totals, listed = one_per_order(self.folder, snapshots)
-            return monthly(totals), list(match_rows(records, listed, errors)), len(errors)
+            return (monthly(one_per_order(self.folder, snapshots)),
+                    list(match_rows(records, *review.check(self.folder, records))), len(errors))
 
         def show(data):
             self.totals, self.rows, invalid = data
@@ -164,8 +162,10 @@ class ProgressWindow:
     def render(self, event=None):
         self.tree.delete(*self.tree.get_children())
         completed = sum(row[3] == "已完成" for row in self.rows)
+        moved = sum(row[3] == DAY_MOVED for row in self.rows)
         for row in sorted(self.rows, key=lambda r: r[self.column], reverse=self.descending):
             if self.view.get() in ("全部", row[3], row[4]) or (self.view.get() == "待處理" and row[3] == "未署名"):
                 self.tree.insert("", "end", values=row, tags=(row[3],))
         self.status.set(f"名單共 {len(self.rows)} 筆　已完成 {completed} 筆　目前顯示 {len(self.tree.get_children())} 筆"
+                        + (f"　{DAY_MOVED} {moved} 筆（資料異常），請人工檢查" if moved else "")
                         if self.rows else "本機沒有名單。整體完成進度請看 RIS 暫存狀態。")

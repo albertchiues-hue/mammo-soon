@@ -20,7 +20,7 @@ owed (Work.due): recheck() and completing make up for it first, and until then
 no earlier answer about a difference counts.
 
 One accession has one exam day. When RIS, this PC or the shared folder knows
-another one, the case does not open (store.DAY_CLASH).
+another one, the case does not open (see exam_day).
 
 The assistant side offers no formal save, send or sign-off: completing only
 publishes the shared draft, and RIS temp-save stays manual by default. When it
@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from . import exam_day
 from . import handoff_pipeline as pipeline
 from . import handoff_role
 from . import handoff_status
@@ -254,7 +255,7 @@ class AssistantSession:
         if self.work and self.work.dirty:
             self.pending = target
             other_day = self.work.case.key == target.case.key
-            self.message = (f"{store.DAY_CLASH if other_day else 'RIS 已換到其他檢單。'}"
+            self.message = (f"{exam_day.DAY_CLASH if other_day else 'RIS 已換到其他檢單。'}"
                             f"{self.work.target.pid} 的修改仍保留在原案，"
                             "請先「儲存本機」或「放棄修改」，切換期間不能完成備稿。")
             return
@@ -363,7 +364,9 @@ class AssistantSession:
 
     def _origin_changed(self) -> bool:
         """Whether the local PACS record is another one than the case was opened with."""
-        record, imaged, _reason, _hint = self._local(self.work.target)
+        record, imaged, reason, _hint = self._local(self.work.target)
+        if reason:  # e.g. imported with another exam day since: the case could not be opened any more
+            return True
         return (record.evidence if record is not None else None, imaged) != (self.work.origin, self.work.imaged)
 
     def _load(self, target: Target) -> tuple[Work | None, store.Published | None, str]:
@@ -373,7 +376,7 @@ class AssistantSession:
         """
         if self.days.get(target.case.key, target.exam) != target.exam or (
                 saved_day(target.case, self.local) not in ("", target.exam)):
-            return None, None, store.DAY_CLASH
+            return None, None, exam_day.DAY_CLASH
         record, imaged, reason, hint = self._local(target)
         if reason:
             return None, None, reason
@@ -387,7 +390,7 @@ class AssistantSession:
         if folder:
             try:
                 known_files = store.listing(folder)
-                store.check_day(folder, target.case, target.alias, known=known_files)
+                exam_day.require(folder, target.case, target.alias, known=known_files)
                 if target.case.key in known_files.links:
                     return None, None, store.LINK_CLASH
                 snapshot = sync.read(folder, target.case)
@@ -396,7 +399,7 @@ class AssistantSession:
                 known, alias_base, note = self._published_result(folder, target, snapshot)
                 if draft is not None and snapshot.revision > draft.prior.revision:
                     note += "舊片資料另有新版，請核對並重新完成備稿。"
-            except store.DayClash as exc:
+            except exam_day.ExamChanged as exc:
                 return None, None, str(exc)
             except (OSError, ValueError) as exc:
                 nas_error = "共用資料夾無法讀取，完成前請確認連線。" if isinstance(exc, OSError) else str(exc)
@@ -593,6 +596,9 @@ class AssistantSession:
                                          assistant=assistant, alias_base=work.alias_base,
                                          imaged=work.imaged if work.origin is not None else None,
                                          batch=work.stamp)
+        except exam_day.ExamChanged as exc:
+            self.message = str(exc)  # no newer version to compare with: a person has to look into it
+            raise
         except sync.Conflict:
             # Show the newest version. Older content may only replace it after an explicit choice.
             self._look_again(CONFLICT)
@@ -675,15 +681,21 @@ class AssistantSession:
         if self.published is None or not folder:
             return
         try:
-            case = handoff_status.case_state(folder, self.published.case)
+            alias = self._alias()
+            case = handoff_status.case_state(folder, self.published.case, alias=alias)
             self.ris_state = case.state, case.note
             if case.draft_revision > self.published.draft.revision:
                 self.ris_state = handoff_status.CHECK, f"共用備稿已更新為第 {case.draft_revision} 版，請重新開啟這張檢單"
-            self.can_retry = bool(pipeline.blocked(folder, self.published)
-                                  and not pipeline.blocked(folder, self.published, retry=True)
+            self.can_retry = bool(pipeline.blocked(folder, self.published, alias=alias)
+                                  and not pipeline.blocked(folder, self.published, retry=True, alias=alias)
                                   and self.matches_published())
         except (OSError, ValueError):
             self.ris_state = handoff_status.CHECK, "協作檔無法讀取，請核對"
+
+    def _alias(self) -> sync.Case | None:
+        """The PACS accession RIS gave for the published case, None without one."""
+        same = self.work is not None and self.published is not None and self.work.case == self.published.case
+        return self.work.latest.alias if same else None
 
     def matches_published(self) -> bool:
         """Whether the case on screen is exactly the published draft."""
@@ -756,6 +768,6 @@ class AssistantSession:
             return pipeline.Outcome("refused", "尚未完成備稿。")
         if self.staging:
             return pipeline.Outcome("refused", STAGING)
-        outcome = pipeline.mark_manual_saved(self.shared(), self.published)
+        outcome = pipeline.mark_manual_saved(self.shared(), self.published, self._alias())
         self.refresh_ris_state()
         return outcome

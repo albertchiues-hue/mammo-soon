@@ -39,6 +39,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Assistant side: temp-save one checked draft in RIS after 完成備稿. Works only together
     # with a verified ris_staging_profile.json and an agent that offers stage_verified_editor.
     "ris_auto_stage": False,
+    # Ask the left workstation to open the images when RIS moves to a mammography order
+    "auto_retrieval": False,
 }
 
 

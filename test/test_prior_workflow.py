@@ -1,4 +1,5 @@
 """Synthetic assistant workflow. No connection to PACS, RIS or hospital storage."""
+from dataclasses import replace
 from datetime import datetime
 import gc
 from pathlib import Path
@@ -64,7 +65,7 @@ def test_first_completion_across_months_and_stations(tmp_path, monkeypatch):
     rows = [batch.Row(r.pid, r.acc, "20261215") for r in (one, two, three, four)]
     rows.append(batch.Row(one.pid, one.acc, "20261216"))
     assert [v[3] for v in progress.match_rows(rows, data, errors)] == [
-        "已完成", "已完成", "未署名", "待處理", "NAS 異常"]
+        "已完成", "已完成", "未署名", "待處理", "日期衝突"]
     for file in tmp_path.iterdir():
         assert one.pid not in file.read_text() and one.acc not in file.read_text()
     next(tmp_path.glob("*-00000003.json")).write_bytes(b"{")
@@ -83,14 +84,20 @@ def test_one_order_under_two_accessions_counts_once(tmp_path):
     first, later = snap(pacs, a, "2026-11-28T15:30:00"), snap(order, b, "2026-12-01T08:00:00")
     store.link(tmp_path, pacs, order)
     data = {pacs.key: first, order.key: later}
-    totals, rows = progress.one_per_order(tmp_path, data)
-    assert progress.monthly(totals) == {"2026-11": {a: 1, b: 0}} and rows == data
+    totals = progress.one_per_order(tmp_path, data)
+    assert progress.monthly(totals) == {"2026-11": {a: 1, b: 0}}
     # The list has the PACS accession, only the draft is signed.
     for data in ({order.key: later}, {order.key: later, pacs.key: snap(pacs, "", "")}):
-        totals, rows = progress.one_per_order(tmp_path, data)
-        assert progress.monthly(totals) == {"2026-12": {a: 0, b: 1}}
-        listed = [batch.Row("0012345", "Mg-0001001", "20261219"), batch.Row("0012345", "Mg-0001", "20261219")]
-        assert [r[3] for r in progress.match_rows(listed, rows, set())] == ["已完成", "已完成"]
+        assert progress.monthly(progress.one_per_order(tmp_path, data)) == {"2026-12": {a: 0, b: 1}}
+
+
+def test_progress_list_shows_an_order_the_same_under_both_accessions(tmp_path):
+    order = sync.Case.identify("0012345", "Mg-0001", "2026-12-19")
+    pacs = sync.Case.identify("0012345", "Mg-0001001", "2026-12-19")
+    listed = [replace(record(), pid="0012345", acc=acc, exam="2026-12-19") for acc in ("Mg-0001001", "Mg-0001")]
+    store.link(tmp_path, pacs, order)
+    sync.publish(tmp_path, sync.Snapshot(order), sync.Result("first"), assistant=sync.ASSISTANTS[0])
+    assert [r[3] for r in progress.match_rows(listed, *review.check(tmp_path, listed))] == ["已完成", "已完成"]
 
 
 @pytest.mark.parametrize("sites", [("RUO", "RUO"), ("bad",)])

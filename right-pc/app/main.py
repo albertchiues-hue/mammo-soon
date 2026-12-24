@@ -10,7 +10,10 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
-from typing import Optional
+import time
+from collections import Counter
+from datetime import datetime
+from typing import Optional, Sequence
 
 if __package__ in (None, ""):
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +24,8 @@ if __package__ in (None, ""):
             sys.path.insert(0, _p)
 
 from app import __version__, handoff_progress
-from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, is_radiologist_allowed, load_config, save_config
+from app.config import DEFAULT_RADIOLOGIST, EXAM_NAME, data_dir, is_radiologist_allowed, load_config, save_config
+from app.image_request import ImageRequester, ImageRequestService, no_com
 from app.odt_exporter import generate_odt_bytes
 from app.report_generator import build_form_data, generate_birads_report
 from app.stats_store import StatsStore
@@ -34,6 +38,13 @@ APP_TITLE = "Mammo Soon Right-PC"
 MUTEX_NAME = "Local\\MammoSoonRightApp"
 SHOW_EVENT_NAME = "Local\\MammoSoonRightShowEvent"
 ERROR_ALREADY_EXISTS = 183
+# RIS may take 3 s to answer, then a search attempt and the cancel wait for COM and the clipboard
+QUIT_WAIT_S = 12.0
+IMAGE_WARNING_READ = "已人工核對，關閉提醒"
+# A temp-save in RIS answers within 40 s (ris_staging.STAGE_TIMEOUT), then its receipt goes to the NAS
+QUIT_STAGE_WAIT_S = 60.0
+QUIT_STAGE_UNCONFIRMED = "結束前 RIS 自動暫存仍未回覆，結果待確認，請回查 RIS 原單，勿重複暫存"
+QUIT_UNCONFIRMED = "結束前未能確認左機已取消叫片，左機可能仍會開啟上一筆影像，請核對左機病人"
 
 
 def _set_dpi_aware() -> None:
@@ -79,6 +90,22 @@ def install_ris_agent() -> str:
     if ris_bridge_setup.ris_private_jre_enabled(_settings_dir()):
         return ris_private_jre.install_private_agent(ris_bridge_setup.bundled_jar_path())
     return ris_bridge_setup.summarize(ris_bridge_setup.install_all())
+
+
+def record_unconfirmed_cancel(text: str) -> None:
+    """One line per time the program ended without knowing what the workstation does. No patient data."""
+    try:
+        path = data_dir() / "image-request-warnings.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as out:
+            out.write(f"{datetime.now().isoformat(timespec='seconds')} v{__version__} {'；'.join(text.splitlines())}\n")
+    except OSError:
+        pass
+
+
+def describe_image_warnings(warnings: Sequence[str]) -> str:
+    """Each one once, however often it was given meanwhile."""
+    return "\n".join(f"{text}（{n} 次）" if n > 1 else text for text, n in Counter(warnings).items())
 
 
 def _message_box(text: str, error: bool = False) -> None:
@@ -241,6 +268,15 @@ def run_self_test(out_path: str | None = None) -> int:
 class RightPcController:
     """Tray-resident controller hosting RightPcMainWindow, clipboard watcher, and RIS auto-sync."""
 
+    _closing = False   # nothing new is started or accepted
+    _quitting = False  # by quit(), which ends the event loop itself
+    _ended = False  # quit() got to its end: COM is closed and nothing is left to say
+    _quit_timer = None
+    _handoff_poller = None
+    _handoff_board = None
+    _assistant_window = None  # may have a RIS temp-save under way
+    _image_box = None  # the warnings of the image service that wait for the user
+
     def __init__(self, *, minimized: bool = False) -> None:
         from PySide6.QtCore import QObject, Qt, QTimer, Signal
         from PySide6.QtGui import QAction, QGuiApplication, QIcon
@@ -250,6 +286,7 @@ class RightPcController:
             priorStatus = Signal(str)
             priorClosed = Signal(bool)
             payloadReceived = Signal(str, str, object)
+            imageStatus = Signal(str, bool)
 
         _set_dpi_aware()
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -277,8 +314,8 @@ class RightPcController:
         self.window.setWindowIcon(self._tray_icon)
 
         self._last_clip_seq: int = -1
+        self._clip_done_seq: int = -1  # last clipboard change this app has finished looking at
         self._last_payload_key: str = ""
-        self._closing = False
         self._ris_bridge_status = "檢查中..."
 
         # Tray setup
@@ -304,8 +341,6 @@ class RightPcController:
         self._benign_toggle.setCheckable(True)
         self._benign_toggle.triggered.connect(self._toggle_benign)
 
-        self._handoff_board = None
-        self._assistant_window = None
         self._handoff_action = QAction("協作清單…", menu)
         self._handoff_action.triggered.connect(self._open_handoff_board)
         menu.addAction(self._handoff_action)
@@ -317,6 +352,15 @@ class RightPcController:
         self._prior_action = QAction("舊片同步…", menu)
         self._prior_action.triggered.connect(self._open_priors)
         menu.addAction(self._prior_action)
+
+        image_menu = menu.addMenu("PACS 自動換病例號")
+        self._image_status = image_menu.addAction("未啟用")
+        self._image_status.setEnabled(False)
+        image_menu.addSeparator()
+        self._image_toggle = image_menu.addAction("RIS 換到乳攝檢單時通知左機開片")
+        self._image_toggle.setCheckable(True)
+        self._image_toggle.triggered.connect(self._toggle_images)
+        self._image_again = image_menu.addAction("重送目前檢單")
 
         stats_act = QAction("篩檢統計查詢", menu)
         stats_act.triggered.connect(self._open_stats)
@@ -397,18 +441,118 @@ class RightPcController:
         if self.config.get("serial_enabled", True):
             self._serial_mgr.start()
 
+        self._ui_bridge.imageStatus.connect(self._show_image_status)
+        self._image_service = ImageRequestService(
+            ImageRequester(
+                self._send_search_by_com, self._clipboard_consumed, cancel_com=self._cancel_search_by_com
+            ),
+            self._ui_bridge.imageStatus.emit,
+        )
+        self._image_again.triggered.connect(self._image_service.send_again)
+        self._apply_image_setting()
+
         if not minimized:
             self.show_window()
 
         self._QMessageBox = QMessageBox
 
     def _on_config_saved(self, new_cfg: dict) -> None:
-        self.config = dict(new_cfg)
+        # Set from the tray menu only; the settings window may hold an older copy
+        self.config = {**new_cfg, "auto_retrieval": self.config.get("auto_retrieval", False)}
         save_config(self.config)
         self._serial_mgr.reconfigure(
             bool(self.config.get("serial_enabled", True)),
             str(self.config.get("serial_port") or "auto"),
         )
+        self._apply_image_setting()
+
+    # --- automatic image retrieval on the workstation ---
+    def _toggle_images(self, enabled: bool) -> None:
+        self.config["auto_retrieval"] = bool(enabled)
+        self._apply_image_setting()  # first: switching off must work also when saving does not
+        try:
+            save_config(self.config)
+        except OSError:
+            self.tray.showMessage("PACS 自動換病例號", "設定無法存檔，重新啟動後會恢復原設定。")
+
+    def _apply_image_setting(self) -> None:
+        on = self.config.get("auto_retrieval", False) is True
+        if on:
+            self._image_service.start()
+        else:
+            self._image_service.stop()
+            self._image_status.setText("未啟用")
+        self._image_toggle.setChecked(on)
+        self._image_again.setEnabled(on)
+
+    def _show_image_status(self, text: str, problem: bool) -> None:
+        if self._image_service.running:
+            self._image_status.setText(text)
+        if self._closing:
+            return  # quit() asks for the warnings nobody has acknowledged itself and waits for that
+        if problem:  # also after switching off: the last search may not have been called off
+            self.tray.showMessage("PACS 自動換病例號", text)
+            self._show_image_warnings()
+
+    def _show_image_warnings(self) -> None:
+        """Keep a window up until the user acknowledges what the image service warns of. A tray
+        notification may be suppressed or replaced, and nobody can tell whether it was read.
+
+        It stays in front but does not take the focus: somebody is typing a report."""
+        from PySide6.QtCore import Qt
+
+        warnings = self._image_service.warnings
+        if not warnings:
+            return
+        if self._image_box is None:
+            box = self._QMessageBox(self._QMessageBox.Icon.Warning, "PACS 自動換病例號", "")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            box.setModal(False)
+            # Not AcceptRole, which Qt makes the default button: Enter meant for the report must not
+            # acknowledge it
+            button = box.addButton(IMAGE_WARNING_READ, self._QMessageBox.ButtonRole.ActionRole)
+            button.setAutoDefault(False)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(lambda _=False: self._image_warnings_read())
+            self._image_box = box
+        self._image_box_count = len(warnings)
+        self._image_box.setText(describe_image_warnings(warnings))
+        self._image_box.show()
+
+    def _image_warnings_read(self) -> None:
+        box, self._image_box = self._image_box, None
+        if box is None:
+            return  # closed by quit(), which shows them once more
+        box.deleteLater()
+        self._image_service.acknowledge(self._image_box_count)  # what came after the text was set stays
+        self._show_image_warnings()
+
+    def _close_image_box(self) -> None:
+        """Without the user: this acknowledges nothing."""
+        box, self._image_box = self._image_box, None
+        if box is not None:
+            box.hide()
+            box.deleteLater()
+
+    def _send_search_by_com(self, packet: str):
+        """On the image service's thread."""
+        if not self.config.get("serial_enabled", True):
+            return no_com(packet)
+        return self._serial_mgr.send_search(packet)
+
+    def _cancel_search_by_com(self, request_id: str, by_clipboard: bool = False) -> str:
+        """On the image service's thread."""
+        if not self.config.get("serial_enabled", True):
+            return "no_listener"
+        return self._serial_mgr.cancel_search(request_id, by_clipboard)
+
+    def _clipboard_consumed(self, seq: int) -> bool | None:
+        """On the image service's thread: has _poll_clipboard dealt with this clipboard change?"""
+        if not self.config.get("auto_clipboard", True):
+            return None
+        return seq == self._clip_done_seq
 
     def _toggle_benign(self, enabled: bool) -> None:
         if self._benign_key.set_enabled(enabled):
@@ -422,6 +566,8 @@ class RightPcController:
     def _open_benign(self) -> None:
         from app.ui_benign import ScreeningDialog
 
+        if self._closing:
+            return
         self._poll_clipboard()
         state = mammo_ris_inject.read_ris_state(include_hash=True)
         case = self._exam_key(state)
@@ -512,6 +658,9 @@ class RightPcController:
         if not is_radiologist_allowed(doctor) or not self.config.get("auto_ris_inject", True):
             self._QMessageBox.warning(dialog, APP_TITLE, "請確認醫師權限及 RIS 注入設定。尚未寫入。")
             return False
+        if getattr(dialog, "prior_clash", ""):  # whatever role this computer has, see _claim_ris()
+            self._QMessageBox.warning(dialog, APP_TITLE, dialog.prior_clash + "未注入。")
+            return False
         if not self.window._claim_ris(dialog.loader, getattr(dialog, "current_prior_case", None), current, dialog):
             return False
 
@@ -549,6 +698,8 @@ class RightPcController:
         return True
 
     def show_window(self) -> None:
+        if self._closing:
+            return
         self.window.position_and_show()
         self.window.sync_from_ris(load_server_if_new=False)
 
@@ -572,6 +723,8 @@ class RightPcController:
     def _open_handoff_board(self) -> None:
         from app.ui_handoff_board import HandoffBoardDialog
 
+        if self._closing:
+            return
         if self._handoff_board is None:
             self._handoff_board = HandoffBoardDialog(self.window, poller=self._handoff_poller)
         self._handoff_board.showNormal()
@@ -581,6 +734,8 @@ class RightPcController:
     def _open_assistant_handoff(self) -> None:
         from app.ui_assistant_handoff import AssistantHandoffWindow
 
+        if self._closing:
+            return
         if self._assistant_window is None:
             self._assistant_window = AssistantHandoffWindow(self.window)
         self._assistant_window.showNormal()
@@ -642,6 +797,7 @@ class RightPcController:
     def _poll_clipboard(self) -> None:
         if not self.config.get("auto_clipboard", True):
             return
+        seq = -1
         if sys.platform == "win32":
             try:
                 seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
@@ -653,7 +809,15 @@ class RightPcController:
         try:
             txt = get_clipboard_text()
         except Exception:
+            # Held open by another program: look at the same change again next time
+            self._last_clip_seq = -1
             return
+        try:
+            self._take_clipboard_text(txt)
+        finally:
+            self._clip_done_seq = seq
+
+    def _take_clipboard_text(self, txt: str) -> None:
         if not txt or not txt.strip().startswith(PAYLOAD_PREFIX):
             return
         meta = decode_payload_meta(txt)
@@ -680,6 +844,9 @@ class RightPcController:
 
     def _handle_serial_payload_ui(self, port_name: str, raw_text: str, box: dict) -> None:
         try:
+            if self._closing:
+                box["result"] = {"status": "error", "risPid": "", "message": "右機程式正在結束"}
+                return
             meta = decode_payload_meta(raw_text)
             if not meta or not meta.get("findings"):
                 box["result"] = {"status": "error", "risPid": "", "message": "病灶格式無效"}
@@ -727,8 +894,6 @@ class RightPcController:
         self._QMessageBox.information(self.window, APP_TITLE, msg)
 
     def _ris_bridge_install_loop(self) -> None:
-        import time
-
         while not self._closing:
             try:
                 res = install_ris_agent()
@@ -800,16 +965,120 @@ class RightPcController:
         self._QMessageBox.information(self.window, APP_TITLE, msg)
 
     def quit(self) -> None:
-        self._closing = True
+        """Call off the last search first, while messages can still be shown and COM is open. A RIS
+        temp-save under way gets the time for its receipt. The event loop goes on meanwhile; the
+        windows are already gone."""
+        if self._quitting:
+            return
+        self._closing = self._quitting = True
+        self._image_service.stop()
+        self._clip_timer.stop()
+        self._ris_timer.stop()
+        self._stop_handoff()
+        self._benign_key.set_enabled(False)
+        self._close_screening()
+        self._close_image_box()
+        self.window.hide()
+        menu = self.tray.contextMenu()
+        if menu is not None:
+            menu.setEnabled(False)
+        self.tray.setToolTip(f"{APP_TITLE} 結束中…")
+        self._quit_deadline = time.monotonic() + QUIT_WAIT_S
+        self._stage_deadline = time.monotonic() + QUIT_STAGE_WAIT_S
+        if not self._finish_quit():
+            from PySide6.QtCore import QTimer
+
+            self._quit_timer = QTimer(self.qt_app)
+            self._quit_timer.timeout.connect(self._finish_quit)
+            self._quit_timer.start(50)
+
+    def _stop_handoff(self) -> None:
+        if self._handoff_poller is not None:
+            self._handoff_poller.stop()
+        if self._handoff_board is not None:
+            self._handoff_board.hide()
+        if self._assistant_window is not None:
+            self._assistant_window.shut_down()
+
+    def _staged(self, timeout_s: float = 0.0) -> bool:
+        """No temp-save in RIS is under way (any more)."""
+        return self._assistant_window is None or self._assistant_window.wait_stage(timeout_s)
+
+    @staticmethod
+    def _open_ends(done: bool, staged: bool) -> str:
+        return "\n".join(filter(None, ["" if done else QUIT_UNCONFIRMED, "" if staged else QUIT_STAGE_UNCONFIRMED]))
+
+    def _finish_quit(self) -> bool:
+        """End the program once the image service and a RIS temp-save are done or have taken too long.
+        False: not yet."""
+        if self._ended:
+            return True
+        done = self._image_service.finished
+        if not done and time.monotonic() < self._quit_deadline:
+            return False
+        staged = self._staged()
+        if not staged and time.monotonic() < self._stage_deadline:
+            return False
+        if self._quit_timer is not None:
+            self._quit_timer.stop()  # first: the warning below runs the event loop
+        unconfirmed = self._open_ends(done, staged)
+        while True:
+            count = len(self._image_service.warnings)
+            warning = self._last_image_warning(count, unconfirmed)
+            if not warning:
+                break
+            record_unconfirmed_cancel(warning)  # first: Windows may end the program meanwhile
+            self._warn_before_quit(warning)
+            self._image_service.acknowledge(count)
+            unconfirmed = ""  # said; the service may have come to an end and given another one meanwhile
+        self._ended = True
+        self._stop_serial()
+        self.tray.hide()
+        self.qt_app.quit()
+        return True
+
+    def _last_image_warning(self, count: int, unconfirmed: str) -> str:
+        """The first `count` warnings nobody has acknowledged yet, also from before quitting."""
+        known = describe_image_warnings(self._image_service.warnings[:count])
+        return "\n".join(filter(None, [known, unconfirmed]))
+
+    def _warn_before_quit(self, text: str) -> None:
+        """Waits until it has been read: a tray notification would vanish together with the tray icon."""
+        from PySide6.QtCore import Qt
+
+        box = self._QMessageBox(self._QMessageBox.Icon.Warning, APP_TITLE, text)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.exec()
+
+    def _stop_serial(self) -> None:
         try:
             self._serial_mgr.stop()
         except Exception:
             pass
-        self.tray.hide()
-        self.qt_app.quit()
 
     def run(self) -> int:
-        return int(self.qt_app.exec())
+        code = int(self.qt_app.exec())
+        self._stop_background()
+        return code
+
+    def _stop_background(self) -> None:
+        """The event loop ended before quit() came to its end or without it, for example because Windows
+        is shutting down. Nothing can be shown any more, but the last search is still called off before
+        COM is closed, and what nobody has acknowledged is written down."""
+        if self._ended:
+            return
+        self._ended = True
+        self._closing = True
+        if self._quit_timer is not None:
+            self._quit_timer.stop()
+        self._image_service.stop()
+        self._stop_handoff()
+        done = self._image_service.wait_stopped(5.0)
+        warning = self._last_image_warning(len(self._image_service.warnings),
+                                           self._open_ends(done, self._staged(5.0)))
+        if warning:
+            record_unconfirmed_cancel(warning)
+        self._stop_serial()
 
 
 def write_ris_row_attributes(out: Path) -> int:

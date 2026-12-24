@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from . import prior_sync as sync
+from .exam_day import DAY_CLASH
 
 PACS_SUFFIX = "001"
 
@@ -103,8 +104,8 @@ def same(target: Target, pid: str, acc: str, exam: str) -> bool:
 
 def match(records, target: Target):
     """(record, reason). Exactly one local record, or none; never a guess."""
-    from .handoff_store import DAY_CLASH
-    if any(r.pid == target.pid and target.names(r.acc) and r.exam != target.exam for r in records):
+    # `other_exams`: the same order was imported again with another day, see prior_review.save_batch
+    if any(r.pid == target.pid and target.names(r.acc) and {r.exam, *r.other_exams} != {target.exam} for r in records):
         return None, DAY_CLASH
     hits = [r for r in records if same(target, r.pid, r.acc, r.exam)]
     if len(hits) > 1:

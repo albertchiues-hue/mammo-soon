@@ -76,15 +76,24 @@ _POPUP_TAB_LABELS = [
     ("arch", "4. Arch"),
 ]
 
+_SIDE_LABELS = {"Rt": "Rt. 右乳", "Lt": "Lt. 左乳"}
+
 # Time for the window manager to remove a visible popup before the screen is grabbed again
 _REGRAB_DELAY_MS = 150
+
+
+def _pid_core(pid: str) -> str:
+    """Chart numbers that differ only in leading zeros or hyphens may be one patient's. That is a
+    reason to ask, never to treat them as equal."""
+    core = pid.replace("-", "").upper()
+    return core.lstrip("0") if core.isdigit() else core
 
 
 class PopupWindow(QWidget):
     """Floating Rad Soon radiology lesion selector popup triggered near the cursor."""
 
     _ocr_done = Signal(int, object)
-    _snip_done = Signal(object)
+    _snip_done = Signal(int, object)
 
     def __init__(
         self,
@@ -102,6 +111,9 @@ class PopupWindow(QWidget):
         self._active_type: str = "mass"
         self._detected_side: str | None = None
         self._side_source: str = "待機中"
+        # What OCR or the screen zone said, kept while the user picks another side
+        self._ocr_side: tuple[str | None, str] = (None, "待機中")
+        self._side_chosen = False  # by the user, for this picture: recognition that ends later must not undo it
         self._measurements: list[MeasurementCandidate] = []
         self._pid_user_edited: bool = False
         # Size / distance values the user chose; automatic pairing never overwrites these
@@ -110,6 +122,13 @@ class PopupWindow(QWidget):
         self._pid_detected = False
         self._pid_error = False
         self._queue: list[dict[str, Any]] = []
+        # Whose the staged findings are: (chart number, study date) at the time they were staged, and
+        # the capture they were staged in. The fields may show another patient any time later.
+        self._queue_case: tuple[str, str] | None = None
+        self._queue_seq = 0
+        self._case_error = False
+        self._opening = False   # between the hotkey and the window being shown
+        self._snipping = False  # hidden while a ruler is marked; it comes back by itself
         self._last_cursor_phys: tuple[int, int] = (200, 200)
         self._capture_seq: int = 0
         self._dragging = False
@@ -133,7 +152,7 @@ class PopupWindow(QWidget):
 
         self._build_ui()
         self._ocr_done.connect(self._apply_capture_result)
-        self._snip_done.connect(self._apply_snip_result)
+        self._snip_done.connect(self._on_snip_done)
 
         self._apply_theme_and_scale(self._theme, 1.0)
         self.switch_tab("mass", relayout=False)
@@ -219,6 +238,7 @@ class PopupWindow(QWidget):
         row2.addWidget(self._source_lbl)
 
         self._pid_badge = RsBadge("PID 未偵測", tone="warning", mono=True, parent=self._header)
+        self._pid_badge.setProperty("large", "true")
         row2.addWidget(self._pid_badge)
         self._other_pid_btn = QPushButton("其他 PID 候選", self._header)
         self._other_pid_btn.setProperty("variant", "link")
@@ -291,7 +311,6 @@ class PopupWindow(QWidget):
         self._dist_field = RsTextField(
             "Distance from nipple", placeholder="0.0", unit="cm", parent=self._fields_host
         )
-        self._dist_field.setMinimumWidth(156)
         self._size_field = RsTextField(
             "Size",
             placeholder="0.0",
@@ -300,18 +319,15 @@ class PopupWindow(QWidget):
             on_action=self._swap_size_distance,
             parent=self._fields_host,
         )
-        self._size_field.setMinimumWidth(148)
         self._dist_field.edit.textEdited.connect(lambda _t: self._mark_manual("distance"))
         self._size_field.edit.textEdited.connect(lambda _t: self._mark_manual("size"))
         self._date_field = RsTextField(
             "Study Date", placeholder="YYYY-MM-DD", parent=self._fields_host
         )
-        self._date_field.setMinimumWidth(156)
 
         self._pid_field = RsTextField(
             "病歷號 (PID)", placeholder="例: 0291880", parent=self._fields_host
         )
-        self._pid_field.setMinimumWidth(156)
         self._pid_field.edit.textEdited.connect(self._on_pid_edited)
 
         self._fields_flow.addWidget(self._dist_field)
@@ -328,12 +344,15 @@ class PopupWindow(QWidget):
         # Common Choice Groups
         self._groups["side"] = RsChoiceGroup(
             "Side",
-            SIDE_OPTIONS_4,
+            [(value, _SIDE_LABELS.get(value, label)) for value, label in SIDE_OPTIONS_4],
             mode="single",
             theme_name=self._theme,
             prominent_values={"Rt", "Lt"},
             parent=self._body_content,
         )
+        for side in _SIDE_LABELS:
+            self._groups["side"].buttons()[side].setProperty("side", side.lower())
+        self._groups["side"].changed.connect(self._on_side_changed)
         body_lay.addWidget(self._groups["side"])
 
         self._groups["quadrant"] = RsChoiceGroup(
@@ -554,13 +573,10 @@ class PopupWindow(QWidget):
         for grp in self._groups.values():
             grp.refresh_theme(self._theme)
         self._error_banner.refresh_theme(self._theme)
+        # Room for the side stripe on either edge of the header
+        edge = max(16, round(8 * scale_mult) + 10)
+        self._header.layout().setContentsMargins(edge, 11, edge, 10)
         self._status_dot.set_status("accent", self._theme)
-
-        field_min_w = round(148 * scale_mult)
-        self._dist_field.setMinimumWidth(field_min_w)
-        self._size_field.setMinimumWidth(round(140 * scale_mult))
-        self._date_field.setMinimumWidth(field_min_w)
-        self._pid_field.setMinimumWidth(field_min_w)
 
     def apply_config(self, new_cfg: dict[str, Any]) -> None:
         scr = self.screen() or QGuiApplication.primaryScreen()
@@ -581,6 +597,16 @@ class PopupWindow(QWidget):
             self.apply_config(cfg)
 
     # --- Public Entrypoints ---
+    @property
+    def in_use(self) -> bool:
+        """A finding is being entered, also while the window is hidden for a screen grab."""
+        return self.isVisible() or self._opening or self._snipping
+
+    @property
+    def has_staged_findings(self) -> bool:
+        """Findings of a patient that have not been sent, whether or not the window is open."""
+        return bool(self._queue)
+
     def trigger_at_cursor(self, mx: int, my: int) -> None:
         """Grab the PACS screen under physical (mx, my), then open the popup and run OCR.
 
@@ -588,9 +614,13 @@ class PopupWindow(QWidget):
         text (such as the PID placeholder) and misses the PACS text the popup covers.
         """
         self._last_cursor_phys = (mx, my)
+        self._opening = True
         self._capture_seq += 1
+        overlay, self._snip_overlay = self._snip_overlay, None
+        if overlay is not None:
+            overlay.close()  # a new capture replaces the marking, and must not show the overlay
         seq = self._capture_seq
-        if self.isVisible():
+        if self.isVisible() or overlay is not None:
             self.hide()
             QTimer.singleShot(_REGRAB_DELAY_MS, lambda: self._grab_and_open(seq, mx, my))
         else:
@@ -611,6 +641,7 @@ class PopupWindow(QWidget):
         mult = compute_scale_multiplier(cfg.get("ui_scale", "auto"), dpr)
         self._apply_theme_and_scale(cfg.get("theme", "dark"), mult)
 
+        self._complete_staged_case()  # the fields still show the capture that ends now
         self._reset_current_fields(keep_side=False, relayout=False)
         self._measurements = []
         self._other_pid_menu.clear()
@@ -621,13 +652,17 @@ class PopupWindow(QWidget):
         self._date_field.setText("")
         self._pid_field.setText("")
         self._update_pid_badge("")
-        self._set_side_banner(None, "正在辨識左右側與尺標...")
+        self._side_chosen = False
+        self._ocr_side = (None, "正在辨識左右側與尺標...")
+        self._refresh_side_banner()
         self._set_footer_status("OCR 辨識中...", "accent")
         self._render_chips(relayout=False)
         self._set_error("", relayout=False)
+        self._render_queue(relayout=False)
 
         self._fit_and_position(preserve_pos=False)
         self.show()
+        self._opening = self._snipping = False
         self.raise_()
         self.activateWindow()
 
@@ -649,13 +684,13 @@ class PopupWindow(QWidget):
         self._pid_detected = bool(res.pid_candidates)
         if self._pid_error:
             self._set_error("", relayout=False)
+        self._ocr_side = (res.side, res.side_source)
+        if res.side and not res.error and not self._side_chosen:
+            self._groups["side"].set(res.side)
+        self._refresh_side_banner()
         if res.error:
-            self._set_side_banner(res.side, res.side_source)
             self._set_footer_status("OCR 警示", "warning")
         else:
-            self._set_side_banner(res.side, res.side_source)
-            if res.side:
-                self._groups["side"].set(res.side)
             self._set_footer_status("已讀取 PACS 畫面", "success")
 
         self._measurements = list(res.measurements)
@@ -672,6 +707,8 @@ class PopupWindow(QWidget):
             self._update_pid_badge(pid)
         self._render_chips(relayout=False)
         self._auto_fill_measurements()
+        self._complete_staged_case()
+        self._show_case_conflict()
         if self.isVisible():
             self._fit_and_position(preserve_pos=True)
 
@@ -700,6 +737,12 @@ class PopupWindow(QWidget):
         body_inner_w = max(220, target_w - 18)
 
         self._body_content.setFixedWidth(body_inner_w)
+        # Two values per row, so that each has room for large digits; one on a very narrow screen
+        margins = self._body_content.layout().contentsMargins()
+        row_w = body_inner_w - margins.left() - margins.right()
+        half = (row_w - 8) // 2
+        for field in (self._dist_field, self._size_field, self._date_field, self._pid_field):
+            field.setFixedWidth(half if half >= round(170 * mult) else row_w)
         if self._body_content.layout() is not None:
             self._body_content.layout().activate()
         self.layout().activate()
@@ -747,9 +790,13 @@ class PopupWindow(QWidget):
         self._fields_flow.invalidate()
 
         side_grp = self._groups["side"]
+        side = side_grp.get()
         allow_multi = ftype not in ("asym", "arch")
         side_grp.set_option_visible("Multiple, Unilateral", allow_multi)
         side_grp.set_option_visible("Multiple, Bilateral", allow_multi)
+        if side_grp.get() != side:
+            self._side_chosen = False
+            self._refresh_side_banner()
 
         self._auto_fill_measurements()
         if relayout and self.isVisible():
@@ -766,30 +813,55 @@ class PopupWindow(QWidget):
     def _set_side_banner(self, side: str | None, source: str) -> None:
         self._detected_side = side
         self._side_source = source
-        is_manual = source == "手動切換"
-        if side == "Rt":
-            self._side_hero.setText("Rt. 右乳")
-            self._side_hero.setProperty("side_state", "rt")
-            self._side_badge.setText("手動" if is_manual else "自動")
-            self._side_badge.set_tone("accent")
-        elif side == "Lt":
-            self._side_hero.setText("Lt. 左乳")
-            self._side_hero.setProperty("side_state", "lt")
-            self._side_badge.setText("手動" if is_manual else "自動")
-            self._side_badge.set_tone("accent")
+        if side in _SIDE_LABELS:
+            ocr = self._ocr_side[0]
+            manual = source.startswith("手動")
+            if manual and ocr in _SIDE_LABELS and ocr != side:
+                source += f"，與判讀的 {_SIDE_LABELS[ocr]} 不同"
+                self._side_badge.set_tone("warning")
+            else:
+                self._side_badge.set_tone("accent")
+            self._side_badge.setText("手動" if manual else "自動")
+            self._show_side(side.lower(), _SIDE_LABELS[side])
         else:
-            self._side_hero.setText("側別未確定")
-            self._side_hero.setProperty("side_state", "unknown")
             self._side_badge.setText("待機中")
             self._side_badge.set_tone("warning")
-        repolish(self._side_hero)
+            self._show_side("unknown", "側別未確定")
         self._source_lbl.setText(source)
+
+    def _show_side(self, state: str, text: str) -> None:
+        self._side_hero.setText(text)
+        for widget in (self._side_hero, self._header):
+            widget.setProperty("side_state", state)
+            repolish(widget)
+
+    def _on_side_changed(self) -> None:
+        """A side chip was clicked."""
+        self._side_chosen = self._groups["side"].get() is not None
+        self._refresh_side_banner()
+
+    def _refresh_side_banner(self, how: str = "手動選擇") -> None:
+        """The banner must never contradict the side that will be sent, so it follows the chips."""
+        side, (ocr, source) = self._groups["side"].get(), self._ocr_side
+        if side in _SIDE_LABELS:
+            self._set_side_banner(side, source if side == ocr else how)
+        elif side is not None:
+            self._side_badge.setText("手動")
+            self._side_badge.set_tone("accent")
+            self._source_lbl.setText(how)
+            if side == "Multiple, Bilateral":
+                self._show_side("both", "雙側 Rt. + Lt.")
+            else:
+                self._show_side("unknown", "單側多發（未指明左右）")
+        else:
+            self._set_side_banner(None, f"請選擇側別（判讀為 {_SIDE_LABELS[ocr]}）" if ocr in _SIDE_LABELS else source)
+            self._detected_side = ocr
 
     def _flip_side(self) -> None:
         cur = self._groups["side"].get() or self._detected_side
-        new_side = "Lt" if cur == "Rt" else "Rt"
-        self._groups["side"].set(new_side)
-        self._set_side_banner(new_side, "手動切換")
+        self._groups["side"].set("Lt" if cur == "Rt" else "Rt")
+        self._side_chosen = True
+        self._refresh_side_banner("手動切換")
 
     def _swap_size_distance(self) -> None:
         s = self._size_field.text()
@@ -887,31 +959,52 @@ class PopupWindow(QWidget):
 
     # --- Manual Snip ---
     def _start_snip(self) -> None:
+        self._snipping = True
         self.hide()
         mx, my = self._last_cursor_phys
-        self._snip_overlay = SnipOverlay(self, mx, my, self._on_snip_finished)
+        seq = self._capture_seq
+        try:
+            self._snip_overlay = SnipOverlay(self, mx, my, lambda rect: self._on_snip_finished(seq, rect))
+        except Exception as exc:
+            self._snip_done.emit(seq, exc)
 
-    def _on_snip_finished(self, rect: tuple[int, int, int, int] | None) -> None:
+    def _on_snip_finished(self, seq: int, rect: tuple[int, int, int, int] | None) -> None:
+        if seq != self._capture_seq:
+            return
         self._snip_overlay = None
         if rect is None:
-            self._snip_done.emit(None)
+            self._snip_done.emit(seq, None)
             return
         left, top, width, height = rect
 
         def _worker() -> None:
-            cands, raw_texts = ocr_region_snip(left, top, width, height)
-            self._snip_done.emit((cands, raw_texts))
+            result: Any
+            try:
+                result = ocr_region_snip(left, top, width, height)
+            except Exception as exc:
+                result = exc
+            self._snip_done.emit(seq, result)  # always: the window stays hidden and in use until then
 
         # Let the dimmed overlay leave the screen before the region is grabbed
         QTimer.singleShot(
             _REGRAB_DELAY_MS, lambda: threading.Thread(target=_worker, daemon=True).start()
         )
 
+    def _on_snip_done(self, seq: int, payload: Any) -> None:
+        if seq == self._capture_seq:  # else a newer capture has already brought the window back
+            self._apply_snip_result(payload)
+
     def _apply_snip_result(self, payload: Any) -> None:
         self.show()
+        self._snipping = False
         self.raise_()
         self.activateWindow()
         if payload is None:
+            self._fit_and_position(preserve_pos=True)
+            return
+        if isinstance(payload, Exception):
+            self._set_error("框選辨識失敗，請重試或直接輸入數值。", relayout=False)
+            self._set_footer_status(f"框選辨識失敗（{type(payload).__name__}）", "warning")
             self._fit_and_position(preserve_pos=True)
             return
         cands, raw_texts = payload
@@ -969,12 +1062,123 @@ class PopupWindow(QWidget):
             grp.clear()
         if keep_side and side_val:
             self._groups["side"].set(side_val)
+        self._refresh_side_banner()
         self._dist_field.setText("")
         self._size_field.setText("")
         self._manual = {"size": False, "distance": False}
         self._set_error("", relayout=False)
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
+
+    # --- Whose are the staged findings? ---
+    def _bind_staged_case(self) -> None:
+        """The staged findings belong to the patient in the fields, as shown in this capture."""
+        self._queue_case = (self._pid_field.text().strip(), self._date_field.text().strip())
+        self._queue_seq = self._capture_seq
+
+    def _complete_staged_case(self) -> None:
+        """Staged before this capture's chart number was read or typed in: it is theirs. The date
+        may be corrected within the capture. A chart number they already have is never changed here."""
+        if not self._queue or self._queue_case is None or self._queue_seq != self._capture_seq:
+            return
+        staged_pid, staged_date = self._queue_case
+        pid, date = self._pid_field.text().strip(), self._date_field.text().strip()
+        if pid and (not staged_pid or staged_pid.upper() == pid.upper()):
+            self._queue_case = (pid, date or staged_date)
+
+    def _case_conflict(self) -> str:
+        """May the staged findings go with the patient in the fields?
+
+        ""         yes
+        "changed"  the chart number was changed since, in the same capture: a corrected reading or
+                   a slip, so the user has to say that all of them move to the new number
+        "other"    no, another capture shows another patient
+        "unsure"   a chart number is missing or written differently, or the study dates differ
+        """
+        if not self._queue or self._queue_case is None:
+            return ""
+        staged_pid, staged_date = self._queue_case
+        pid, date = self._pid_field.text().strip(), self._date_field.text().strip()
+        same_capture = self._queue_seq == self._capture_seq
+        if not pid:
+            return "unsure" if staged_pid or not same_capture else ""
+        if not staged_pid:
+            return "" if same_capture else "unsure"
+        if staged_pid.upper() != pid.upper():
+            if same_capture:
+                return "changed"
+            return "unsure" if _pid_core(staged_pid) == _pid_core(pid) else "other"
+        return "unsure" if not same_capture and staged_date and date and staged_date != date else ""
+
+    def _show_case_conflict(self) -> None:
+        conflict = self._case_conflict()
+        if conflict == "changed":
+            assert self._queue_case is not None
+            self._set_error(
+                f"暫存的 {len(self._queue)} 筆病灶是以病歷號 {self._queue_case[0]} 加入，目前改為 "
+                f"{self._pid_field.text().strip()}。加入或傳送前須確認。",
+                relayout=False,
+            )
+            self._case_error = True
+        elif conflict == "other":
+            staged_pid = self._queue_case[0] if self._queue_case else ""
+            self._set_error(
+                f"暫存的 {len(self._queue)} 筆病灶屬於病歷號 {staged_pid}，不是目前的 "
+                f"{self._pid_field.text().strip()}。請重新開啟該病人後傳送，或先清空暫存。",
+                relayout=False,
+            )
+            self._case_error = True
+        elif self._case_error:
+            self._set_error("", relayout=False)
+
+    def _staged_case_confirmed(self) -> bool:
+        """Asked before staged findings are joined by another one or sent."""
+        self._complete_staged_case()
+        conflict = self._case_conflict()
+        if not conflict:
+            return True
+        if conflict == "other":
+            self._show_case_conflict()
+            self._set_footer_status("暫存病灶屬於其他病人，已攔截", "danger")
+            if self.isVisible():
+                self._fit_and_position(preserve_pos=True)
+            return False
+        pid = self._pid_field.text().strip()
+        if not pid:
+            self._ask_for_pid()
+            return False
+        assert self._queue_case is not None
+        staged_pid, staged_date = self._queue_case
+        now = f"目前是病歷號 {pid}（{self._date_field.text().strip() or '攝影日期未辨識'}）。"
+        if not staged_pid:
+            staged = "加入時沒有讀到病歷號，"
+        elif staged_pid.upper() != pid.upper():
+            staged = f"加入時是病歷號 {staged_pid}（{staged_date or '攝影日期未辨識'}），"
+        else:
+            staged = f"攝影日期是 {staged_date}，"
+        seq = self._capture_seq
+        answer = QMessageBox.question(
+            self, "確認暫存病灶的病人",
+            f"暫存的 {len(self._queue)} 筆病灶{staged}{now}"
+            + "\n\n確定這些病灶都屬於目前的病人與檢查嗎？"
+            + ("" if conflict != "changed" else "\n只有在更正讀錯的病歷號時才選「是」。"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if (
+            answer != QMessageBox.StandardButton.Yes
+            or seq != self._capture_seq
+            or pid != self._pid_field.text().strip()  # read or typed while the question was open
+        ):
+            return False
+        self._bind_staged_case()
+        self._render_queue(relayout=False)
+        return True
+
+    def _ask_for_pid(self) -> None:
+        self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
+        self._pid_error = True
+        self._pid_field.edit.setFocus()
 
     def _add_to_queue(self) -> None:
         f = self._collect_current_finding()
@@ -983,7 +1187,10 @@ class PopupWindow(QWidget):
             self._set_error("尚缺欄位: " + ", ".join(missing))
             self._set_footer_status("請補齊必要欄位", "danger")
             return
+        if not self._staged_case_confirmed():
+            return
         self._queue.append(f)
+        self._bind_staged_case()  # from now on, not only from the next capture
         self._render_queue(relayout=False)
         self._reset_current_fields(keep_side=True, relayout=False)
         self._set_footer_status(f"已加入暫存（目前共 {len(self._queue)} 筆）", "success")
@@ -1000,13 +1207,14 @@ class PopupWindow(QWidget):
                 self._set_footer_status("傳送未完成", "danger")
                 return
             findings_to_send.append(cur)
+        # The right PC compares only the chart number sent along, which is the current one
+        if not self._staged_case_confirmed():
+            return
 
         typed_pid = self._pid_field.text().strip()
         # A blank PID bypasses the single-tab mismatch check in the extension.
         if not typed_pid and (self._ocr_pending or self._pid_detected):
-            self._set_error("請等待病歷號辨識完成" if self._ocr_pending else "請確認並填入病歷號")
-            self._pid_error = True
-            self._pid_field.edit.setFocus()
+            self._ask_for_pid()
             return
         if not typed_pid:
             seq = self._capture_seq
@@ -1081,7 +1289,13 @@ class PopupWindow(QWidget):
         self._render_queue()
 
     def _render_queue(self, *, relayout: bool = True) -> None:
-        self._queue_title.setText(f"暫存病灶 ({len(self._queue)})")
+        if not self._queue:
+            self._queue_case = None
+        staged_pid = self._queue_case[0] if self._queue_case else ""
+        self._queue_title.setText(
+            f"暫存病灶 ({len(self._queue)})" + (f"　PID {staged_pid}" if staged_pid else "")
+        )
+        self._show_case_conflict()
         self._clear_layout_widgets(self._queue_list_lay)
         if not self._queue:
             self._clear_q_btn.hide()
@@ -1102,6 +1316,13 @@ class PopupWindow(QWidget):
 
                 badge = RsBadge(f"#{idx + 1}", tone="neutral", mono=True, parent=row)
                 rl.addWidget(badge)
+                side = str(item.get("side") or "")
+                if side in _SIDE_LABELS:
+                    side_badge = RsBadge(_SIDE_LABELS[side], tone=side.lower(), parent=row)
+                else:
+                    side_badge = RsBadge("雙側" if side == "Multiple, Bilateral" else "單側多發", parent=row)
+                side_badge.setProperty("large", "true")
+                rl.addWidget(side_badge)
 
                 lbl = QLabel(summarize_finding(item), row)
                 lbl.setObjectName("LogText")
@@ -1122,7 +1343,7 @@ class PopupWindow(QWidget):
             self._fit_and_position(preserve_pos=True)
 
     def _set_error(self, text: str, *, relayout: bool = True) -> None:
-        self._pid_error = False
+        self._pid_error = self._case_error = False
         self._error_banner.set_message(text)
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
@@ -1140,6 +1361,7 @@ class PopupWindow(QWidget):
         if self._pid_error and self._pid_field.text().strip():
             self._set_error("")
         self._update_pid_badge(self._pid_field.text())
+        self._show_case_conflict()
 
     def _update_pid_badge(self, pid_text: str) -> None:
         clean = pid_text.strip()

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 
-from bridge import handoff_role
+from bridge import exam_day, handoff_role
 from bridge import handoff_status as status
 from bridge import handoff_store as store
 from bridge import prior_sync as sync
@@ -107,12 +107,9 @@ def compare_orders(before: dict | None, now: dict | None) -> str:
     return UNSURE if not old or same_accession(old, new) else OTHER
 
 
-def _claim(case: sync.Case, draft_revision: int, folder, screen: bool) -> str:
+def _claim(case: sync.Case, draft_revision: int, folder, screen: bool, alias: sync.Case | None) -> str:
     known = store.listing(folder)
-    try:
-        store.check_day(folder, case, known=known)
-    except store.DayClash as exc:
-        return str(exc)
+    exam_day.require(folder, case, alias, known=known)
     if screen and case.key in known.links:
         return store.LINK_CLASH
     case = store.resolve(folder, case, known)
@@ -127,12 +124,13 @@ def _claim(case: sync.Case, draft_revision: int, folder, screen: bool) -> str:
 
 
 def claim(case_key: str, exam: str, draft_revision: int = 0, *, screen: bool = False,
-          timeout: float = 3.0) -> str:
+          alias: sync.Case | None = None, timeout: float = 3.0) -> str:
     """Freeze the assistant's automatic temp-save right before the physician's report goes into RIS.
 
     `draft_revision` is the draft the physician was shown, 0 for none. "" when nothing can be in
     progress, else what has to be checked in RIS first; not being able to tell is such a reason
-    too. It covers writing through this program; typing in RIS itself is not seen here.
+    too. A second exam day of the order, or of its PACS accession `alias`, is no question: that text
+    starts with exam_day.DAY_CLASH. It covers writing through this program; typing in RIS itself is not seen here.
     """
     if not is_physician():
         return ""
@@ -145,7 +143,9 @@ def claim(case_key: str, exam: str, draft_revision: int = 0, *, screen: bool = F
     def job():
         try:
             folder = sync.configured_folder()
-            answer.append(_claim(case, draft_revision, folder, screen) if folder else NO_FOLDER)
+            answer.append(_claim(case, draft_revision, folder, screen, alias) if folder else NO_FOLDER)
+        except exam_day.ExamChanged as exc:  # found at the check, or another PC was faster just now
+            answer.append(str(exc))
         except (OSError, ValueError):
             answer.append(UNREADABLE)
 

@@ -159,6 +159,12 @@ class SnipOverlay(QWidget):
         if event.key() == Qt.Key.Key_Escape:
             self._finish(None)
 
+    def closeEvent(self, event) -> None:
+        super().closeEvent(event)
+        if not self._finished:  # Alt+F4, or a new capture
+            self._finished = True
+            self._on_done(None)
+
     def _finish(self, rect: tuple[int, int, int, int] | None) -> None:
         if self._finished:
             return

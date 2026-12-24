@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
+from . import exam_day
 from . import handoff_store as store
 from . import prior_sync as sync
 
@@ -154,12 +155,13 @@ def classify(*, has_prior: bool, draft: int, receipts: list[store.Receipt],
 
 
 def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,
-               known: store.Listing | None = None, auto_stage: bool = False,
-               listed: dict[str, set[str]] | None = None) -> CaseState:
+               known: store.Listing | None = None, auto_stage: bool = False, *,
+               alias: sync.Case | None = None, found: dict[str, exam_day.Problem] | None = None) -> CaseState:
+    """`alias` is the order's PACS accession, if known. `found`: exam_day.problems() for both, if asked already."""
     known = known or store.listing(folder)
     seq, batch = (entry.seq, entry.batch) if entry else (0, 0)
     try:
-        store.check_day(folder, case, known=known, listed=listed)
+        exam_day.require(folder, case, alias, known=known, found=found)
         draft = known.revision("draft", case.key)
         corrected = False
         if draft:  # verify, never trust a name alone
@@ -170,7 +172,7 @@ def case_state(folder: Path, case: sync.Case, entry: store.Entry | None = None,
             receipts=store.receipts(folder, case, known), progress=progress, auto_stage=auto_stage)
         if corrected:
             note = "；".join(filter(None, ["舊片資料另有新版，請核對並重新完成備稿", note]))
-    except store.DayClash as exc:
+    except exam_day.ExamChanged as exc:
         return CaseState(case.key, case.exam, seq, batch, CHECK, 0, str(exc))
     except (OSError, ValueError):
         return CaseState(case.key, case.exam, seq, batch, CHECK, 0, "協作檔無法讀取，請核對")
@@ -209,16 +211,19 @@ def board(folder: Path, day: str, auto_stage: bool = False) -> Board:
     if work is None:
         return Board(sync.day(day), False, ())
     cases: dict[str, CaseState] = {}
-    days = store.listed_days(folder, known)
+    orders: list[tuple[store.Entry, sync.Case, sync.Case]] = []
     for entry in work.entries:
         listed = sync.Case(entry.key, entry.exam)
         try:
-            case = store.resolve(folder, listed, known)
-        except (OSError, ValueError):
-            cases[entry.key] = CaseState(entry.key, entry.exam, entry.seq, entry.batch, CHECK, 0, "檢單對照無法讀取，請核對")
-            continue
-        if case.key not in cases:  # both forms of one order may be listed
-            cases[case.key] = replace(case_state(folder, case, entry, known, auto_stage, days),
+            orders.append((entry, listed, store.resolve(folder, listed, known)))
+        except (OSError, ValueError) as exc:
+            note = str(exc) if isinstance(exc, exam_day.ExamChanged) else "檢單對照無法讀取，請核對"
+            cases[entry.key] = CaseState(entry.key, entry.exam, entry.seq, entry.batch, CHECK, 0, note)
+    # Every exam day is looked at in one go, under both names of an order
+    found = exam_day.problems(folder, {case for _entry, *both in orders for case in both}, known)
+    for entry, listed, case in orders:
+        if case.key not in cases or listed.key in found:  # both forms of one order may be listed
+            cases[case.key] = replace(case_state(folder, case, entry, known, auto_stage, alias=listed, found=found),
                                       list_key="" if case == listed else entry.key)
         if case != listed:
             try:

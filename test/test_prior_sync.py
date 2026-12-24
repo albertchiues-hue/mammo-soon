@@ -36,8 +36,9 @@ def test_two_pcs(tmp_path, monkeypatch):
         assert s.read(source, s.Case.identify(pid, acc, CASE.exam)).result is None
     with pytest.raises(ValueError):
         s.read(source, s.Case.identify("0012345", "SYN-00019", "20260103"))
-    path, = folder.iterdir()
-    assert all(v not in (path.name + path.read_text()) for v in ("0012345", "SYN-00019"))
+    path, = folder.glob("ms-prior-*")
+    assert len(list(folder.iterdir())) == 2  # and the exam day it was made for
+    assert all(v not in (p.name + p.read_text()) for p in folder.iterdir() for v in ("0012345", "SYN-00019"))
     s.configure(None)
     assert s.configured_folder() is None and path.exists()
 
@@ -56,7 +57,7 @@ def test_stale_writer_and_identical_revision_race(tmp_path, monkeypatch):
     assert list(tmp_path.glob("*.tmp")) == []
     assert s.publish(tmp_path, peer, s.Result("none")).revision == 2
     assert s.read(tmp_path, CASE).result.state == "none"
-    assert len(list(tmp_path.glob("*.json"))) == 2
+    assert len(list(tmp_path.glob("ms-prior-*.json"))) == 2
 
 
 @pytest.mark.parametrize("bad", [

@@ -44,6 +44,7 @@ class PriorWindow:
         try:
             folder = sync.configured_folder()
         except (ValueError, OSError):
+            self.review.folder_failed = True
             self.review.status.set("無法讀取設定，請重選資料夾。")
         else:
             if folder:
@@ -93,10 +94,12 @@ class PriorWindow:
 
         def ready(_):
             self.folder = folder
+            self.review.folder_failed = False
             self.location.set(str(folder))
             self.review.reload(force=True)
 
         def failed(message):
+            self.review.folder_failed = True
             self.location.set("無法連線，請重新選擇共用資料夾。")
             self.review.reload(force=True)
             self.review.status.set(message)
@@ -112,6 +115,7 @@ class PriorWindow:
                 self.review.status.set("無法儲存設定，停用失敗。")
                 return
             self.folder = None
+            self.review.folder_failed = False
             self.review.reload(force=True)
             self.location.set("未設定同步資料夾")
             self.review.status.set("本機已停用，共用檔案維持原樣。")

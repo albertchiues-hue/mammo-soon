@@ -17,68 +17,83 @@ _SCALE_OVERRIDES = {
     "200%": 2.0,
 }
 
+# Sky blue marks what can be acted on or is selected. Orange is only ever the right breast and
+# violet only ever the left one: far apart for colour-blind readers too, and unlike the green,
+# yellow and red of the status colours. The side is also always written out.
 DARK_THEME: dict[str, str] = {
     "name": "dark",
-    "surface_base": "#0F0F0F",
-    "surface_subtle": "#1A1A1A",
-    "surface_hover": "#2A2A2A",
-    "surface_well": "#222222",
-    "surface_raised": "#DCDCDC",
-    "surface_inverse": "#F5F5F5",
-    "surface_inverse_hover": "#FFFFFF",
-    "border_default": "#404040",
-    "border_strong": "#737373",
-    "border_focus": "#FFFFFF",
-    "text_primary": "#F4F4F4",
-    "text_secondary": "#C8C8C8",
-    "text_tertiary": "#9A9A9A",
-    "text_disabled": "#606060",
-    "text_inverse": "#0D0D0D",
-    "text_on_accent": "#0D0D0D",
-    "accent": "#F4F4F4",
-    "accent_soft": "#D8D8D8",
-    "accent_border": "#FFFFFF",
-    "success": "#F0F0F0",
-    "success_soft": "#262626",
-    "success_border": "#B0B0B0",
-    "warning": "#E4E4E4",
-    "warning_soft": "#202020",
-    "warning_border": "#9A9A9A",
-    "danger": "#FFFFFF",
-    "danger_soft": "#2A2A2A",
-    "danger_border": "#FFFFFF",
+    "surface_base": "#0B1220",
+    "surface_subtle": "#131C2E",
+    "surface_hover": "#22304A",
+    "surface_well": "#1A2438",
+    "surface_raised": "#38BDF8",
+    "surface_inverse": "#38BDF8",
+    "surface_inverse_hover": "#7DD3FC",
+    "border_default": "#2F3D58",
+    "border_strong": "#64748B",
+    "border_focus": "#7DD3FC",
+    "text_primary": "#F1F5F9",
+    "text_secondary": "#CBD5E1",
+    "text_tertiary": "#94A3B8",
+    "text_disabled": "#64748B",
+    "text_inverse": "#082F49",
+    "text_on_accent": "#E0F2FE",
+    "accent": "#38BDF8",
+    "accent_soft": "#0C4A6E",
+    "accent_border": "#38BDF8",
+    "success": "#34D399",
+    "success_soft": "#062E24",
+    "success_border": "#10B981",
+    "warning": "#FDE68A",
+    "warning_soft": "#2B2410",
+    "warning_border": "#CA8A04",
+    "danger": "#FCA5A5",
+    "danger_soft": "#3B1219",
+    "danger_border": "#F87171",
+    "side_rt": "#FB923C",
+    "side_rt_fg": "#1C0A00",
+    "side_rt_soft": "#2B1A10",
+    "side_lt": "#A78BFA",
+    "side_lt_fg": "#14072E",
+    "side_lt_soft": "#1E1838",
 }
 
 LIGHT_THEME: dict[str, str] = {
     "name": "light",
     "surface_base": "#FFFFFF",
-    "surface_subtle": "#F2F2F2",
-    "surface_hover": "#E4E4E4",
-    "surface_well": "#E6E6E6",
-    "surface_raised": "#1A1A1A",
-    "surface_inverse": "#121212",
-    "surface_inverse_hover": "#2C2C2C",
-    "border_default": "#C8C8C8",
-    "border_strong": "#787878",
-    "border_focus": "#0E0E0E",
-    "text_primary": "#0F0F0F",
-    "text_secondary": "#3E3E3E",
-    "text_tertiary": "#666666",
-    "text_disabled": "#9E9E9E",
+    "surface_subtle": "#F1F5F9",
+    "surface_hover": "#E2E8F0",
+    "surface_well": "#E2E8F0",
+    "surface_raised": "#0369A1",
+    "surface_inverse": "#0369A1",
+    "surface_inverse_hover": "#075985",
+    "border_default": "#CBD5E1",
+    "border_strong": "#64748B",
+    "border_focus": "#0284C7",
+    "text_primary": "#0F172A",
+    "text_secondary": "#334155",
+    "text_tertiary": "#526077",
+    "text_disabled": "#94A3B8",
     "text_inverse": "#FFFFFF",
-    "text_on_accent": "#FFFFFF",
-    "accent": "#0F0F0F",
-    "accent_soft": "#222222",
-    "accent_border": "#0F0F0F",
-    "success": "#141414",
-    "success_soft": "#EAEAEA",
-    "success_border": "#545454",
-    "warning": "#242424",
-    "warning_soft": "#EEEEEE",
-    "warning_border": "#6E6E6E",
-    "danger": "#0D0D0D",
-    "danger_soft": "#E4E4E4",
-    "danger_border": "#0D0D0D",
+    "text_on_accent": "#075985",
+    "accent": "#0369A1",
+    "accent_soft": "#E0F2FE",
+    "accent_border": "#0369A1",
+    "success": "#047857",
+    "success_soft": "#ECFDF5",
+    "success_border": "#059669",
+    "warning": "#854D0E",
+    "warning_soft": "#FEFCE8",
+    "warning_border": "#A16207",
+    "danger": "#B91C1C",
+    "danger_soft": "#FEF2F2",
+    "danger_border": "#DC2626",
+    "side_rt": "#C2410C",
+    "side_rt_fg": "#FFFFFF",
+    "side_rt_soft": "#FFF1E6",
+    "side_lt": "#6D28D9",
+    "side_lt_fg": "#FFFFFF",
+    "side_lt_soft": "#F3EEFF",
 }
 
 
@@ -325,13 +340,15 @@ def build_qss(theme_name: str | None, scale_mult: float = 1.0) -> str:
     f_base = max(11, round(13 * m))
     f_md = max(12, round(15 * m))
     f_lg = max(14, round(18 * m))
-    f_hero = max(18, round(20 * m))
-    f_prom = max(13, round(14 * m))
+    f_hero = max(20, round(26 * m))
+    f_prom = max(14, round(16 * m))
+    f_value = max(16, round(21 * m))  # what the user enters or has to verify
 
     h_sm = px(24)
     h_md = px(28)
     h_lg = px(32)
-    h_hero = px(36)
+    h_hero = px(42)
+    h_value = px(40)
     h_badge = px(18)
 
     r_sm = px(6)
@@ -361,6 +378,22 @@ QFrame#NativeWindowShell {{
 QFrame#WindowHeader {{
     background-color: {t['surface_base']};
     border-bottom: 1px solid {t['border_default']};
+}}
+
+/* The stripe is on the side where the breast hangs on the PACS screen */
+QFrame#WindowHeader[side_state="rt"] {{
+    background-color: {t['side_rt_soft']};
+    border-left: {px(8)}px solid {t['side_rt']};
+}}
+
+QFrame#WindowHeader[side_state="lt"] {{
+    background-color: {t['side_lt_soft']};
+    border-right: {px(8)}px solid {t['side_lt']};
+}}
+
+QFrame#WindowHeader[side_state="both"] {{
+    border-left: {px(8)}px solid {t['side_rt']};
+    border-right: {px(8)}px solid {t['side_lt']};
 }}
 
 QFrame#ActionBar {{
@@ -420,15 +453,21 @@ QLabel#SideHero {{
 }}
 
 QLabel#SideHero[side_state="rt"] {{
-    background-color: {t['surface_inverse']};
-    color: {t['text_inverse']};
-    border: 2px solid {t['border_focus']};
+    background-color: {t['side_rt']};
+    color: {t['side_rt_fg']};
+    border: 2px solid {t['side_rt']};
 }}
 
 QLabel#SideHero[side_state="lt"] {{
-    background-color: {t['surface_base']};
-    color: {t['text_primary']};
-    border: 2px solid {t['text_primary']};
+    background-color: {t['side_lt']};
+    color: {t['side_lt_fg']};
+    border: 2px solid {t['side_lt']};
+}}
+
+QLabel#SideHero[side_state="both"] {{
+    background-color: {t['accent_soft']};
+    color: {t['text_on_accent']};
+    border: 2px solid {t['accent_border']};
 }}
 
 QLabel#SideHero[side_state="unknown"] {{
@@ -477,6 +516,27 @@ QLabel[role="badge"][mono="true"] {{
     font-family: "Consolas", "Cascadia Mono", monospace;
 }}
 
+QLabel[role="badge"][large="true"] {{
+    border-radius: {px(13)}px;
+    min-height: {px(26)}px;
+    max-height: {px(26)}px;
+    padding: 0px {px(11)}px;
+    font-size: {f_prom}px;
+    font-weight: 700;
+}}
+
+QLabel[role="badge"][tone="rt"] {{
+    background-color: {t['side_rt']};
+    border: 1px solid {t['side_rt']};
+    color: {t['side_rt_fg']};
+}}
+
+QLabel[role="badge"][tone="lt"] {{
+    background-color: {t['side_lt']};
+    border: 1px solid {t['side_lt']};
+    color: {t['side_lt_fg']};
+}}
+
 QLabel[role="badge"][tone="neutral"] {{
     background-color: {t['surface_subtle']};
     border: 1px solid {t['border_default']};
@@ -484,9 +544,9 @@ QLabel[role="badge"][tone="neutral"] {{
 }}
 
 QLabel[role="badge"][tone="accent"] {{
-    background-color: {t['surface_subtle']};
-    border: 2px solid {t['text_primary']};
-    color: {t['text_primary']};
+    background-color: {t['accent_soft']};
+    border: 1px solid {t['accent_border']};
+    color: {t['text_on_accent']};
 }}
 
 QLabel[role="badge"][tone="success"] {{
@@ -497,7 +557,7 @@ QLabel[role="badge"][tone="success"] {{
 
 QLabel[role="badge"][tone="warning"] {{
     background-color: {t['warning_soft']};
-    border: 1px dashed {t['border_strong']};
+    border: 1px dashed {t['warning_border']};
     color: {t['warning']};
 }}
 
@@ -578,7 +638,7 @@ QPushButton[variant="link"] {{
 }}
 
 QPushButton[variant="link"]:hover {{
-    background-color: {t['accent_soft']};
+    background-color: {t['surface_hover']};
 }}
 
 QToolButton[variant="icon"] {{
@@ -668,6 +728,30 @@ QPushButton[role="chip"][selected="true"] {{
 
 QPushButton[role="chip"][mono="true"] {{
     font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {f_md}px;
+    font-weight: 600;
+}}
+
+QPushButton[role="chip"][side="rt"] {{
+    border-color: {t['side_rt']};
+    color: {t['side_rt']};
+}}
+
+QPushButton[role="chip"][side="lt"] {{
+    border-color: {t['side_lt']};
+    color: {t['side_lt']};
+}}
+
+QPushButton[role="chip"][side="rt"][selected="true"] {{
+    background-color: {t['side_rt']};
+    border-color: {t['side_rt']};
+    color: {t['side_rt_fg']};
+}}
+
+QPushButton[role="chip"][side="lt"][selected="true"] {{
+    background-color: {t['side_lt']};
+    border-color: {t['side_lt']};
+    color: {t['side_lt_fg']};
 }}
 
 /* TextField & ComboBox */
@@ -675,7 +759,7 @@ QFrame#InputWrap {{
     background-color: {t['surface_subtle']};
     border: 1px solid {t['border_default']};
     border-radius: {r_md}px;
-    min-height: {h_lg}px;
+    min-height: {h_value}px;
 }}
 
 QFrame#InputWrap[focused="true"] {{
@@ -688,13 +772,13 @@ QLineEdit#RsInput {{
     border: none;
     color: {t['text_primary']};
     font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: {f_base}px;
-    font-weight: 600;
+    font-size: {f_value}px;
+    font-weight: 700;
 }}
 
 QLabel#UnitSuffix {{
-    color: {t['text_tertiary']};
-    font-size: {f_xs}px;
+    color: {t['text_secondary']};
+    font-size: {f_md}px;
 }}
 
 QComboBox {{
@@ -776,7 +860,7 @@ QFrame#LogRow[last="true"] {{
 
 QLabel#LogText {{
     font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: {f_xs}px;
+    font-size: {f_base}px;
     color: {t['text_primary']};
 }}
 

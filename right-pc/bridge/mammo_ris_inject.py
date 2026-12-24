@@ -509,6 +509,26 @@ def agent_process_problem(port: Optional[int] = None) -> str:
         return type(exc).__name__
 
 
+def bridge_session() -> str:
+    """Identifies the running RIS bridge: a new value after every RIS start, "" when there is none."""
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("token") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def read_worklist_row() -> Dict[str, Any]:
+    """The selected worklist row next to the IDs on the opened report. Raises when RIS is away."""
+    sel = load_selectors()
+    return _request(
+        "read_worklist_row",
+        timeout=3.0,
+        patientPath=sel.get("patientPath"),
+        accessionPath=sel.get("accessionPath"),
+    )
+
+
 def _fail(code: str, raw: Optional[Dict[str, Any]] = None, extra: str = "") -> InjectResult:
     msg = ERROR_MESSAGES.get(code.split(":")[0], code)
     if extra:

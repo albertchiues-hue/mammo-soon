@@ -74,8 +74,10 @@ class CalibrateDialog(QDialog):
         on_saved: Callable[[dict[str, Any]], None],
         avail_rect: QRect | None = None,
         dpr_override: float | None = None,
+        serial_sender: SerialSender | None = None,
     ) -> None:
         super().__init__(parent)
+        self._serial_sender = serial_sender or SerialSender()
         self._config = dict(config)
         self._get_cursor_pos = get_cursor_pos
         self._on_saved = on_saved
@@ -461,7 +463,7 @@ class CalibrateDialog(QDialog):
 
     def _test_serial_connection(self) -> None:
         port_setting = self._selected_serial_port()
-        res = SerialSender().test_connection(port_setting)
+        res = self._serial_sender.test_connection(port_setting)
         if res.ok:
             self._status_lbl.setText(res.message)
             self._status_dot.set_status("success", self._theme)

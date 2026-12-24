@@ -177,6 +177,7 @@ class ScreeningDialog(BenignDialog):
         layout.setStretch(layout.indexOf(self.preview), 1)
         self.density.changed.connect(self.refresh_preview)
         self.preview.setPlaceholderText("正在讀取助理備稿與攝影側別…")
+        self.prior_clash = ""  # the order has a second exam day: nothing is written into RIS
         self.side_automatic = False  # filled in from the draft, not chosen by the physician
         self.side.currentIndexChanged.connect(self._side_chosen)
         self.extra.textChanged.connect(self.refresh_preview)
@@ -215,6 +216,7 @@ class ScreeningDialog(BenignDialog):
     def apply_prior(self, result):
         self.preview.setPlaceholderText("請確認本次攝影側別及良性發現。")
         self.edit_prior.setEnabled(True)
+        self.prior_clash = result.message if result.exam_conflict else ""
         # Reference info (OP site / surgery / mass / note) stays strictly on-screen.
         ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
         if ref_line:

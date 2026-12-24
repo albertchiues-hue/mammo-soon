@@ -78,8 +78,7 @@ from app.ui_theme_color import (
     make_color_icon,
     repolish,
 )
-from bridge import handoff_store as store
-from bridge import mammo_ris_inject, prior_comparison
+from bridge import exam_day, mammo_ris_inject, prior_comparison
 from bridge import prior_sync as sync
 from workstation.clipboard_win import get_clipboard_text, set_clipboard_text
 from workstation.serial_link import list_serial_ports, normalize_port_setting
@@ -470,7 +469,12 @@ class RightPcMainWindow(QWidget):
         self._side_automatic = False  # filled in from the draft, not chosen by the physician
         self._mastectomy = ()
         self._prior_loading = False
+        self._prior_verified = None  # the draft on screen as it was read last, or that there was none
+        self._date_notice = ""  # shown while the draft is read again; the result completes it
         self._order_name = ""
+        self._ris_exam_day = ""  # RIS date of the exam in the fields; the date field may show another
+        self._first_exam_day = ""  # the first one RIS gave for this order; it never has a second one
+        self._exam_anomaly = ""  # RIS gave this order another exam day later on
         self._prior_loader = ComparisonLoader(self, self._apply_prior)
         # The draft belongs to the patient and accession. The exam date is not part of
         # that identity: the left workstation's OCR date may differ from RIS, and a
@@ -1084,8 +1088,11 @@ class RightPcMainWindow(QWidget):
         }
 
     def _invalidate_prior(self):
+        self._ris_exam_day = self._first_exam_day = self._exam_anomaly = ""
         self._prior_loader.cancel()
         self._prior_loading = False
+        self._prior_verified = None
+        self._date_notice = ""
         self._prior_note.setText("")
         self._prior_note.hide()
         self._edit_prior_btn.setEnabled(False)
@@ -1174,25 +1181,43 @@ class RightPcMainWindow(QWidget):
 
     def _apply_prior(self, result):
         self._prior_loading = False
-        self._prior_clash = store.DAY_CLASH if result.day_clash else ""
+        notice, self._date_notice = self._date_notice, ""
+        if self._exam_anomaly:  # whatever the shared folder says about the second day
+            result = prior_comparison.Lookup(self._exam_anomaly, verified=False, exam_conflict=True)
+        self._prior_clash = exam_day.DAY_CLASH if result.exam_conflict else ""
         self._edit_prior_btn.setEnabled(True)
-        # Screen-only reference (OP site, surgery, mass, note); never mixed into formal output.
-        ref_line = f"畫面參考（不寫入報告）：{result.reference}" if result.reference else ""
+        before = self._prior_verified if self._prior_verified is not None and self._prior_verified.block else None
         action = prior_comparison.decide(
             self._applied_prior,
             result,
             doctor_text=self._report_manual_override,
             server_report=self._server_report_loaded,
         )
-        doubt = prior_comparison.unsupported(self._applied_prior, result)
         # Before a question may stay open: the physician has the case, with the version in use so far.
         self._mark_reading(result, result.token if action == "apply" else self._applied_prior)
         # The text is applied once per version, but the side is looked at every time: its evidence
         # may have changed under the same version, and it must not outlive a draft that was declined.
         declined = action == "ask" and not self._confirm_apply_prior(result)
         side_note = self._settle_side(result, declined=declined)
-        self._prior_note.setText("　".join(filter(None, [
-            "保留現有報告，請確認比較段" if declined else result.message, doubt, side_note, ref_line])))
+        doubt, reference = "", result.reference
+        if declined:
+            message = outcome = "保留現有報告，請確認比較段"
+        elif not result.verified and before is not None:
+            # Reading the same case again failed, or its exam day is in doubt. The draft that was read
+            # before stays, but it must not look checked
+            message = outcome = self._still_unchecked(result)
+            reference = before.reference
+        else:
+            message, outcome = result.message, self._draft_outcome(result, before)
+            if before is not None:
+                doubt = prior_comparison.unsupported(self._applied_prior, result)
+        if result.verified and not declined and (result.block or before is None):
+            self._prior_verified = result
+        # Screen-only reference (OP site, surgery, mass, note); never mixed into formal output.
+        ref_line = f"畫面參考（不寫入報告）：{reference}" if reference else ""
+        self._prior_note.setText("　".join(filter(None, [message, doubt, side_note, ref_line])))
+        if notice or result.exam_conflict:
+            self._set_status(notice + outcome.rstrip("。") + "。", "warning")
         self._prior_note.show()
         if action == "skip" or declined:
             self._regenerate_report()
@@ -1203,7 +1228,23 @@ class RightPcMainWindow(QWidget):
         self._applied_prior = result.token
         self._mark_reading(result, result.token)
         self._mastectomy = result.mastectomy
-        self._apply_comparison_to_editor()
+        if result.block:
+            self._apply_comparison_to_editor()
+        else:  # nothing to put in: a comparison written by hand stays
+            self._regenerate_report()
+
+    @staticmethod
+    def _draft_outcome(result, before=None) -> str:
+        if not result.verified or not result.block or before is None:
+            return result.message
+        return "助理備稿已保留" if result.token == before.token else "助理備稿已更新，請重新核對"
+
+    @staticmethod
+    def _still_unchecked(result) -> str:
+        why = result.message.rstrip("。") if result.exam_conflict else "無法重新核對助理資料"
+        if not result.exam_conflict and not result.unread:
+            why += f"（{result.message}）"
+        return f"{why}，保留先前讀到的備稿，請人工核對"
 
     def _regenerate_report(self) -> None:
         self._refresh_odt_route()
@@ -1222,6 +1263,7 @@ class RightPcMainWindow(QWidget):
             self._suppress_report_dirty = False
 
     def _set_status(self, msg: str, tone: str = "success") -> None:
+        self._date_notice = ""  # a newer message must not be replaced by the older notice
         self._status_banner.set_message(msg, tone=tone)
 
     def _set_ris_remark(self, remark: str) -> None:
@@ -1359,7 +1401,24 @@ class RightPcMainWindow(QWidget):
         for state in (handoff_progress.CLASH, handoff_progress.OTHER, handoff_progress.UNSURE):
             if state in found:
                 return state
+        # Also without proof: the same order never has a second exam day
+        day = mammo_ris_inject.normalize_ris_date(demo.get("examDate"))
+        if day and self._first_exam_day and day != self._first_exam_day:
+            return handoff_progress.CLASH
         return handoff_progress.SAME
+
+    def _show_day_clash(self, demo: dict[str, Any]) -> str:
+        """RIS gives the order of this form another exam day. The form stays as it is, but nothing on
+        it may look checked, and nothing is written until RIS shows the first day again."""
+        first = self._first_exam_day or (self._form_order or {}).get("exam", "")
+        day = mammo_ris_inject.normalize_ris_date(demo.get("examDate"))
+        self._prior_clash = exam_day.DAY_CLASH
+        self._exam_anomaly = f"{exam_day.DAY_CLASH}RIS 檢查日期由 {first} 變為 {day}。"
+        found = prior_comparison.Lookup(self._exam_anomaly, verified=False, exam_conflict=True)
+        kept = self._prior_verified is not None and self._prior_verified.block
+        self._prior_note.setText(self._still_unchecked(found) if kept else found.message)
+        self._prior_note.show()
+        return self._exam_anomaly
 
     def _update_ris_gate_ui(self) -> bool:
         allowed = is_radiologist_allowed(self._rad_combo.currentText())
@@ -1436,7 +1495,7 @@ class RightPcMainWindow(QWidget):
 
         state, now = self._order_state(demo), handoff_progress.order_of(demo)
         if state == handoff_progress.CLASH or (state == handoff_progress.UNSURE and self.has_structured_report()):
-            self._held = store.DAY_CLASH if state == handoff_progress.CLASH else (
+            self._held = self._show_day_clash(demo) if state == handoff_progress.CLASH else (
                 "RIS 目前無法確認是哪一張檢單，表單與報告維持原檢單，未更新。請在 RIS 重新點選檢單後再同步。")
             self._set_status(self._held, "danger" if state == handoff_progress.CLASH else "warning")
             self._set_ris_badge("danger", "RIS 檢單與表單無法核對")
@@ -1447,6 +1506,7 @@ class RightPcMainWindow(QWidget):
 
         # The proven identity of this form stays when the same order just could not be proven again.
         proven = self._form_order if self._form_order and self._form_order["proven"] and not now["proven"] else None
+        first_day = self._first_exam_day  # the fields below may show the order's other accession from now on
         if proven is None:
             self._form_order = now
             self._pid_field.setText(ris_pid)
@@ -1474,6 +1534,9 @@ class RightPcMainWindow(QWidget):
                 self._rad_combo.setCurrentText(matched)
         self._set_ris_remark(str(demo.get("remark") or "").strip())
         self._check_order(demo)
+        self._ris_exam_day = mammo_ris_inject.normalize_ris_date(demo.get("examDate"))
+        self._first_exam_day = first_day or self._ris_exam_day
+        self._exam_anomaly = ""
         self._prior_loading = True
         if proven is not None:
             self._prior_loader.load(proven["pid"], proven["acc"], proven["exam"], proven["image"], True)
@@ -1651,7 +1714,20 @@ class RightPcMainWindow(QWidget):
 
         n = len(meta["findings"])
         pid_note = f" · PID {self._pid_field.text()}" if self._pid_field.text() else ""
-        self._set_status(f"已套用左側工作站 {n} 筆病灶{pid_note}。", "success")
+        applied = f"已套用左側工作站 {n} 筆病灶{pid_note}。"
+        study_day = mammo_ris_inject.normalize_ris_date(str(meta.get("studyDate") or ""))
+        if study_day and self._ris_exam_day and study_day != self._ris_exam_day:
+            notice = (
+                f"{applied}左機影像日期 {study_day} 與 RIS 檢查日期 {self._ris_exam_day} 不同，請確認攝影日期；"
+            )
+            if self._prior_loading:
+                self._set_status(notice + "正在核對助理備稿。", "warning")
+                self._date_notice = notice
+            else:
+                draft = "助理備稿已保留。" if self._comparison else "目前沒有助理備稿。"
+                self._set_status(notice + draft, "warning")
+        else:
+            self._set_status(applied, "success")
         return True
 
     # --- Validation, ODT Export, Upload & RIS Inject ---
@@ -1742,7 +1818,7 @@ class RightPcMainWindow(QWidget):
             return ""  # no answer at all: _claim_ris asks about that
         state = self._order_state(demo)
         if state == handoff_progress.CLASH or self._prior_clash:
-            return "未注入：" + store.DAY_CLASH
+            return "未注入：" + (self._exam_anomaly or exam_day.DAY_CLASH)
         if state != handoff_progress.SAME:
             return f"RIS 目前檢單 {now['acc'] or '（無法確認）'} 與表單不同，未注入，請重新同步 RIS 後核對報告"
         return ""  # the same order, but perhaps without proof: _claim_ris asks about that
@@ -1768,8 +1844,9 @@ class RightPcMainWindow(QWidget):
             order = demo["verifiedOrder"]
             alias = sync.Case.identify(order["pid"], order["image"], order["exam"]) if order["image"] else case
             moved = bool(loader.expected) and (loader.expected, loader.exam) not in (identity, (alias.key, alias.exam))
-            problem = handoff_progress.claim(*identity, shown[2] if shown else 0, screen=True)
-            if problem == store.DAY_CLASH:
+            problem = handoff_progress.claim(*identity, shown[2] if shown else 0, screen=True,
+                                             **({"alias": alias} if order["image"] else {}))
+            if problem.startswith(exam_day.DAY_CLASH):
                 QMessageBox.warning(parent or self, "檢查日不一致", problem + "未注入。")
                 return False
             self._claimed_case, self._claimed_order = (*identity, shown[2] if shown else 0), dict(order)

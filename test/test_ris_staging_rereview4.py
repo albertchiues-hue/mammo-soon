@@ -22,7 +22,7 @@ from test_ris_staging_rereview3 import corrected, exact_ris, other_demo
 from app import config as rp_config, handoff_progress
 from app.report_generator import density_line
 from bridge import (
-    assistant_session as session_mod, handoff_pipeline as pipeline, handoff_status as status,
+    assistant_session as session_mod, exam_day, handoff_pipeline as pipeline, handoff_status as status,
     handoff_store as store, mammo_ris_inject as ris, prior_batch as batch, prior_comparison as prior,
     prior_review as review, prior_sync as sync, ris_follow)
 
@@ -771,29 +771,37 @@ def day_result(env, target=OTHER_DAY, kind="prior"):
     return store.publish_list(env, "2026-12-19", [target.case])
 
 
+def unguarded_list(env, day="2026-12-18", case=OTHER_DAY.case):
+    """What a program without exam_day still does: it lists an order without looking at its day."""
+    work = store.merge_list(None, day, [case])
+    path = store._list_path(env, day.replace("-", ""), 1)
+    if not path.exists():
+        path.write_bytes(store._encode_list(work))
+
+
 @pytest.mark.parametrize("kind", ["prior", "draft", "read", "list"])
 def test_day_other_exam_day_stops_every_path(env, tmp_path, physician, kind):
     day_result(env, kind=kind)
     before = names(env)
     session, folder = session_with(env, tmp_path, local_record())
     session.on_reading(read(TARGET))
-    assert session.work is None and store.DAY_CLASH in session.message and session.blocked()
-    with pytest.raises(store.DayClash):
+    assert session.work is None and exam_day.DAY_CLASH in session.message and session.blocked()
+    with pytest.raises(exam_day.ExamChanged):
         publish(env)
-    with pytest.raises(store.DayClash):
+    with pytest.raises(exam_day.ExamChanged):
         review.publish(local_record(), env, folder=folder, assistant=WHO)
     found = prior.lookup(*ASK, screen=True)
-    assert found.day_clash and found.block == "" and found.message == store.DAY_CLASH
+    assert found.exam_conflict and found.block == "" and found.message.startswith(exam_day.DAY_CLASH)
     handoff = handoff_progress.claim(TARGET.case.key, TARGET.exam, screen=True)
-    assert handoff == store.DAY_CLASH
-    assert status.case_state(env, TARGET.case).note == store.DAY_CLASH
+    assert handoff.startswith(exam_day.DAY_CLASH)
+    assert status.case_state(env, TARGET.case).note.startswith(exam_day.DAY_CLASH)
     rows = [SimpleNamespace(pid=TARGET.pid, acc=TARGET.acc, exam=TARGET.exam)]
     if kind != "list":
-        assert store.DAY_CLASH in store.publish_day_list(env, rows, "2026-12-19")
+        assert store.EXAMS_DIFFER in store.publish_day_list(env, rows, "2026-12-19")
         assert not any(name.startswith("ms-list") and json.loads((env / name).read_text())["entries"]
                        for name in names(env))
     else:
-        assert store.DAY_CLASH in store.publish_day_list(env, rows, "2026-12-19") and names(env) == before
+        assert store.EXAMS_DIFFER in store.publish_day_list(env, rows, "2026-12-19") and names(env) == before
 
 
 def test_day_physician_report_is_blocked_not_asked_about(env, physician):
@@ -803,13 +811,13 @@ def test_day_physician_report_is_blocked_not_asked_about(env, physician):
     corrected(env, FOUND, OTHER_DAY.case)
     physician.answer = QMessageBox.StandardButton.Yes
     win.finish_and_submit()
-    assert len(physician.asked) == 1 and store.DAY_CLASH in physician.asked[0]
+    assert len(physician.asked) == 1 and exam_day.DAY_CLASH in physician.asked[0]
     assert physician.writes == [] and list(env.glob("ms-read-*")) == []
     # The form itself knows the day, too.
     told = []
     win._set_status = lambda text, _tone="": told.append(text)
     assert win.apply_ris_demographics(reading(A, exam=OTHER_DAY.exam)) is False
-    assert store.DAY_CLASH in told[-1] and filled(win) and win._form_order["exam"] == TARGET.exam
+    assert exam_day.DAY_CLASH in told[-1] and filled(win) and win._form_order["exam"] == TARGET.exam
 
 
 def test_day_assistant_edits_are_kept_and_not_carried_over(env, tmp_path):
@@ -817,12 +825,12 @@ def test_day_assistant_edits_are_kept_and_not_carried_over(env, tmp_path):
     session.on_reading(read(TARGET))
     session.set_state("first")
     session.on_reading(read(OTHER_DAY))
-    assert store.DAY_CLASH in session.message and session.blocked() and session.work.target.exam == TARGET.exam
+    assert exam_day.DAY_CLASH in session.message and session.blocked() and session.work.target.exam == TARGET.exam
     session.save_local()
-    assert session.work is None and store.DAY_CLASH in session.message
+    assert session.work is None and exam_day.DAY_CLASH in session.message
     session, _folder = session_with(env, tmp_path)  # restarted: the edits on this PC still know the day
     session.on_reading(read(OTHER_DAY))
-    assert session.work is None and store.DAY_CLASH in session.message
+    assert session.work is None and exam_day.DAY_CLASH in session.message
     session.on_reading(read(TARGET))
     assert session.work.result().state == "first"
 
@@ -830,7 +838,7 @@ def test_day_assistant_edits_are_kept_and_not_carried_over(env, tmp_path):
 def test_day_local_record_with_another_day_is_no_match_and_not_replaced(env, tmp_path):
     session, folder = session_with(env, tmp_path, local_record())
     session.on_reading(read(OTHER_DAY))
-    assert session.work is None and store.DAY_CLASH in session.message
+    assert session.work is None and exam_day.DAY_CLASH in session.message
     out = SimpleNamespace(state="none", priors=[], reason="", study_key=lambda _row: "", sides=lambda _row: (None, ""))
     rows = [SimpleNamespace(pid=TARGET.pid, acc=TARGET.acc, exam=OTHER_DAY.exam)]
     counts = review.save_batch(rows, [(TARGET.pid, "")], [out], folder=folder)
@@ -839,15 +847,15 @@ def test_day_local_record_with_another_day_is_no_match_and_not_replaced(env, tmp
 
 def test_day_clash_right_before_the_automatic_write(env):
     pub = publish(env)
-    port = Port(before=lambda: store.publish_list(env, "2026-12-18", [OTHER_DAY.case]))
+    port = Port(before=lambda: unguarded_list(env))
     out = run(env, pub, port)
-    assert port.orders == [] and out.state != "saved" and store.DAY_CLASH in out.message
+    assert port.orders == [] and out.state != "saved" and exam_day.DAY_CLASH in out.message
 
 
 def test_day_list_leaves_only_the_doubtful_order_out(env):
     day_result(env)
     rows = [SimpleNamespace(pid=TARGET.pid, acc=acc, exam=TARGET.exam) for acc in (TARGET.acc, "Mg-0009")]
     warning = store.publish_day_list(env, rows, "2026-12-19")
-    assert "1 筆" in warning and store.DAY_CLASH in warning
+    assert warning.startswith("1 " + store.EXAMS_DIFFER) and TARGET.acc in warning and "Mg-0009" not in warning
     assert [e.key for e in store.read_list(env, "2026-12-19").entries] == [
         sync.Case.identify(TARGET.pid, "Mg-0009", TARGET.exam).key]

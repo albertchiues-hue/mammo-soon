@@ -87,6 +87,9 @@ class AssistantHandoffWindow(QDialog):
         self._stage_port = stage_port
         self._run_stage = run_stage or (lambda job: threading.Thread(target=job, daemon=True).start())
         self._resume_poll = False
+        self._stage_idle = threading.Event()  # no temp-save is under way; set off the UI thread
+        self._stage_idle.set()
+        self._shut_down = False  # the program is ending: nothing new is started
         self._stageReady.connect(self._finish_stage, Qt.ConnectionType.QueuedConnection)
         self.poller = ris_follow.Follower(
             self._read_row,
@@ -317,7 +320,7 @@ class AssistantHandoffWindow(QDialog):
     def _start_stage(self, *, retry: bool = False, expected: tuple | None = None) -> None:
         """Temp-save the published draft once, if every gate is open. Otherwise leave it manual."""
         profile, _why = ris_staging.local_gate(self._config_getter(), self._stage_profile)
-        if profile is None or (self.session.ris_state[0] != status.READY_MANUAL and not retry):
+        if self._shut_down or profile is None or (self.session.ris_state[0] != status.READY_MANUAL and not retry):
             self.refresh_view()
             return
         job = self.session.begin_stage(self._stage_port(profile), auto=True, retry=retry,
@@ -330,16 +333,39 @@ class AssistantHandoffWindow(QDialog):
         self._resume_poll = self._poll_timer.isActive()
         self._poll_timer.stop()
         self.refresh_view()
-        self._run_stage(lambda: self._stageReady.emit(job()))
+        self._stage_idle.clear()
+
+        def run() -> None:
+            try:
+                outcome = job()  # its receipt is stored by then, or could not be
+            finally:
+                self._stage_idle.set()
+            try:
+                self._stageReady.emit(outcome)
+            except RuntimeError:  # the window is gone because the program is ending
+                pass
+
+        self._run_stage(run)
 
     def _finish_stage(self, outcome: pipeline.Outcome) -> None:
         self.session.finish_stage(outcome)
         done = self.session.published.draft.revision if self.session.published else 0
         self.session.message = f"備稿第 {done} 版：{outcome.message}"
         self.poller.reset()
-        if self._resume_poll:
+        if self._resume_poll and not self._shut_down:
             self._poll_timer.start()
         self.refresh_view()
+
+    def shut_down(self) -> None:
+        """The program is ending. Nothing new starts; a temp-save under way still gets its receipt,
+        see wait_stage()."""
+        self._shut_down = True
+        self._poll_timer.stop()
+        self.hide()
+
+    def wait_stage(self, timeout_s: float = 0.0) -> bool:
+        """Whether no RIS temp-save is under way (any more). Needs no event loop."""
+        return self._stage_idle.wait(timeout_s)
 
     def _confirm(self, title: str, text: str) -> bool:
         """Ask about the case on screen, named in the question. RIS polling stands still meanwhile."""
@@ -352,7 +378,7 @@ class AssistantHandoffWindow(QDialog):
             buttons = QMessageBox.StandardButton
             return QMessageBox.question(self, title, text, buttons.Yes | buttons.No, buttons.No) == buttons.Yes
         finally:
-            if polling:
+            if polling and not self._shut_down:
                 self._poll_timer.start()
 
     def _retry_stage(self) -> None:
@@ -458,7 +484,7 @@ class AssistantHandoffWindow(QDialog):
         return f"第 {published.draft.revision} 版　{state}" + (f"（{note}）" if note else "")
 
     def closeEvent(self, event) -> None:
-        if self.session.staging:
+        if self.session.staging and not self._shut_down:  # ending the program waits by itself
             event.ignore()  # closing now would lose the receipt
             return
         self._poll_timer.stop()

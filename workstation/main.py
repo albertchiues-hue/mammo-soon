@@ -14,7 +14,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 from workstation import __version__
-from workstation.config import load_config
+from workstation.config import load_config, save_config
 from workstation.ocr_engine import (
     MonitorInfo,
     OcrEngine,
@@ -207,12 +207,17 @@ class WorkstationApp:
         self.config = load_config()
         self.events: queue.Queue[str] = queue.Queue()
 
+        from workstation.auto_retrieval import AutoRetrieval
+        from workstation.serial_link import WorkstationComLink
         from workstation.ui_popup import PopupWindow
 
+        # The only user of the COM port in this process: reports, searches and the settings test
+        self.com_link = WorkstationComLink()
         self.popup = PopupWindow(
             config_getter=lambda: self.config,
             on_open_settings=lambda: self.events.put("settings"),
             on_config_changed=self._on_config_saved,
+            serial_sender=self.com_link,
         )
         self._calibrate_dlg = None
         self._key_listener = None
@@ -233,6 +238,17 @@ class WorkstationApp:
         act_quit.triggered.connect(lambda: self.events.put("quit"))
         menu.addAction(act_open)
         menu.addAction(act_settings)
+        self.auto_retrieval = AutoRetrieval(
+            config=lambda: self.config,
+            save=self._save_config_keys,
+            link=self.com_link,
+            busy=lambda: self.popup.in_use,
+            unsent=lambda: self.popup.has_staged_findings,
+            settings_open=lambda: self._calibrate_dlg is not None,
+            notify=self._show_notification,
+            parent=self.qt_app,
+        )
+        menu.addMenu(self.auto_retrieval.menu)
         menu.addSeparator()
         menu.addAction(act_quit)
         self._tray.setContextMenu(menu)
@@ -245,6 +261,7 @@ class WorkstationApp:
         self._poll_timer = QTimer(self.qt_app)
         self._poll_timer.timeout.connect(self._poll_events)
         self._poll_timer.start(30)
+        self.auto_retrieval.restore()
 
     def _on_tray_activated(self, reason) -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
@@ -350,6 +367,7 @@ class WorkstationApp:
             self.config,
             get_cursor_pos=get_cursor_pos,
             on_saved=self._on_config_saved,
+            serial_sender=self.com_link,
         )
         dlg.destroyed.connect(lambda: setattr(self, "_calibrate_dlg", None))
         self._calibrate_dlg = dlg
@@ -357,14 +375,37 @@ class WorkstationApp:
         dlg.raise_()
         dlg.activateWindow()
 
+    def _show_notification(self, text: str, warning: bool) -> None:
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        icon = QSystemTrayIcon.MessageIcon.Warning if warning else QSystemTrayIcon.MessageIcon.Information
+        self._tray.showMessage("PACS 自動換病例號", text, icon, 4000)
+
+    def _save_config_keys(self, changes: dict[str, Any]) -> bool:
+        self.config = {**self.config, **changes}
+        try:
+            save_config(self.config)
+        except OSError:
+            self._show_notification("設定無法存檔，重新啟動後請再確認自動換片設定。", True)
+            return False
+        return True
+
     def _on_config_saved(self, new_cfg: dict[str, Any]) -> None:
+        from workstation.auto_retrieval import CONFIG_KEYS
+
+        # The settings window and the popup save a copy that may predate the last tray menu change
+        current = {key: self.config[key] for key in CONFIG_KEYS if key in self.config}
         self.config = dict(new_cfg)
+        if any(self.config.get(key) != value for key, value in current.items()):
+            self._save_config_keys(current)
+        self.auto_retrieval.config_changed()
         self._bind_listeners()
         self.popup.apply_config(self.config)
         self._tray.setToolTip(f"乳攝結構化小工具 v{__version__} ({self.config.get('hotkey', 'Ctrl+S')})")
 
     def _shutdown(self) -> None:
         self._poll_timer.stop()
+        self.auto_retrieval.shutdown()
         for listener in (self._key_listener, self._mouse_listener):
             if listener is not None:
                 try:

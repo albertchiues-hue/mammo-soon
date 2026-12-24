@@ -59,6 +59,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retry_crop_size": 640,
     "retry_upscale": 1.5,
     "monitor_zones": {},
+    # Search and open images when the right PC's RIS moves on (tray menu; needs calibration)
+    "auto_retrieval": False,
+    # With auto_retrieval: also open the images, not only find the row. The user has to choose this;
+    # it is not called auto_retrieval_open any more because 1.4.22 saved that one as true by default
+    "auto_open_images": False,
 }
 
 

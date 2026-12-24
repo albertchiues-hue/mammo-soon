@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import exam_day
 from . import handoff_store as store
 from . import prior_sync as sync
 from .prior_images import Images
@@ -81,6 +82,9 @@ class Record:
     images: Images | None = None
     image_error: str = ""
     stamp: str = ""  # when the images were seen by the shared folder's clock, "" unknown (handoff_store.BATCH)
+    # The same order was imported with these exam days too: a data anomaly, see exam_day. The record
+    # stays as it was before
+    other_exams: tuple[str, ...] = ()
 
     @property
     def case(self) -> sync.Case:
@@ -199,6 +203,7 @@ def _load(path: Path) -> Record | None:
         raw["priors"] = [Item(**p) for p in raw.get("priors", [])]
         if raw.get("images") is not None:
             raw["images"] = Images(**raw["images"])
+        raw["other_exams"] = tuple(sync.day(day) for day in raw.get("other_exams", ()))
         record = Record(**raw)
         if _path(path.parent, record) != path:
             return None
@@ -258,21 +263,26 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
 
     `shared` is the shared folder. Its clock puts what was seen in order with what other computers
     saw: per patient, from `clock`, read before the batch, and another reading now. The end of the
-    batch says nothing about when one patient was looked at. An accession that is stored here with
-    another exam day is not replaced ("clashes").
+    batch says nothing about when one patient was looked at.
 
     A new batch refreshes the local PACS evidence. Completion and reviewed
-    edits are loaded separately from the shared folder.
+    edits are loaded separately from the shared folder. An order that is stored
+    with another exam day is not replaced, only marked ("clashes"); day_conflicts() names it.
     """
     index = {pid: i for i, (pid, _) in enumerate(people)}
     counts = {"found": 0, "none": 0, "failed": 0, "errors": 0}
     created, now = _now(), store.read_clock(shared)
     for row in rows:
         out = outcomes[index[row.pid]]
-        if not out.state:
-            continue
         try:
             exam = sync.day(row.exam)
+            before = stored_record(row, folder)
+            if before and before.exam != exam:  # also when the query never got to this patient
+                save(replace(before, other_exams=tuple(sorted({*before.other_exams, exam}))), folder)
+                counts["clashes"] = counts.get("clashes", 0) + 1
+                continue
+            if not out.state:
+                continue
             items = []
             for taken, report, grade, impression in out.priors:
                 day = sync.day(taken)
@@ -287,10 +297,6 @@ def save_batch(rows, people, outcomes, reasons=lambda reason: reason,
                             reasons(out.reason) if state == "failed" else "", items, created,
                             study_key=key, images=images, image_error=error, stamp=stamp)
             record.result()  # validate before storing
-            kept = _load(_path(folder or store_dir(), record))
-            if kept is not None and kept.exam != exam:
-                counts["clashes"] = counts.get("clashes", 0) + 1
-                continue
             save(record, folder)
         except (ValueError, OSError):
             counts["errors"] += 1
@@ -340,6 +346,45 @@ def draft_outdated(shared: Path, record: Record) -> bool:
         shared, "draft", case, revision).prior_revision < known.priors.get(case.key, 0)
 
 
+def stored_record(row, folder: Path | None = None) -> Record | None:
+    """The local record of this order, whatever exam day it has."""
+    key = sync.Case.identify(row.pid, row.acc, row.exam).key
+    return _load((folder or store_dir()) / f"review-{key}.json")
+
+
+def day_conflicts(rows, folder: Path | None = None) -> dict[str, exam_day.Problem]:
+    """Orders among `rows` that this computer has with another exam day. Call after save_batch()."""
+    out = {}
+    for row in rows:
+        case, record = sync.Case.identify(row.pid, row.acc, row.exam), stored_record(row, folder)
+        problem = record and _local_problem(record, case.exam)
+        if problem:
+            out[case.key] = problem
+    return out
+
+
+def _local_problem(record: Record, exam: str) -> exam_day.Problem | None:
+    days = {record.exam, *record.other_exams}
+    if days == {exam}:
+        return None
+    return exam_day.Problem(exam, tuple((day, exam_day.IMPORTED) for day in sorted(days)))
+
+
+def check(shared: Path, records: list[Record]):
+    """What the shared folder says about the local records: (published prior studies, keys of orders with
+    unreadable data, orders with a wrong exam day). An order in one of the last two is not in the first:
+    it must not look finished or pending. The review list and the progress window both go by this."""
+    snapshots, errors = scan(shared, records)
+    problems = exam_day.problems(shared, [r.case for r in records])
+    for r in records:
+        local, found = _local_problem(r, r.exam), problems.get(r.case.key)
+        if local:
+            problems[r.case.key] = replace(found, known=found.known + local.known) if found else local
+    differs = {key: problem for key, problem in problems.items() if problem.differs}
+    errors = (errors | problems.keys()) - differs.keys()
+    return {key: snap for key, snap in snapshots.items() if key not in problems}, errors, differs
+
+
 def publish(record: Record, shared: Path, overwrite: bool = False,
             folder: Path | None = None, *, assistant: str = "",
             expected: sync.Snapshot | None = None) -> sync.Snapshot:
@@ -356,10 +401,11 @@ def publish(record: Record, shared: Path, overwrite: bool = False,
     stored = _load(path)
     if stored is None or stored.created != record.created or stored.case != record.case:
         raise sync.Conflict("本機紀錄已更新，請重新整理並核對。")
+    if problem := _local_problem(stored, stored.exam):
+        exam_day.refuse(problem)
     result = record.result()
-    store.check_day(shared, record.case)  # first: a link of another day is this and nothing else
+    exam_day.require(shared, record.case)  # also under the order that a link names
     case = store.resolve(shared, record.case)
-    store.check_day(shared, case)
     own = sync.read(shared, case)
     # Linked, but the order has no result yet: what waits under the PACS accession is what was shown.
     left = store.waiting(shared, record.case, case) if case != record.case and own.result is None else None

@@ -15,6 +15,7 @@ import json
 import re
 from dataclasses import asdict, dataclass, replace
 
+from . import exam_day
 from . import prior_sync as sync
 
 
@@ -34,7 +35,8 @@ class Lookup:
     asked_key: str = ""         # the key looked up, when a link named case_key instead
     unread: bool = False        # the shared folder gave no answer: nothing is known to have changed
     source_key: str = ""        # whose prior result `prior_revision` counts, e.g. the PACS accession's
-    day_clash: bool = False     # the order is known with another exam day: nothing of it may be used
+    verified: bool = True       # False: no usable answer, not even "no draft". Always so when unread
+    exam_conflict: bool = False  # the order has two exam days: a data anomaly, nothing of it may be used
 
     @property
     def token(self) -> tuple[str, int, str, int, str]:
@@ -174,7 +176,7 @@ def lookup(pid, accession, exam, image="", *, screen=False):
         case = asked = sync.Case.identify(pid, accession, exam)
         alias = sync.Case.identify(pid, image, exam) if image and image != accession else None
     except ValueError:
-        return Lookup("檢查資料不完整或 RIS 檢單號不一致，請重新同步 RIS 並人工核對舊片")
+        return Lookup("檢查資料不完整或 RIS 檢單號不一致，請重新同步 RIS 並人工核對舊片", verified=False)
     found = _lookup(store, case, alias, screen)
     return found if found.case_key in ("", asked.key) else replace(found, asked_key=asked.key)
 
@@ -183,11 +185,11 @@ def _lookup(store, case, alias, screen):
     try:
         folder = sync.configured_folder()
         if not folder:
-            return Lookup("未設定舊片同步資料夾，請人工核對", case_key=case.key)
+            return Lookup("未設定舊片同步資料夾，請人工核對", case_key=case.key, verified=False)
         known = store.listing(folder)
-        store.check_day(folder, case, alias, known=known)
+        exam_day.require(folder, case, alias, known=known)
         if screen and case.key in known.links:
-            return Lookup(store.LINK_CLASH, case_key=case.key)
+            return Lookup(store.LINK_CLASH, case_key=case.key, verified=False)
         case = store.resolve(folder, case, known)
         published = store.read_draft(folder, case, known=known)
         # What nobody has taken over from the PACS accession yet, also after the two were linked.
@@ -198,7 +200,8 @@ def _lookup(store, case, alias, screen):
         else:
             snapshot, notes = sync.read(folder, case), ()
             if apart and snapshot.result and snapshot.result != apart:
-                return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key)
+                return Lookup("RIS 與 PACS 單號各有一份不同的舊片資料，請人工核對舊片", case_key=case.key,
+                              verified=False)
             if not snapshot.result and other is not None:
                 snapshot = other
         images = store.side_evidence(folder, case, snapshot.revision, published.draft.revision if published else 0,
@@ -206,11 +209,13 @@ def _lookup(store, case, alias, screen):
         if snapshot is other:  # bound to the version that is shown, under the name it has
             images = replace(images, bound=store.side_evidence(folder, alias, other.revision, 0, known).bound)
     except OSError:
-        return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key, unread=True)
-    except store.DayClash as exc:
-        return Lookup(str(exc), case_key=case.key, day_clash=True)
+        return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key, unread=True, verified=False)
+    except exam_day.ExamChanged as exc:
+        return Lookup(str(exc), case_key=case.key, verified=False, exam_conflict=True)
+    except exam_day.Damaged:
+        return Lookup("NAS 紀錄損壞，無法核對檢查日期，未帶入備稿，請人工核對舊片", case_key=case.key, verified=False)
     except ValueError:
-        return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key)
+        return Lookup("無法核對助理資料，請人工核對舊片", case_key=case.key, verified=False)
     result = snapshot.result
     if not result:
         return Lookup("尚無助理備稿，請人工核對舊片", case_key=case.key)

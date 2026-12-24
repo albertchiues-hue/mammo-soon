@@ -19,6 +19,7 @@ from typing import Protocol
 
 from app.report_generator import staged_report
 
+from . import exam_day
 from . import handoff_store as store
 from . import prior_sync as sync
 from .handoff_status import STAGING_LIMIT, open_operations, running
@@ -81,7 +82,7 @@ def publish(folder: Path, prepared: Prepared, *, prior_base: sync.Snapshot, draf
     """
     alias = prepared.target.alias
     known = store.listing(folder)
-    store.check_day(folder, prepared.case, alias, known=known)
+    exam_day.require(folder, prepared.case, alias, known=known)
     store.refuse_alias(prepared.case, known)
     if alias_base is not None and not alias_base.revision:
         alias_base = None
@@ -183,14 +184,16 @@ class RisPort(Protocol):
 
 
 def _write_check(folder: Path, published: store.Published, *, retry: bool = False,
-                 own_op: str = "") -> tuple[str, int]:
-    """(why this draft revision may not be written now or "", newest receipt revision)."""
+                 own_op: str = "", alias: sync.Case | None = None) -> tuple[str, int]:
+    """(why this draft revision may not be written now or "", newest receipt revision).
+
+    `alias` is the order's PACS accession when RIS gave it: its exam day has to be the same one."""
     case, revision = published.case, published.draft.revision
     known = store.listing(folder)
     base = known.revision("ris", case.key)
     try:
-        store.check_day(folder, case, known=known)
-    except store.DayClash as exc:
+        exam_day.require(folder, case, alias, known=known)
+    except exam_day.ExamChanged as exc:
         return str(exc), base
     if known.revision("draft", case.key) != revision:
         return "備稿版本已更動，不自動寫入 RIS，請重新核對。", base
@@ -215,9 +218,10 @@ def _write_check(folder: Path, published: store.Published, *, retry: bool = Fals
     return "", base
 
 
-def blocked(folder: Path, published: store.Published, *, retry: bool = False) -> str:
+def blocked(folder: Path, published: store.Published, *, retry: bool = False,
+            alias: sync.Case | None = None) -> str:
     """Why this draft revision may not be written to RIS now, or ""."""
-    return _write_check(folder, published, retry=retry)[0]
+    return _write_check(folder, published, retry=retry, alias=alias)[0]
 
 
 def _shared_side(folder: Path, published: store.Published, target: Target) -> store.Evidence:
@@ -235,7 +239,7 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     if target.case != published.case:
         return Outcome("refused", "RIS 目前檢單與備稿不符，已停止。")
     try:
-        reason, base = _write_check(folder, published, retry=retry)
+        reason, base = _write_check(folder, published, retry=retry, alias=target.alias)
     except (OSError, ValueError):
         return Outcome("refused", "無法核對共用紀錄，未寫入 RIS。")
     if reason:
@@ -278,17 +282,21 @@ def verify_and_stage(folder: Path, published: store.Published, target: Target, p
     op = store.new_op()
     try:  # intent first: a crash or timeout can never look unwritten
         intent = store.add_receipt(folder, published.case, published.draft.revision, "staging", op, base=base)
+    except exam_day.ExamChanged as exc:
+        return Outcome("refused", f"{exc}未寫入 RIS。")
     except (sync.Conflict, OSError, ValueError):
         return Outcome("refused", "無法記錄暫存意圖，未寫入 RIS。")
     try:
         # Without its fingerprint nobody can tell later whether somebody edited the text in RIS.
         store.record_text(folder, intent, report)
         # Last look: the physician or another draft may have come in meanwhile.
-        reason = _write_check(folder, published, retry=retry, own_op=op)[0]
+        reason = _write_check(folder, published, retry=retry, own_op=op, alias=reading.target.alias)[0]
         if not reason and _shared_side(folder, published, target) != proof:
             reason = "共用資料夾的影像側別剛有更新，請重新核對。"
         if not reason and _unseen_result(folder, published, reading.target) is not None:
             reason = "PACS 單號另有一份不同的舊片資料，請重新核對。"
+    except exam_day.ExamChanged as exc:
+        reason = str(exc)
     except (OSError, ValueError):
         reason = "無法核對或寫入共用紀錄。"
     if reason:
@@ -328,7 +336,7 @@ def confirm(folder: Path, published: store.Published, state: str, op: str | None
     return Outcome(state, messages[state] + (f"（{store.reason_text(reason)}）" if reason else ""), receipt)
 
 
-def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
+def mark_manual_saved(folder: Path, published: store.Published, alias: sync.Case | None = None) -> Outcome:
     """The assistant temp-saved in RIS by hand, or found it saved when checking the order.
 
     This is also how an unclear result or a newer draft after an earlier temp-save is settled. Once
@@ -339,6 +347,7 @@ def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
     case, revision = published.case, published.draft.revision
     try:
         known = store.listing(folder)
+        exam_day.require(folder, case, alias, known=known)
         base = known.revision("ris", case.key)
         if known.revision("draft", case.key) != revision:
             return Outcome("refused", "備稿版本已更動，請重新核對。")
@@ -347,6 +356,8 @@ def mark_manual_saved(folder: Path, published: store.Published) -> Outcome:
         if known.revision("read", case.key) and not pending:
             return Outcome("refused", "醫師已開始判讀，請人工核對。")
         busy = running(folder, receipts)
+    except exam_day.ExamChanged as exc:
+        return Outcome("refused", f"{exc}未標記。")
     except (OSError, ValueError):
         return Outcome("refused", "無法核對共用紀錄，未標記。")
     if busy:

@@ -16,6 +16,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from . import exam_day
 from . import prior_theme as theme
 from . import prior_batch as batch
 from . import prior_images
@@ -27,6 +28,33 @@ from .preview_window import PreviewWindow
 
 FONT = theme.FONT
 NO_FOLDER = "請先按上方「選擇資料夾…」設定 NAS 共用資料夾。"
+
+
+# Rows a person has to look into first. They are never chosen by themselves and cannot be published.
+DAY_MOVED, NAS_ERROR = "日期衝突", "NAS 異常"
+
+
+def describe_problem(record: review.Record, problem: exam_day.Problem) -> str:
+    """What is stored about an order that has turned up with two exam days, and that a person is needed."""
+    lines = ["資料異常：同一檢單出現不同的檢查日期。", "",
+             f"本機匯入的檢查日期：{record.exam}", "其他紀錄：" + problem.sources(), "",
+             "同一位病人的同一張檢單不會有不同檢查日期，至少一處資料有誤。這張檢單不能發布，程式也不會更改任何日期。",
+             "請人工檢查 RIS 與匯入名單的病歷號、檢單號及檢查日期，並通知負責醫師。原紀錄保持不變。", ""]
+    snap = problem.snapshot
+    if snap is None or snap.result is None:
+        return "\n".join(lines + [
+            "共用資料夾有這張檢單的紀錄，沒有可讀取的舊片完成紀錄。" if problem.recorded else
+            "只有日期登記或名單，未找到已發布的舊片完成紀錄、備稿或判讀進度。"])
+    done, result = snap.completion, snap.result
+    lines.append(f"原紀錄（唯讀，檢查日期 {snap.case.exam}，NAS 第 {snap.revision} 版）："
+                 + (f"{done.assistant}　{done.at.replace('T', ' ')} 完成" if done else "未署名"))
+    lines.append("　" + sync.STATES[result.state])
+    lines += [f"　{p.taken}　{p.label}" for p in result.priors]
+    for title, values, labels in (("腫塊", result.masses, sync.SITES), ("手術史", result.operated_sides, sync.SIDES),
+                                  ("全乳切除", result.mastectomy, sync.SIDES)):
+        if values:
+            lines.append(f"　{title}：" + "、".join(labels[v] for v in values))
+    return "\n".join(lines)
 
 
 class Busy:
@@ -99,6 +127,9 @@ class ReviewWindow:
 
     COLS = ("檢查日", "病歷號", "檢查單號", "狀態", "打字員", "完成時間")
     PCOLS = ("舊片日期", "檢查結果")
+    # Set by the window around this one: a shared folder is wanted but could not be
+    # opened. Without a folder the assistant switched sharing off on purpose.
+    folder_failed = False
 
     def __init__(self, master: tk.Misc, shared_folder, busy: Busy | None = None):
         self.win = ttk.Frame(master, style="Page.TFrame")
@@ -156,7 +187,7 @@ class ReviewWindow:
         self.who.bind("<<ComboboxSelected>>", self.remember)
         ttk.Label(top, text="目前打字員").pack(side="right")
         self.filter = ttk.Combobox(top, textvariable=self.view, width=10, state="readonly",
-                                    values=("全部", "待處理", "已完成", *sync.ASSISTANTS))
+                                    values=("全部", "待處理", "已完成", DAY_MOVED, *sync.ASSISTANTS))
         self.filter.pack(side="left")
         self.filter.bind("<<ComboboxSelected>>", self.filter_changed)
         self.last_filter = self.view.get()
@@ -364,8 +395,13 @@ class ReviewWindow:
             counts = review.save_batch(rows, people, run.outcomes, batch.why, shared=self.folder, clock=clock)
             # The day's index is still published right after the batch query;
             # a failure is reported to the assistant instead of ignored.
-            list_warning = handoff_store.publish_day_list(
-                self.folder, rows, date.today().isoformat())
+            conflicts = review.day_conflicts(rows)
+            trusted = [r for r in rows if sync.Case.identify(r.pid, r.acc, r.exam).key not in conflicts]
+            if not self.folder and self.folder_failed:
+                list_warning = handoff_store.LIST_NOT_CONNECTED
+            else:
+                list_warning = handoff_store.publish_day_list(self.folder, trusted, date.today().isoformat())
+            list_warning = "\n".join(filter(None, [list_warning, handoff_store.exam_warning(rows, conflicts)]))
             index = {pid: i for i, (pid, _) in enumerate(people)}
             results = [run.outcomes[index[r.pid]].sides(r) for r in rows
                        if run.outcomes[index[r.pid]].state]
@@ -399,7 +435,8 @@ class ReviewWindow:
         if counts["errors"]:
             problems.append(f"{counts['errors']} 筆無法儲存，請核對。")
         if counts.get("clashes"):
-            problems.append(f"{counts['clashes']} 筆未儲存。{handoff_store.DAY_CLASH}")
+            # Which ones, and what to do about it, is in list_warning
+            problems.append(f"{counts['clashes']} 筆檢查日期不一致，本機原紀錄保持不變，本次查詢結果未採用。")
         if run.stop:
             problems.append(f"批次提前停止：{run.stop}")
         self.import_btn.configure(state="normal")
@@ -438,34 +475,38 @@ class ReviewWindow:
         self.image_conflicts = review.image_conflicts(self.records)
         self.counts.set("")
         self.folder = self.shared_folder()
-        self.snapshots, self.errors = {}, set()
+        self.snapshots, self.errors, self.moved = {}, set(), {}
         self.cases.delete(*self.cases.get_children())
         self.show(None)
         if not self.folder:
             self.status.set(NO_FOLDER)
             return
-        folder = self.folder
-        records = list(self.records)
+        folder, records = self.folder, list(self.records)
         self.status.set("正在核對 NAS 完成紀錄…")
 
         def loaded(data):
-            self.snapshots, self.errors = data
+            self.snapshots, self.errors, self.moved = data
             self.redraw()
             self.cases.focus_set()
-            self.status.set("請核對資料，按 Enter 儲存並前往下一筆。" if not self.errors else
-                            "部分 NAS 紀錄無法核對，橘色異常列無法發布，請確認後重新整理。")
+            said = []
+            if self.moved:
+                said.append(f"{len(self.moved)} 筆檢單的檢查日期不一致（資料異常），需要人工檢查：請點選標示「{DAY_MOVED}」的列查看。")
+            if self.errors:
+                said.append("部分 NAS 紀錄無法核對，橘色異常列無法發布，請確認後重新整理。")
+            self.status.set("".join(said) or "請核對資料，按 Enter 儲存並前往下一筆。")
 
-        self.busy.run(lambda: review.scan(folder, records), loaded, self.status.set,
-                      failure="無法連線 NAS，請重新整理。")
+        self.busy.run(lambda: review.check(folder, records), loaded, self.status.set, failure="無法連線 NAS，請重新整理。")
 
     def row(self, i):
         r = self.records[i]
         snap = self.snapshots.get(r.case.key)
         done = snap and snap.completion
-        if done:
-            label, tag = "已完成", "done"
+        if r.case.key in self.moved:
+            label, tag = DAY_MOVED, "warn"
         elif r.case.key in self.errors:
-            label, tag = "NAS 異常", "warn"
+            label, tag = NAS_ERROR, "warn"
+        elif done:
+            label, tag = "已完成", "done"
         elif r.state == "failed":
             label, tag = "查詢失敗", "warn"
         else:
@@ -493,18 +534,19 @@ class ReviewWindow:
     def redraw(self, keep=False, after=None):
         rows = [(str(i), *self.row(i)) for i in range(len(self.records))]
         done = sum(tag == "done" for _, _, tag in rows)
-        self.counts.set(f"待處理 {len(rows)-done-len(self.errors)}　已完成 {done}　異常 {len(self.errors)}")
+        self.counts.set(f"待處理 {len(rows)-done-len(self.errors)-len(self.moved)}　已完成 {done}　異常 {len(self.errors)}"
+                        + (f"　{DAY_MOVED} {len(self.moved)}" if self.moved else ""))
         if self.sort_col is not None:
             rows.sort(key=lambda x: x[1][self.sort_col], reverse=self.descending)
         self.cases.delete(*self.cases.get_children())
         visible, pending = [], []
         view = self.view.get()
         for iid, values, tag in rows:
-            if view not in ("全部", values[4], "已完成" if tag == "done" else "待處理"):
+            if view not in ("全部", values[3], values[4], "已完成" if tag == "done" else "待處理"):
                 continue
             self.cases.insert("", "end", iid=iid, tags=(tag,), values=values)
             visible.append(iid)
-            if tag != "done" and values[3] != "NAS 異常":
+            if tag != "done" and values[3] not in (NAS_ERROR, DAY_MOVED):
                 pending.append(iid)
         if keep:
             target = self.index
@@ -551,9 +593,13 @@ class ReviewWindow:
         self.warning.set("")
         self.publish_btn.configure(state="disabled")
         self.header.set("請從左側選一筆。")
+        moved = None
         if iid is not None:
             original = self.records[int(iid)]
-            if original.case.key in self.errors:
+            moved = self.moved.get(original.case.key)
+            if moved:
+                self.header.set(f"{original.pid}　{original.acc}　資料異常：檢查日期不一致，請人工檢查")
+            elif original.case.key in self.errors:
                 self.header.set("NAS 資料異常，請核對日期與檔案。")
             else:
                 snap = self.snapshots.get(original.case.key)
@@ -587,6 +633,8 @@ class ReviewWindow:
             var.set(bool(self.current and site in self.current.masses))
         self.draw_sites()
         self.render_priors()
+        if moved:
+            self.set_text(describe_problem(original, moved), DAY_MOVED)
 
     def history_changed(self, key):
         if not self.current:
