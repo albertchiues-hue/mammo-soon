@@ -218,6 +218,7 @@ class WorkstationApp:
             on_open_settings=lambda: self.events.put("settings"),
             on_config_changed=self._on_config_saved,
             serial_sender=self.com_link,
+            notify=lambda text, warning: self._show_notification(text, warning, "傳送病灶"),
         )
         self._calibrate_dlg = None
         self._key_listener = None
@@ -375,11 +376,11 @@ class WorkstationApp:
         dlg.raise_()
         dlg.activateWindow()
 
-    def _show_notification(self, text: str, warning: bool) -> None:
+    def _show_notification(self, text: str, warning: bool, title: str = "PACS 自動換病例號") -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
 
         icon = QSystemTrayIcon.MessageIcon.Warning if warning else QSystemTrayIcon.MessageIcon.Information
-        self._tray.showMessage("PACS 自動換病例號", text, icon, 4000)
+        self._tray.showMessage(title, text, icon, 4000)
 
     def _save_config_keys(self, changes: dict[str, Any]) -> bool:
         self.config = {**self.config, **changes}

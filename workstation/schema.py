@@ -212,7 +212,7 @@ def encode_payload(
     study_date: str | None = None,
     pid_candidates: list[str] | None = None,
 ) -> str:
-    """Serialize findings and study metadata into the cross-PC clipboard protocol."""
+    """Serialize findings and study metadata into the cross-PC clipboard protocol, under a new id."""
     cleaned = [normalize_finding(f) for f in findings]
     payload: dict[str, Any] = {
         "version": 1,
@@ -224,6 +224,19 @@ def encode_payload(
     if pid_candidates:
         payload["pidCandidates"] = [str(p).strip() for p in pid_candidates if str(p).strip()]
     return PAYLOAD_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def payload_content(text: str) -> str:
+    """All of a payload but its id. The same findings sent again have to keep the id they were sent under
+    before: the right PC adds each id only once."""
+    data = json.loads(text[len(PAYLOAD_PREFIX):])
+    data.pop("id", None)
+    return json.dumps(data, ensure_ascii=False, sort_keys=True)
+
+
+def payload_key(meta: dict[str, Any], text: str) -> str:
+    """What the right PC tells one payload from another by."""
+    return f"id:{meta['id']}" if meta.get("id") else text.strip()
 
 
 def decode_payload_meta(text: str) -> dict[str, Any] | None:

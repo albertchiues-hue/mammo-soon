@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
 from workstation import __version__
 from workstation.clipboard_win import set_clipboard_text
 from workstation.config import save_config
-from workstation.serial_link import SerialSender
+from workstation.serial_link import SerialSender, SerialSendResult
 from workstation.ocr_engine import (
     CaptureResult,
     MeasurementCandidate,
@@ -45,8 +46,10 @@ from workstation.schema import (
     MASS_SHAPE_OPTIONS,
     QUADRANT_OPTIONS,
     SIDE_OPTIONS_4,
+    decode_payload_meta,
     encode_payload,
     normalize_finding,
+    payload_content,
     summarize_finding,
     validate_finding,
 )
@@ -80,6 +83,10 @@ _SIDE_LABELS = {"Rt": "Rt. 右乳", "Lt": "Lt. 左乳"}
 
 # Time for the window manager to remove a visible popup before the screen is grabbed again
 _REGRAB_DELAY_MS = 150
+# Usually the right PC has answered by then. Otherwise the window goes on and hears of it later
+_QUICK_ANSWER_S = 0.25
+# The right PC may have added such findings already, or still do so
+_MAY_BE_ADDED = frozenset({"mismatch", "pending", "unconfirmed"})
 
 
 def _pid_core(pid: str) -> str:
@@ -89,11 +96,35 @@ def _pid_core(pid: str) -> str:
     return core.lstrip("0") if core.isdigit() else core
 
 
+@dataclass(eq=False)
+class _Batch:
+    """Findings that have been sent, until it is certain that the right PC has added them. Unchanged they
+    are sent again under the same id, which the right PC adds only once."""
+
+    payload: str
+    findings: list[dict[str, Any]]
+    current: bool  # the last one is still in the fields, not staged
+    capture: int  # the capture that was on the screen
+    port_setting: str = "auto"
+    fallback: bool = False  # to the clipboard
+    state: str = "new"  # "new": the right PC does not have it; "refused": nor will it; or _MAY_BE_ADDED
+    on_clipboard: bool = False
+    instead_of: _Batch | None = None  # other findings of which the outcome is open
+
+    @property
+    def payload_id(self) -> str:
+        return str((decode_payload_meta(self.payload) or {}).get("id") or "")
+
+
 class PopupWindow(QWidget):
     """Floating Rad Soon radiology lesion selector popup triggered near the cursor."""
 
     _ocr_done = Signal(int, object)
     _snip_done = Signal(int, object)
+    # From other threads: the number of the attempt (and the result), the payload id and its state
+    _arrived = Signal(int)
+    _answered = Signal(int, object)
+    _followed = Signal(str, object)
 
     def __init__(
         self,
@@ -101,12 +132,16 @@ class PopupWindow(QWidget):
         on_open_settings: Callable[[], None],
         on_config_changed: Callable[[dict[str, Any]], None] | None = None,
         serial_sender: SerialSender | None = None,
+        notify: Callable[[str, bool], None] = lambda _text, _warning: None,
     ) -> None:
+        """`notify(text, is_warning)` tells what became of findings while the window is closed. Without
+        patient data."""
         super().__init__(None)
         self._get_config = config_getter
         self._on_open_settings = on_open_settings
         self._on_config_changed = on_config_changed
         self._serial_sender = serial_sender or SerialSender()
+        self._notify = notify
 
         self._active_type: str = "mass"
         self._detected_side: str | None = None
@@ -127,6 +162,10 @@ class PopupWindow(QWidget):
         self._queue_case: tuple[str, str] | None = None
         self._queue_seq = 0
         self._case_error = False
+        self._batch: _Batch | None = None
+        self._sending = False  # self._batch, right now
+        self._attempt = 0
+        self._stop_following: Callable[[], None] = lambda: None
         self._opening = False   # between the hotkey and the window being shown
         self._snipping = False  # hidden while a ruler is marked; it comes back by itself
         self._last_cursor_phys: tuple[int, int] = (200, 200)
@@ -153,6 +192,9 @@ class PopupWindow(QWidget):
         self._build_ui()
         self._ocr_done.connect(self._apply_capture_result)
         self._snip_done.connect(self._on_snip_done)
+        self._arrived.connect(self._on_arrived)
+        self._answered.connect(self._on_answered)
+        self._followed.connect(self._on_followed)
 
         self._apply_theme_and_scale(self._theme, 1.0)
         self.switch_tab("mass", relayout=False)
@@ -490,7 +532,7 @@ class PopupWindow(QWidget):
         self._reset_btn.setProperty("variant", "ghost")
         self._reset_btn.setProperty("size", "sm")
         self._reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._reset_btn.clicked.connect(lambda: self._reset_current_fields(keep_side=True))
+        self._reset_btn.clicked.connect(self._reset_clicked)
         foot_lay.addWidget(self._reset_btn)
 
         self._add_q_btn = QPushButton("加入暫存", self._footer)
@@ -1070,6 +1112,11 @@ class PopupWindow(QWidget):
         if relayout and self.isVisible():
             self._fit_and_position(preserve_pos=True)
 
+    def _reset_clicked(self) -> None:
+        if not self._queue:
+            self._forget_batch()
+        self._reset_current_fields(keep_side=True)
+
     # --- Whose are the staged findings? ---
     def _bind_staged_case(self) -> None:
         """The staged findings belong to the patient in the fields, as shown in this capture."""
@@ -1198,7 +1245,11 @@ class PopupWindow(QWidget):
             self._fit_and_position(preserve_pos=True)
 
     def _send_to_clipboard(self) -> None:
+        if self._sending:
+            self._set_footer_status("上一次傳送尚未結束，請稍候", "warning")
+            return
         findings_to_send = list(self._queue)
+        has_current = False
         if self._has_any_current_input() or not findings_to_send:
             cur = self._collect_current_finding()
             missing = validate_finding(cur)
@@ -1207,6 +1258,7 @@ class PopupWindow(QWidget):
                 self._set_footer_status("傳送未完成", "danger")
                 return
             findings_to_send.append(cur)
+            has_current = True
         # The right PC compares only the chart number sent along, which is the current one
         if not self._staged_case_confirmed():
             return
@@ -1235,49 +1287,248 @@ class PopupWindow(QWidget):
 
         cfg = self._get_config()
         transport = str(cfg.get("transport") or "serial_then_clipboard")
-        serial_port = str(cfg.get("serial_port") or "auto")
-
-        sent_via_serial = False
-        serial_port_used = ""
-        serial_fallback = False
-
-        if transport in ("serial_then_clipboard", "serial"):
-            sres = self._serial_sender.send_payload(payload, port_setting=serial_port)
-            if sres.ok:
-                sent_via_serial = True
-                serial_port_used = sres.port
-            elif sres.status == "mismatch":
-                self._set_error(sres.message or f"右機 RIS 病歷號不符（RIS: {sres.ris_pid}）")
-                self._set_footer_status("右機病歷號不符，已攔截", "danger")
-                return
-            elif transport == "serial" or not sres.fallback_needed:
-                self._set_error(f"序列線傳送失敗：{sres.message or sres.error or '未偵測到右機'}")
-                self._set_footer_status("序列線未連線", "danger")
-                return
-            else:
-                serial_fallback = True
-
-        if not sent_via_serial:
-            try:
-                set_clipboard_text(payload)
-            except Exception as exc:
-                self._set_error(f"寫入剪貼簿失敗: {exc}")
-                self._set_footer_status("寫入剪貼簿失敗", "danger")
-                return
-
-        count = len(findings_to_send)
-        self._queue.clear()
-        self._render_queue(relayout=False)
-        self._reset_current_fields(keep_side=False, relayout=False)
-        if sent_via_serial:
-            self._set_footer_status(f"已透過序列線 ({serial_port_used}) 傳送 {count} 筆病灶至右機", "success")
-        elif serial_fallback:
-            self._set_footer_status(f"已複製 {count} 筆病灶至剪貼簿（未偵測到序列線）", "success")
+        before = self._batch
+        if before is not None and payload_content(before.payload) == payload_content(payload):
+            batch, before = before, None  # the same once more
+            batch.findings, batch.current, batch.capture = findings_to_send, has_current, self._capture_seq
         else:
-            self._set_footer_status(f"已複製 {count} 筆病灶，右側程式將自動接收", "success")
+            batch = _Batch(payload, findings_to_send, has_current, self._capture_seq)
+            if before is not None and before.state not in _MAY_BE_ADDED:
+                before = None
+        batch.port_setting = str(cfg.get("serial_port") or "auto")
+        batch.fallback = transport == "serial_then_clipboard"
+        if transport in ("serial_then_clipboard", "serial"):
+            self._send_by_com(batch, before)
+        elif before is None or self._second_batch_confirmed():
+            self._send_by_clipboard(batch, f"已複製 {len(batch.findings)} 筆病灶，右側程式將自動接收")
+
+    def _send_by_com(self, batch: _Batch, instead_of: _Batch | None) -> None:
+        """The answer may take as long as RIS does, so another thread waits for it."""
+        self._stop_following()
+        batch.instead_of = instead_of
+        self._batch, self._sending = batch, True
+        self._attempt += 1
+        attempt, answer, done = self._attempt, [], threading.Event()
+
+        def work() -> None:
+            try:
+                result = self._serial_sender.send_payload(
+                    batch.payload,
+                    port_setting=batch.port_setting,
+                    previous=instead_of.payload_id if instead_of is not None else "",
+                    on_received=lambda: self._emit(self._arrived, attempt),
+                )
+            except Exception as exc:  # nobody knows how far it got
+                result = SerialSendResult(False, "unconfirmed", message=f"傳送錯誤（{type(exc).__name__}）")
+            answer.append(result)
+            done.set()
+            self._emit(self._answered, attempt, result)
+
+        threading.Thread(target=work, daemon=True, name="MammoSendFindings").start()
+        if done.wait(_QUICK_ANSWER_S):
+            self._on_answered(attempt, answer[0])
+            return
+        self._set_footer_status("傳送中，等待右機回覆…", "accent")
+        if batch.current:
+            # The next capture empties the fields. Staged, the finding stays until it has been added
+            self._queue.append(batch.findings[-1])
+            self._bind_staged_case()
+            batch.current = False
+            self._reset_current_fields(keep_side=True, relayout=False)
+        self._render_queue(relayout=False)
+        self._lock_staged(True)
         if self.isVisible():
             self._fit_and_position(preserve_pos=True)
-        QTimer.singleShot(900, self.hide)
+
+    @staticmethod
+    def _emit(signal: Any, *args: object) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass  # the window is gone, the program is ending
+
+    def _lock_staged(self, locked: bool) -> None:
+        """What is on its way is neither sent twice nor taken away meanwhile."""
+        for widget in (self._send_btn, self._clear_q_btn, self._queue_list):
+            widget.setEnabled(not locked)
+
+    def _on_arrived(self, attempt: int) -> None:
+        if self._sending and attempt == self._attempt:
+            self._set_footer_status("右機已收到，正在核對病歷號…", "accent")
+
+    def _on_answered(self, attempt: int, result: SerialSendResult) -> None:
+        batch = self._batch
+        if not self._sending or attempt != self._attempt or batch is None:
+            return  # taken already
+        self._sending = False
+        self._lock_staged(False)
+        before, batch.instead_of = batch.instead_of, None
+        count = len(batch.findings)
+        if result.status == "applied":
+            self._added(batch, f"已透過序列線 ({result.port}) 傳送 {count} 筆病灶至右機")
+        elif result.status == "previous_applied" and before is not None:
+            self._added(before, "右機已套用上一次傳送的病灶", more=True)
+            self._say_problem(
+                batch, "上一次傳送的病灶其實已在右機套用，已從暫存移除。修改後的內容沒有傳送，以免重複。"
+                "請核對右機報告，再刪除重複的部分或傳送其餘病灶。", "修改後的內容尚未傳送",
+            )
+        elif result.status == "previous_unknown" and before is not None:
+            self._batch = before
+            # An older right PC cannot tell; it held them back the last time it said anything
+            if before.state == "mismatch" or (
+                batch.capture == self._capture_seq and self._second_batch_confirmed()
+            ):
+                self._send_by_com(batch, None)
+            else:
+                self._say_problem(batch, "上一次傳送的結果尚未確認，修改後的內容沒有傳送。請先核對右機報告。", "傳送未完成")
+                self._follow()
+        elif result.status == "mismatch":
+            self._held_back(batch, result)
+            self._follow()
+        elif result.status == "pending":
+            batch.state = "pending"
+            self._say_problem(
+                batch, "右機已收到這些病灶，但尚未回覆是否套用。請看右機畫面；再次傳送相同內容不會重複加入。",
+                "右機尚未回覆結果", "warning",
+            )
+            self._follow()
+        elif result.status == "unconfirmed":
+            self._not_confirmed(batch, result)
+            self._follow()
+        elif batch.fallback and result.fallback_needed:
+            if before is not None:
+                self._batch = before
+                if batch.capture != self._capture_seq or not self._second_batch_confirmed():
+                    self._say_problem(batch, "序列線未連線，修改後的內容沒有傳送。請先核對右機報告。", "傳送未完成")
+                    self._follow()
+                    return
+            self._send_by_clipboard(batch, f"已複製 {count} 筆病灶至剪貼簿（未偵測到序列線）")
+        else:
+            offline = result.status == "offline"
+            if offline and before is not None:
+                self._batch = before  # still open; this one never left
+            elif not offline:
+                batch.state = "refused"
+            self._say_problem(
+                batch, f"序列線傳送失敗：{result.message or result.error or '未偵測到右機'}",
+                "序列線未連線" if offline else "右機未套用",
+            )
+            self._follow()
+
+    def _send_by_clipboard(self, batch: _Batch, said: str) -> None:
+        """Nobody answers there, so this is taken for sent."""
+        self._stop_following()
+        self._batch = batch
+        try:
+            set_clipboard_text(batch.payload)
+        except Exception as exc:
+            self._say_problem(batch, f"寫入剪貼簿失敗: {exc}", "寫入剪貼簿失敗")
+            return
+        self._added(batch, said)
+
+    def _held_back(self, batch: _Batch, result: SerialSendResult) -> None:
+        batch.state = "mismatch"
+        self._say_problem(
+            batch, result.message or f"右機 RIS 病歷號不符（RIS: {result.ris_pid}）", "右機病歷號不符，已攔截"
+        )
+
+    def _not_confirmed(self, batch: _Batch, result: SerialSendResult) -> None:
+        """They may have arrived. Nothing is taken for sent: they stay staged until the right PC says so
+        or the user has looked."""
+        batch.state = "unconfirmed"
+        where = ""
+        if batch.fallback:
+            try:
+                set_clipboard_text(batch.payload)  # the same id: added once, whichever way it arrives
+                batch.on_clipboard = True
+                where = "，已另外放上剪貼簿"
+            except Exception:
+                where = "，也無法寫入剪貼簿"
+        self._say_problem(
+            batch, f"{result.message or '右機沒有回覆'}，無法確認是否收到{where}。請看右機報告："
+            "已出現這些病灶請按「清空」或「清除」，未出現請再傳送一次（內容不變就不會重複加入）。",
+            "右機未確認收到", "warning",
+        )
+
+    def _follow(self) -> None:
+        """Hear of what the physician does with them on the right PC, or of a lost answer."""
+        batch = self._batch
+        self._stop_following()
+        if batch is None or batch.state not in _MAY_BE_ADDED:
+            return
+        rid = batch.payload_id
+        self._stop_following = self._serial_sender.follow_payload(
+            rid, lambda state: self._emit(self._followed, rid, state), port_setting=batch.port_setting
+        )
+
+    def _on_followed(self, rid: str, result: SerialSendResult) -> None:
+        batch = self._batch
+        if self._sending or batch is None or batch.payload_id != rid:
+            return
+        if result.status == "applied":
+            self._added(batch, f"右機已套用先前傳送的 {len(batch.findings)} 筆病灶")
+        elif result.status == "mismatch" and batch.state != "mismatch":
+            self._held_back(batch, result)
+        elif result.status == "dropped":
+            self._forget_batch()  # sent again they are new ones, also for a clipboard that still has these
+            self._say_problem(batch, "右機已略過這些病灶，沒有套用。", "右機未套用")
+        elif result.status == "unknown" and not batch.on_clipboard:
+            batch.state = "new"
+            self._stop_following()
+            self._say_problem(batch, "右機沒有收到這些病灶，或已重新啟動。請核對右機後再傳送。", "右機未套用")
+
+    def _added(self, batch: _Batch, said: str, *, more: bool = False) -> None:
+        """The right PC has these findings, so they are not staged any more. Whatever was entered since
+        stays. `more`: there is something else to be said."""
+        self._stop_following()
+        self._batch = None
+        rest = list(batch.findings)
+        for finding in batch.findings:
+            if finding in self._queue:
+                self._queue.remove(finding)
+                rest.remove(finding)
+        if batch.capture == self._capture_seq and (
+            rest == [self._collect_current_finding()] if rest else not self._has_any_current_input()
+        ):
+            self._reset_current_fields(keep_side=False, relayout=False)
+        self._set_error("", relayout=False)
+        self._render_queue(relayout=False)
+        self._set_footer_status(said, "success")
+        if not self.isVisible():
+            self._notify(said, False)
+            return
+        self._fit_and_position(preserve_pos=True)
+        if not more and not self._queue and not self._has_any_current_input():
+            capture = self._capture_seq
+            QTimer.singleShot(900, lambda: self._hide_when_done(capture))
+
+    def _forget_batch(self) -> None:
+        """The user has given the findings up or has seen them on the right PC."""
+        if not self._sending:
+            self._stop_following()
+            self._batch = None
+
+    def _hide_when_done(self, capture: int) -> None:
+        if capture == self._capture_seq and not self._queue and not self._has_any_current_input():
+            self.hide()
+
+    def _say_problem(self, batch: _Batch, text: str, status: str, tone: str = "danger") -> None:
+        self._set_error(text if batch.capture == self._capture_seq else f"先前傳送的病灶：{text}")
+        self._set_footer_status(status, tone)
+        if not self.isVisible():
+            self._notify(f"病灶傳送：{status}。請開啟輸入視窗查看暫存病灶。", True)
+
+    def _second_batch_confirmed(self) -> bool:
+        """The right PC cannot tell changed findings from additional ones."""
+        capture = self._capture_seq
+        answer = QMessageBox.question(
+            self, "上一次傳送的結果尚未確認",
+            "右機可能已加入上一次傳送的病灶。這次的內容已修改，會另外加入，右機可能出現重複的病灶。"
+            "\n\n請先看右機報告。確定右機沒有上一次的病灶，要傳送嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes and capture == self._capture_seq
 
     def _remove_queue_item(self, idx: int) -> None:
         if 0 <= idx < len(self._queue):
@@ -1285,6 +1536,7 @@ class PopupWindow(QWidget):
             self._render_queue()
 
     def _clear_queue(self) -> None:
+        self._forget_batch()
         self._queue.clear()
         self._render_queue()
 

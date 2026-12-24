@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable
@@ -97,7 +98,11 @@ from workstation.schema import (
     SIDE_OPTIONS_4,
     decode_payload_meta,
     normalize_finding,
+    payload_key,
 )
+
+# The workstation asks about its latest payload only; the rest is for old text on a shared clipboard
+_REMEMBERED_PAYLOADS = 500
 
 _SECTION_META: dict[str, tuple[str, str]] = {
     "mass": ("1. Mass", "+ 新增 Mass"),
@@ -436,6 +441,9 @@ class RightPcMainWindow(QWidget):
         self._report_manual_override: bool = False
         self._suppress_report_dirty: bool = False
         self._pending_payload: dict[str, Any] | None = None
+        # What became of each workstation payload, by payload_key(). COM threads read it, so an entry is
+        # only ever replaced as a whole
+        self._payload_states: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._last_ris_pid: str = ""
         self._last_ris_acc: str = ""
         self._ris_remark: str = ""
@@ -1612,8 +1620,31 @@ class RightPcMainWindow(QWidget):
         return True
 
     # --- Workstation Clipboard Payload Handling ---
+    def payload_state(self, key: str) -> dict[str, str]:
+        """"applied", "mismatch" (held back, see the banner), "dropped" or "unknown", and the RIS patient
+        at that time. Called on COM threads too."""
+        return self._payload_states.get(key) or {"status": "unknown"}
+
+    def _note_payload(self, raw_text: str, meta: dict[str, Any], status: str) -> None:
+        key = payload_key(meta, raw_text)
+        self._payload_states[key] = {"status": status, "risPid": self._last_ris_pid or self._pid_field.text()}
+        self._payload_states.move_to_end(key)
+        while len(self._payload_states) > _REMEMBERED_PAYLOADS:
+            self._payload_states.popitem(last=False)
+
+    def _hold_back(self, raw_text: str, meta: dict[str, Any]) -> None:
+        """These findings wait for the physician; others that did are given up."""
+        self._drop_pending(but=payload_key(meta, raw_text))
+        self._pending_payload = {"raw": raw_text, "meta": meta}
+        self._note_payload(raw_text, meta, "mismatch")
+
+    def _drop_pending(self, but: str = "") -> None:
+        pending, self._pending_payload = self._pending_payload, None
+        if pending is not None and payload_key(pending["meta"], pending["raw"]) != but:
+            self._note_payload(pending["raw"], pending["meta"], "dropped")
+
     def _clear_pending_payload(self) -> None:
-        self._pending_payload = None
+        self._drop_pending()
         self._mismatch_banner.set_message("")
 
     def _resync_and_apply_pending(self) -> None:
@@ -1632,7 +1663,7 @@ class RightPcMainWindow(QWidget):
 
     def _hold_payload(self, raw_text: str, meta: dict[str, Any]) -> None:
         """New findings may be about the order RIS is moving to: not into the form of another one."""
-        self._pending_payload = {"raw": raw_text, "meta": meta}
+        self._hold_back(raw_text, meta)
         self._mismatch_banner.set_message(f"{self._held}左側病灶尚未套用。", tone="danger")
 
     def _force_apply_pending(self) -> None:
@@ -1678,7 +1709,7 @@ class RightPcMainWindow(QWidget):
         if not force and cands and target_pid:
             t_norm = mammo_ris_inject.normalize_pid(target_pid)
             if not any(mammo_ris_inject.normalize_pid(c) == t_norm for c in cands):
-                self._pending_payload = {"raw": raw_text, "meta": meta}
+                self._hold_back(raw_text, meta)
                 self._mismatch_banner.set_message(
                     f"病歷號不符，已攔截套用！左側 PACS：{cands[0]} ／ 目前 RIS／表單：{target_pid}。"
                     "若剛在 RIS 切換病人，請點「重新同步 RIS 並套用」。",
@@ -1707,10 +1738,12 @@ class RightPcMainWindow(QWidget):
             if ftype in FINDING_TYPES:
                 self.add_finding(ftype, normalize_finding(f), regen=False)
 
+        self._note_payload(raw_text, meta, "applied")
         self._report_manual_override = False
         self._reset_report_btn.hide()
         self._regenerate_report()
-        self._clear_pending_payload()
+        self._drop_pending(but=payload_key(meta, raw_text))
+        self._mismatch_banner.set_message("")
 
         n = len(meta["findings"])
         pid_note = f" · PID {self._pid_field.text()}" if self._pid_field.text() else ""

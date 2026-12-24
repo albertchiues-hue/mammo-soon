@@ -11,6 +11,20 @@ it is taken: since it can have been on the clipboard here and, as soon as the cl
 known, since it was stamped. That age goes on counting with the request. It is not searched for once it is
 older than REQUEST_TTL_S, asked again when the search really starts, and the patient is not clicked on once
 it is older than OPEN_TTL_S.
+
+The clocks of the two computers may differ by many minutes, so a stamp alone does not tell an old message
+from a clock that is slow. The difference is constant, a delay is not:
+
+* The right PC tells its clock with every pong. The stamp is then compared with that clock, whatever ours
+  says, and there is no limit to the difference.
+* Without COM, no message can arrive before it was sent. Every message therefore shows the largest value the
+  difference can have, and the smallest of these is kept. A later message that seems older than that was
+  held up; one that seems newer corrects the value.
+* The first message without COM has nothing to be compared with. It is refused only when even clocks that
+  differ by MAX_CLOCK_SKEW_S could not make it new. Its age then counts from when the clipboard changed.
+
+Nobody but the right PC itself can tell a clock that was set back from a delay. Such messages are refused,
+until its next pong or until receiving is switched on again.
 """
 
 from __future__ import annotations
@@ -25,17 +39,19 @@ from typing import Callable, NamedTuple
 from workstation.clipboard_win import clipboard_sequence, get_clipboard_text
 from workstation.local_search import SearchOutcome
 from workstation.search_packet import (
+    LONGEST_HIDDEN_DELAY_S,
     MAX_CLOCK_SKEW_S,
-    MAX_CLOCK_SKEW_TICKS,
     OPEN_TTL_S,
     REQUEST_TTL_S,
     SEARCH_PREFIX,
     PacketError,
     SearchRequest,
+    could_be_new,
     decode_request,
     origin_of,
     request_id_of,
     seconds,
+    to_ticks,
     utc_ticks,
 )
 
@@ -43,8 +59,15 @@ from workstation.search_packet import (
 _REMEMBERED_IDS = 20_000
 _REMEMBERED_SENDERS = 64
 _EXPIRED = "叫片已逾時，未搜尋。若 RIS 仍停在該檢單，請在右機按「重送目前檢單」。"
+_EXPIRED_BY_STAMP = _EXPIRED + "若重送後仍顯示逾時，請取消再重新勾選「接收右機 RIS 換片」。"
+_UNKNOWN_AGE = (
+    f"無法判斷叫片是否過期（與左機時間相差超過 {MAX_CLOCK_SKEW_S // 60} 分鐘），未搜尋。"
+    "若 RIS 仍停在該檢單，請在右機按「重送目前檢單」。"
+)
 _EXPIRED_UNOPENED = "叫片已逾時，未開片。若 RIS 仍停在該檢單，請在右機按「重送目前檢單」。"
 _ROUNDING_S = 0.001  # stamps are large numbers
+# Two PC clocks move apart by less than this per second. Without a pong for weeks that adds up
+_CLOCK_DRIFT = 1e-4
 
 
 class _Past(enum.Enum):
@@ -63,6 +86,13 @@ class ReceiverEvent(NamedTuple):
     request: SearchRequest | None = None
     outcome: SearchOutcome | None = None
     message: str = ""
+
+
+class _Arrival(NamedTuple):
+    """When a message arrived, by our clock. The same moment twice for a message that came by COM."""
+
+    since: float  # the earliest time it can have been here
+    seen: float  # when it was first noticed
 
 
 class _Taken(NamedTuple):
@@ -150,9 +180,10 @@ class SearchReceiver:
         self._last_bad = ""
         self._clip_seq = 0
         self._looked = clock()  # the last time the clipboard was found unchanged
-        self._noticed = (0, 0.0)  # the latest clipboard change and the earliest time it can have been made
-        self._clock_offset: float | None = None  # our clock minus the right PC's; None while not known
-        self._clock_told = False  # it told us itself; otherwise only guessed from its COM messages
+        self._noticed = (0, _Arrival(0.0, 0.0))  # the latest clipboard change
+        # Our clock minus the right PC's and when that was learned; None while not known
+        self._clock_offset: tuple[float, float] | None = None
+        self._clock_told = False  # it told us itself; otherwise only the largest value it can have
 
     # --- state ---
     @property
@@ -171,6 +202,7 @@ class SearchReceiver:
         self._skip_clipboard()
         with self._lock:
             self._enabled = True
+            self._clock_offset, self._clock_told = None, False  # the way out when a clock was changed
 
     def stop(self) -> None:
         """Take nothing more. A running search ends before opening images; nobody waits for it."""
@@ -218,30 +250,51 @@ class SearchReceiver:
     def note_clock(self, ticks: int, delay_s: float = 0.0) -> None:
         """The clock of the right PC, just asked over COM; the answer took `delay_s` at most."""
         with self._lock:
-            self._clock_offset, self._clock_told = self._clock() - delay_s - seconds(ticks), True
+            now = self._clock()
+            self._clock_offset, self._clock_told = (now - delay_s - seconds(ticks), now), True
 
-    def _sent_since(self, request: SearchRequest, noticed: float | None) -> float:
-        """Under the lock: when this message was sent at the latest, by our clock."""
+    def _offset(self) -> float | None:
+        """Under the lock: our clock minus the right PC's, as far as known."""
+        if self._clock_offset is None:
+            return None
+        offset, learned = self._clock_offset
+        return offset + _CLOCK_DRIFT * (self._clock() - learned)
+
+    def _sent_since(self, request: SearchRequest, arrival: _Arrival) -> float | None:
+        """Under the lock: when this message was sent at the latest, by our clock. None: nobody can tell,
+        because the clocks differ too much or one was changed."""
         now = self._clock()
-        since = now if noticed is None else min(now, noticed)
-        if self._clock_offset is not None:
-            by_stamp = seconds(request.ticks) + self._clock_offset
-            # More than twice the skew cannot be a delay, see decode_request: a clock was changed since the guess
-            if self._clock_told or now - by_stamp <= 2 * MAX_CLOCK_SKEW_S:
-                since = min(since, by_stamp)
-        return since
+        if now - arrival.since > REQUEST_TTL_S:
+            return arrival.since  # too old whatever the stamp says
+        if not self._clock_told:
+            behind = seconds(utc_ticks() - request.ticks) - (now - arrival.seen)
+            if not could_be_new(behind):
+                return None
+            self._learn_clock(arrival.seen - seconds(request.ticks))
+        offset = self._offset()
+        assert offset is not None
+        by_stamp = seconds(request.ticks) + offset
+        if by_stamp - now > MAX_CLOCK_SKEW_S:
+            return None
+        return min(arrival.since, by_stamp)
 
     def _too_old(self, taken: _Taken, limit_s: float) -> bool:
         return self._clock() - taken.since > limit_s + _ROUNDING_S
 
-    def _learn_clock(self, request: SearchRequest) -> None:
-        """Under the lock: a COM message that was not late. An older right PC does not tell its clock
-        otherwise. What is known is only replaced by a difference that a delay cannot explain, so that a
-        message that was held up does not make the ones after it look new."""
-        offset = self._clock() - seconds(request.ticks)
-        known = self._clock_offset
-        if known is None or offset < known or offset - known > 2 * MAX_CLOCK_SKEW_S:
-            self._clock_offset = offset
+    def _learn_clock(self, offset: float) -> None:
+        """Under the lock: a message shows that the clocks differ by `offset` at most; it may have been held
+        up. A larger one than known is only believed when no delay can explain it, so that a message that
+        was held up does not make the ones after it look new."""
+        known = self._offset()
+        if known is None or offset < known or offset - known > LONGEST_HIDDEN_DELAY_S:
+            self._clock_offset = (offset, self._clock())
+
+    def _latest_stamp(self) -> int:
+        """Under the lock: no message of the right PC can have a later stamp than this by now."""
+        offset = self._offset()
+        if offset is None:
+            return utc_ticks() + to_ticks(MAX_CLOCK_SKEW_S)
+        return to_ticks(self._clock() - offset + REQUEST_TTL_S)
 
     # --- requests ---
     def submit(self, packet: str) -> str:
@@ -290,7 +343,7 @@ class SearchReceiver:
             return
         if sequence != self._noticed[0]:
             # Changed some time since the last look, which is long ago when this thread was held up
-            self._noticed = (sequence, self._looked)
+            self._noticed = (sequence, _Arrival(self._looked, looked))
             self._looked = looked
         if self._blocked:
             return  # it waits, and grows older
@@ -302,36 +355,44 @@ class SearchReceiver:
         if text.startswith(SEARCH_PREFIX):
             self._take(text, self._noticed[1])
 
-    def _take(self, packet: str, noticed: float | None = None) -> str:
-        """`noticed`: since when it has been on the clipboard; None for a message that came by COM."""
+    def _refuse_bad(self, packet: str, message: str) -> str:
+        if not self._enabled:
+            return "disabled"
+        # Reported once, not once per route. Its id is not marked as seen: a retry may be valid
+        rid = request_id_of(packet)
+        with self._lock:
+            known = bool(rid) and rid == self._last_bad
+            self._last_bad = rid
+        if not known:
+            self._notify(ReceiverEvent("rejected", message=message))
+        return "invalid"
+
+    def _take(self, packet: str, arrival: _Arrival | None = None) -> str:
+        """`arrival`: when it was put on the clipboard; None for a message that came by COM just now."""
         try:
             request = decode_request(packet)
         except PacketError as exc:
-            if not self._enabled:
-                return "disabled"
-            # Reported once, not once per route. Its id is not marked as seen: a retry may be valid
-            rid = request_id_of(packet)
-            with self._lock:
-                known = bool(rid) and rid == self._last_bad
-                self._last_bad = rid
-            if not known:
-                self._notify(ReceiverEvent("rejected", message=str(exc)))
-            return "invalid"
+            return self._refuse_bad(packet, str(exc))
 
-        control = None
+        control, expired = None, _EXPIRED
         with self._lock:
             if request.request_id in self._seen:
                 return _ACKS[self._seen[request.request_id]]
             if self._outdated(request):
                 return "stale"
-            taken = _Taken(request, self._sent_since(request, noticed))
-            if self._too_old(taken, REQUEST_TTL_S):
+            now = self._clock()
+            arrival = arrival or _Arrival(now, now)
+            since = self._sent_since(request, arrival)
+            taken = None if since is None else _Taken(request, since)
+            if taken is None:
+                pass
+            elif self._too_old(taken, REQUEST_TTL_S):
+                if taken.since < arrival.since and not self._clock_told:
+                    expired = _EXPIRED_BY_STAMP
                 self._refuse_unseen(request.request_id)
                 self._note_number(request.request_id)
                 self._call_off()  # too late itself, but RIS has left the order that is being searched for
             else:
-                if noticed is None:
-                    self._learn_clock(request)
                 self._newest_ticks = request.ticks
                 self._note_number(request.request_id)
                 if not self._enabled:
@@ -346,8 +407,10 @@ class SearchReceiver:
                     self._waiting = taken
                     return "accepted"
                 control = self._begin(taken)
+        if taken is None:
+            return self._refuse_bad(packet, _UNKNOWN_AGE)
         if control is None:
-            self._notify(ReceiverEvent("rejected", message=_EXPIRED))
+            self._notify(ReceiverEvent("rejected", message=expired))
             return "stale"
         self._spawn(lambda: self._work(taken, control))
         return "accepted"
@@ -359,9 +422,9 @@ class SearchReceiver:
             if origin.sender != next(reversed(self._newest_numbers)):
                 return True  # the right PC has been restarted since
             return origin.number < self._newest_numbers[origin.sender]
-        # A sender not heard of yet, or none given: only the time tells. A newest time that could not
-        # even be accepted now is from before the clock was set back
-        return request.ticks < self._newest_ticks <= utc_ticks() + MAX_CLOCK_SKEW_TICKS
+        # A sender not heard of yet, or none given: only the time tells. A newest time that the right PC
+        # has not even reached now is from before its clock was set back
+        return request.ticks < self._newest_ticks <= self._latest_stamp()
 
     def _note_number(self, request_id: str) -> None:
         """Under the lock: nothing older than this request is wanted any more."""

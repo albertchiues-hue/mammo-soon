@@ -31,7 +31,7 @@ from app.report_generator import build_form_data, generate_birads_report
 from app.stats_store import StatsStore
 from bridge import mammo_ris_inject, ris_bridge_setup, ris_private_jre
 from workstation.clipboard_win import get_clipboard_text
-from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta
+from workstation.schema import PAYLOAD_PREFIX, decode_payload_meta, payload_key
 from workstation.serial_link import SerialReceiverManager
 
 APP_TITLE = "Mammo Soon Right-PC"
@@ -437,6 +437,7 @@ class RightPcController:
         self._serial_mgr = SerialReceiverManager(
             self._on_serial_payload_bg,
             port_setting=str(self.config.get("serial_port") or "auto"),
+            payload_state=self._payload_state,
         )
         if self.config.get("serial_enabled", True):
             self._serial_mgr.start()
@@ -823,8 +824,9 @@ class RightPcController:
         meta = decode_payload_meta(txt)
         if not meta or not meta.get("findings"):
             return
-        key = f"id:{meta['id']}" if meta.get("id") else txt.strip()
-        if key == self._last_payload_key:
+        key = payload_key(meta, txt)
+        # The same findings may have come over COM, also before others did
+        if key == self._last_payload_key or self.window.payload_state(key)["status"] == "applied":
             return
         self._last_payload_key = key
         self._close_screening()
@@ -832,15 +834,18 @@ class RightPcController:
         self.window.apply_workstation_payload(txt, sync_ris=True, force=False)
 
     def _on_serial_payload_bg(self, port_name: str, raw_text: str) -> dict:
+        """Waits for the real outcome, however slow RIS is: the window goes on with the findings anyway, so
+        giving up here would tell the workstation something wrong. It knows already that they arrived."""
         box: dict = {"done": threading.Event(), "result": None}
         self._ui_bridge.payloadReceived.emit(port_name, raw_text, box)
-        deadline = 3.0
-        elapsed = 0.0
         while not box["done"].wait(0.05):
-            elapsed += 0.05
-            if self._closing or elapsed >= deadline:
-                return {"status": "error", "risPid": "", "message": "右機處理逾時"}
+            if self._closing:
+                return {"status": "error", "risPid": "", "message": "右機程式正在結束"}
         return box["result"] or {"status": "error", "risPid": "", "message": "未知錯誤"}
+
+    def _payload_state(self, payload_id: str) -> dict[str, str]:
+        """On a COM reading thread: what has become of findings the workstation sent."""
+        return self.window.payload_state(f"id:{payload_id}")
 
     def _handle_serial_payload_ui(self, port_name: str, raw_text: str, box: dict) -> None:
         try:
@@ -851,8 +856,8 @@ class RightPcController:
             if not meta or not meta.get("findings"):
                 box["result"] = {"status": "error", "risPid": "", "message": "病灶格式無效"}
                 return
-            key = f"id:{meta['id']}" if meta.get("id") else raw_text.strip()
-            if key == self._last_payload_key:
+            key = payload_key(meta, raw_text)
+            if self.window.payload_state(key)["status"] == "applied":
                 cur_pid = self.window._last_ris_pid or self.window._pid_field.text()
                 box["result"] = {
                     "status": "applied",

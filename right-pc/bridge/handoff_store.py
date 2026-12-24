@@ -48,7 +48,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import exam_day
@@ -182,6 +182,17 @@ def read_clock(folder: Path | None) -> Clock | None:
     except (OSError, ValueError, OverflowError):
         return None
     return Clock(before, shared, time.monotonic())
+
+
+def shared_day(clock: Clock | None) -> str:
+    """Today by the shared folder's clock, by this PC's own one without an answer. Around midnight the PCs
+    may disagree about the day by the difference of their clocks; a day's list has to be the same for all."""
+    try:
+        if clock is not None:
+            return date.fromtimestamp(clock.shared + time.monotonic() - clock.after).isoformat()
+    except (OSError, ValueError, OverflowError):
+        pass
+    return date.today().isoformat()
 
 
 def seen_between(began: float | None, ended: float | None, first: Clock | None, last: Clock | None) -> str:

@@ -15,7 +15,7 @@ from test_search_link import FakePort
 
 from workstation import clipboard_win
 from workstation.search_packet import (
-    LATEST_OPEN_S, MAX_CLOCK_SKEW_S, MAX_CLOCK_SKEW_TICKS, OPEN_TTL_S, PacketError, SearchRequest, decode_request,
+    LATEST_OPEN_S, MAX_CLOCK_SKEW_S, OPEN_TTL_S, REQUEST_TTL_S, SearchRequest, could_be_new, decode_request,
     encode_request, request_id_of,
 )
 from workstation.serial_link import SearchSendResult, SerialReceiverManager
@@ -591,13 +591,9 @@ def test_unconfirmed_cancel_is_a_reason_to_warn_as_long_as_a_workstation_could_t
 def test_a_message_can_be_taken_no_later_than_the_right_pc_answers_for_it() -> None:
     """P05: the workstation's clock is as far behind as allowed, the message as old as allowed. Q03: taken
     at that moment it may still be opened until OPEN_TTL_S later."""
-    packet = encode_request(SearchRequest.create("0012345", "1001", "2026-12-17"), 10**18)
-    behind, oldest_s = MAX_CLOCK_SKEW_TICKS, 2 * MAX_CLOCK_SKEW_S
-    last = 10**18 + round(oldest_s * 10_000_000)
+    oldest_s = 2 * MAX_CLOCK_SKEW_S + REQUEST_TTL_S
     assert oldest_s + OPEN_TTL_S < LATEST_OPEN_S
-    decode_request(packet, last - behind)
-    with pytest.raises(PacketError):
-        decode_request(packet, last - behind + 1)
+    assert could_be_new(oldest_s - MAX_CLOCK_SKEW_S) and not could_be_new(oldest_s - MAX_CLOCK_SKEW_S + 0.01)
 
 
 def test_text_nobody_can_take_back_still_warns_when_ris_leaves_a_minute_later() -> None:

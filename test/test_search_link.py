@@ -13,7 +13,7 @@ from workstation import search_packet, search_receiver, serial_link
 from workstation.local_search import SearchOutcome
 from workstation.schema import encode_payload
 from workstation.search_packet import (
-    PacketError, SearchRequest, decode_request, encode_request, origin_of, request_id_of,
+    PacketError, SearchRequest, could_be_new, decode_request, encode_request, origin_of, request_id_of,
 )
 from workstation.search_receiver import SearchReceiver
 from workstation.serial_link import SerialReceiverManager, WorkstationComLink
@@ -47,7 +47,7 @@ def test_packet_is_the_trials_format() -> None:
     now = search_packet.utc_ticks()
     text = encode_request(request, now)
     assert text == f"MAMMO_SEARCH_V1:{'0' * 32}|{now}|0012345|123456789001|2026-12-17"
-    assert decode_request(text, now) == request and request_id_of(text) == "0" * 32
+    assert decode_request(text) == request and request_id_of(text) == "0" * 32
 
 
 def test_ticks_are_dotnet_utc_ticks(monkeypatch) -> None:
@@ -75,13 +75,10 @@ def test_malformed_packets_are_refused(change) -> None:
         decode_request(prefix + ":" + "|".join(change(body.split("|"))))
 
 
-def test_clock_difference_limit() -> None:
-    now = search_packet.utc_ticks()
-    minute = 60 * 10_000_000
-    for minutes in (-10, 10):
-        decode_request(encode_request(new_request(), now + minutes * minute), now)
-        with pytest.raises(PacketError):
-            decode_request(encode_request(new_request(), now + minutes * minute + minutes), now)
+def test_what_a_stamp_alone_can_tell() -> None:
+    """Ahead by more than the clocks may differ, or too old even if they differ by that much."""
+    assert all(could_be_new(s) for s in (-900.0, -599.0, 0.0, 599.0, 959.0))
+    assert not any(could_be_new(s) for s in (-901.0, 961.0, 3600.0))
 
 
 # ---------------------------------------------------------------- receiver

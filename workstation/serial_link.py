@@ -6,8 +6,14 @@ search requests right to left over the same cable at the same time:
   Left -> Right ping:       {"mammo_serial": 1, "type": "ping", "listening": true|false, "session": "<hex>", "n": <int>}
   Right -> Left pong:       {"mammo_serial": 1, "type": "pong", "app": "MammoSoonRight", "n": <of the ping>,
                              "clock": <UTC .NET ticks>}
-  Left -> Right payload:    {"mammo_serial": 1, "type": "payload", "id": "<id>", "payload": "MAMMO_HELPER_V1:..."}
-  Right -> Left ack:        {"mammo_serial": 1, "type": "ack", "id": "<id>", "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
+  Left -> Right payload:    {"mammo_serial": 1, "type": "payload", "id": "<id>", "n": <int>,
+                             "payload": "MAMMO_HELPER_V1:..."}
+  Right -> Left received:   {"mammo_serial": 1, "type": "payload_received", "id": "<id>", "n": <of the payload>}
+  Right -> Left ack:        {"mammo_serial": 1, "type": "ack", "id": "<id>", "n": <of the payload>,
+                             "status": "applied|mismatch|error", "risPid": "...", "message": "..."}
+  Left -> Right query:      {"mammo_serial": 1, "type": "payload_query", "id": "<id>", "n": <int>}
+  Right -> Left state:      {"mammo_serial": 1, "type": "payload_state", "id": "<id>", "n": <of the query>,
+                             "status": "applied|mismatch|dropped|processing|unknown", "risPid": "..."}
   Right -> Left search:     {"mammo_serial": 1, "type": "search", "id": "<request id>", "n": <int>,
                              "packet": "MAMMO_SEARCH_V1:..."}
   Left -> Right search_ack: {"mammo_serial": 1, "type": "search_ack", "id": "<request id>", "n": <of the search>,
@@ -21,6 +27,10 @@ search requests right to left over the same cable at the same time:
 right PC stops using COM for searches soon after the workstation stops, closes or is unplugged.
 "session" is new for every run of the workstation program, which remembers searches only that long:
 "I never received it" says nothing when it comes from another session than the search was sent to.
+A payload is answered twice: "payload_received" at once, and "ack" when RIS has been read and the findings are in
+the form or not. That may take seconds. The id stays the same however often and by whichever route the same
+findings are sent, and the right PC adds them once. What became of them after a "mismatch", or when the ack was
+lost, the workstation asks with "payload_query".
 "n" is new for every message, and an answer repeats it: a late answer to an earlier attempt must not pass for
 the one to this attempt. "clock" lets the workstation tell how old a search is, however long it took to arrive.
 Either side may be an older version: unknown fields and frame types are ignored, and missing ones accepted.
@@ -28,7 +38,8 @@ Either side may be an older version: unknown fields and frame types are ignored,
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -54,6 +65,14 @@ HEARTBEAT_S = 2.0
 LISTENING_TTL_S = 3 * HEARTBEAT_S + 0.5
 # How long an idle reader waits before looking at the port again
 _RX_POLL_S = 0.008
+# An older right PC says nothing before it is done, or gives up after 3 s, so silence means nothing before that
+ACK_TIMEOUT_S = 4.5
+# After "payload_received": RIS may be slow. The answer is asked for afterwards too, see follow_payload()
+RESULT_TIMEOUT_S = 20.0
+FOLLOW_EVERY_S = 1.5
+FOLLOW_S = 600.0
+# What an older right PC answers when its window may still apply the findings later
+_OLD_RIGHT_GAVE_UP = "右機處理逾時"
 # Searches the right PC can still call off on the port it used for them
 _REMEMBERED_SEARCHES = 32
 
@@ -356,7 +375,13 @@ class Win32SerialPort:
 @dataclass
 class SerialSendResult:
     ok: bool
-    status: str  # "applied", "mismatch", "offline", "error", "pong"
+    # "applied", "mismatch", "error", "pong"
+    # "offline"           never sent
+    # "unconfirmed"       sent, but nobody knows whether it arrived
+    # "pending"           it arrived; the outcome is not known yet
+    # "previous_applied", "previous_unknown"   not sent, see send_payload()
+    # Only from follow_payload(): "dropped", "processing", "unknown"
+    status: str
     port: str = ""
     ris_pid: str = ""
     message: str = ""
@@ -373,10 +398,11 @@ def _answers(msg: dict[str, Any], number: int) -> bool:
 
 
 class _Waiter:
-    def __init__(self, matches: Callable[[dict[str, Any]], bool]) -> None:
+    def __init__(self, matches: Callable[[dict[str, Any]], bool], once: bool) -> None:
         self.matches = matches
-        self.done = threading.Event()
-        self.reply: dict[str, Any] | None = None
+        self.once = once
+        self.full = False
+        self.replies: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()  # None: the port is lost
 
 
 class SerialChannel:
@@ -410,13 +436,23 @@ class SerialChannel:
         self, frame: dict[str, Any], matches: Callable[[dict[str, Any]], bool], timeout_s: float
     ) -> dict[str, Any] | None:
         """Send `frame` and wait for the reply that `matches`; None on timeout or a lost port."""
-        waiter = _Waiter(matches)
+        with self.replies(matches, once=True) as replies:
+            self.send(frame)
+            try:
+                return replies.get(timeout=max(0.0, timeout_s))
+            except queue.Empty:
+                return None
+
+    @contextmanager
+    def replies(
+        self, matches: Callable[[dict[str, Any]], bool], once: bool = False
+    ) -> Iterator[queue.SimpleQueue[dict[str, Any] | None]]:
+        """Collects every reply that `matches` meanwhile, and None when the port is lost."""
+        waiter = _Waiter(matches, once)
         with self._waiters_lock:
             self._waiters.append(waiter)
         try:
-            self.send(frame)
-            waiter.done.wait(timeout_s)
-            return waiter.reply
+            yield waiter.replies
         finally:
             with self._waiters_lock:
                 self._waiters.remove(waiter)
@@ -424,9 +460,9 @@ class SerialChannel:
     def offer_reply(self, msg: dict[str, Any]) -> bool:
         with self._waiters_lock:
             for waiter in self._waiters:
-                if not waiter.done.is_set() and waiter.matches(msg):
-                    waiter.reply = msg
-                    waiter.done.set()
+                if not (waiter.once and waiter.full) and waiter.matches(msg):
+                    waiter.full = True
+                    waiter.replies.put(msg)
                     return True
         return False
 
@@ -441,7 +477,7 @@ class SerialChannel:
         self._closed.set()
         with self._waiters_lock:
             for waiter in self._waiters:
-                waiter.done.set()
+                waiter.replies.put(None)
         try:
             self._ser.close()
         except Exception:
@@ -463,7 +499,8 @@ class WorkstationComLink:
 
     While listening, a keeper thread holds the port open, finds the right PC again after a
     disconnect and repeats the "listening" heartbeat; reports reuse that open port. When not
-    listening, the port is opened for each report and released right after it, as before.
+    listening, the port is opened for each report and released once its outcome is known or
+    nobody waits for it any more.
 
     start_listening(), stop_listening() and close() only signal the keeper thread, so the GUI
     thread never waits for the cable.
@@ -476,7 +513,10 @@ class WorkstationComLink:
         port_factory: Callable[..., Any] = Win32SerialPort,
         port_lister: Callable[[], list[str]] = list_serial_ports,
         ping_timeout_s: float = 0.16,
-        ack_timeout_s: float = 1.2,
+        ack_timeout_s: float = ACK_TIMEOUT_S,
+        result_timeout_s: float = RESULT_TIMEOUT_S,
+        follow_every_s: float = FOLLOW_EVERY_S,
+        follow_s: float = FOLLOW_S,
         heartbeat_s: float = HEARTBEAT_S,
         rescan_s: float = 2.0,
     ) -> None:
@@ -485,11 +525,15 @@ class WorkstationComLink:
         self._port_lister = port_lister
         self._ping_timeout_s = float(ping_timeout_s)
         self._ack_timeout_s = float(ack_timeout_s)
+        self._result_timeout_s = float(result_timeout_s)
+        self._follow_every_s = float(follow_every_s)
+        self._follow_s = float(follow_s)
         self._heartbeat_s = float(heartbeat_s)
         self._rescan_s = float(rescan_s)
 
-        # Held while opening or closing the port and for the whole of a report
+        # Held while opening or closing the port, never while waiting for what became of a report
         self._port_lock = threading.Lock()
+        self._holds = 0  # reports that still need the open port
         self._channel: SerialChannel | None = None
         self._reader: threading.Thread | None = None
         self._cached_port: str | None = None
@@ -534,14 +578,33 @@ class WorkstationComLink:
                 self._reader.join(timeout=0.3)
 
     def _release_if_idle(self) -> None:
-        if self._listener is None:
+        if self._listener is None and self._holds == 0:
             self._drop_channel()
+
+    def _let_go(self) -> None:
+        """Without the lock: the end of one of `_holds`."""
+        with self._port_lock:
+            self._holds -= 1
+            self._release_if_idle()
+
+    def _reach(self, port_setting: str) -> tuple[SerialChannel | None, str]:
+        """The port where the right PC has just answered, or why there is none."""
+        candidates = self._candidate_ports(port_setting)
+        if not candidates:
+            self._cached_port = None
+            return None, "NO_PORTS"
+        for port in candidates:
+            channel = self._find_peer(port)
+            if channel is not None:
+                return channel, ""
+        return None, "NO_PEER"
 
     def _find_peer(self, port: str) -> SerialChannel | None:
         """Open `port` and return it only if the right PC answers there."""
         try:
             channel = self._open_channel(port)
-            if self._ping(channel):
+            # Where it was the last time, one lost answer is not enough to give up
+            if self._ping(channel) or (port == self._cached_port and self._ping(channel)):
                 self._cached_port = port
                 return channel
         except Exception:
@@ -681,7 +744,7 @@ class WorkstationComLink:
                         self._channel.send({"mammo_serial": 1, "type": "ping", "listening": False})
                     except Exception:
                         pass
-                self._drop_channel()
+                self._release_if_idle()
 
     def _discover(self, listener: _Listener) -> bool:
         with self._port_lock:
@@ -702,83 +765,154 @@ class WorkstationComLink:
     def test_connection(self, port_setting: str = "auto") -> SerialSendResult:
         with self._port_lock:
             try:
-                candidates = self._candidate_ports(port_setting)
-                if not candidates:
-                    self._cached_port = None
+                channel, error = self._reach(port_setting)
+                if channel is not None:
                     return SerialSendResult(
-                        ok=False,
-                        status="offline",
-                        error="NO_PORTS",
-                        message="未偵測到任何 USB 序列埠 (COM)",
-                        fallback_needed=True,
+                        ok=True, status="pong", port=channel.port, message=f"序列線連線正常（{channel.port}）"
                     )
-                for port in candidates:
-                    if self._find_peer(port) is not None:
-                        return SerialSendResult(
-                            ok=True, status="pong", port=port, message=f"序列線連線正常（{port}）"
-                        )
                 return SerialSendResult(
                     ok=False,
                     status="offline",
-                    error="NO_PEER",
-                    message="有偵測到 COM 埠但右機未回應",
+                    error=error,
+                    message="未偵測到任何 USB 序列埠 (COM)" if error == "NO_PORTS" else "有偵測到 COM 埠但右機未回應",
                     fallback_needed=True,
                 )
             finally:
                 self._release_if_idle()
 
-    def send_payload(self, payload: str, *, port_setting: str = "auto") -> SerialSendResult:
+    def send_payload(
+        self,
+        payload: str,
+        *,
+        port_setting: str = "auto",
+        previous: str = "",
+        on_received: Callable[[], None] = lambda: None,
+    ) -> SerialSendResult:
+        """Send findings and wait for what becomes of them. Takes as long as the right PC does, so not for
+        the GUI thread; `on_received` is called when they have arrived and the outcome is still open.
+
+        The right PC is asked for a sign of life first. Only then are they sent, on that port alone, so
+        "offline" is certain: they were not sent.
+
+        `previous`: the id of other findings that these are to take the place of and that the right PC may
+        have added. If it has, or cannot tell, nothing is sent ("previous_applied", "previous_unknown")."""
         meta = decode_payload_meta(payload) or {}
         req_id = str(meta.get("id") or f"s{int(time.monotonic() * 1000)}")
-        frame = {"mammo_serial": 1, "type": "payload", "id": req_id, "payload": payload}
-
-        def is_our_ack(msg: dict[str, Any]) -> bool:
-            return msg.get("type") == "ack" and str(msg.get("id") or req_id) == req_id
-
         with self._port_lock:
-            try:
-                candidates = self._candidate_ports(port_setting)
-                if not candidates:
-                    self._cached_port = None
-                    return SerialSendResult(
-                        ok=False,
-                        status="offline",
-                        error="NO_PORTS",
-                        message="未偵測到序列線",
-                        fallback_needed=True,
-                    )
-                last_err = "NO_PEER"
-                for port in candidates:
-                    try:
-                        # The port that worked last time is used without asking again
-                        if port == self._cached_port:
-                            channel = self._open_channel(port)
-                        else:
-                            found = self._find_peer(port)
-                            if found is None:
-                                continue
-                            channel = found
-                        ack = channel.request(frame, is_our_ack, self._ack_timeout_s)
-                    except Exception as exc:
-                        ack, last_err = None, str(exc)
-                    else:
-                        if ack is None:
-                            last_err = "ACK_TIMEOUT"
-                    if ack is not None:
-                        self._cached_port = port
-                        return self._payload_result(port, ack)
-                    if port == self._cached_port:
-                        self._cached_port = None
-                    self._drop_channel()
-                return SerialSendResult(
-                    ok=False,
-                    status="offline",
-                    error=last_err,
-                    message="未偵測到右機序列線連線",
-                    fallback_needed=True,
-                )
-            finally:
+            channel, error = self._reach(port_setting)
+            if channel is None:
                 self._release_if_idle()
+                return self._offline(error)
+            self._holds += 1
+        try:
+            if previous:
+                before = self._query(channel, previous)
+                if before is None or before.status == "processing":
+                    return SerialSendResult(False, "previous_unknown", channel.port)
+                if before.ok:
+                    return SerialSendResult(False, "previous_applied", channel.port, before.ris_pid)
+            return self._deliver(channel, req_id, payload, on_received)
+        finally:
+            self._let_go()
+
+    def _deliver(
+        self, channel: SerialChannel, req_id: str, payload: str, on_received: Callable[[], None]
+    ) -> SerialSendResult:
+        number, received = next(_message_numbers), False
+        frame = {"mammo_serial": 1, "type": "payload", "id": req_id, "n": number, "payload": payload}
+
+        def about_this(msg: dict[str, Any]) -> bool:
+            return (
+                msg.get("type") in ("ack", "payload_received")
+                and str(msg.get("id") or req_id) == req_id
+                and _answers(msg, number)
+            )
+
+        with channel.replies(about_this) as replies:
+            try:
+                channel.send(frame)
+            except Exception as exc:
+                return self._offline(str(exc))  # the end of the line is missing, so nobody takes it for a message
+            deadline = time.monotonic() + self._ack_timeout_s
+            while True:
+                try:
+                    msg = replies.get(timeout=max(0.0, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
+                if msg is None:
+                    break
+                if msg.get("type") == "ack":
+                    result = self._payload_result(channel.port, msg)
+                    if result.status == "error" and not received and result.message == _OLD_RIGHT_GAVE_UP:
+                        break
+                    return result
+                if not received:
+                    received = True
+                    deadline = time.monotonic() + self._result_timeout_s
+                    on_received()
+        if received:
+            return SerialSendResult(False, "pending", channel.port, message="右機已收到，尚未回覆結果", error="NO_RESULT")
+        return SerialSendResult(False, "unconfirmed", channel.port, message="右機沒有回覆", error="ACK_TIMEOUT")
+
+    @staticmethod
+    def _offline(error: str) -> SerialSendResult:
+        return SerialSendResult(
+            ok=False,
+            status="offline",
+            error=error,
+            message="未偵測到序列線" if error == "NO_PORTS" else "未偵測到右機序列線連線",
+            fallback_needed=True,
+        )
+
+    def follow_payload(
+        self, payload_id: str, on_state: Callable[[SerialSendResult], None], *, port_setting: str = "auto"
+    ) -> Callable[[], None]:
+        """Ask every now and then what became of findings sent earlier, until the right PC has added or
+        dropped them, for FOLLOW_S at most. `on_state` is called on another thread with every answer; an
+        older right PC gives none. Returns what stops it."""
+        stop = threading.Event()
+        threading.Thread(
+            target=self._follow, args=(payload_id, on_state, port_setting, stop), daemon=True, name="MammoComFollow"
+        ).start()
+        return stop.set
+
+    def _follow(
+        self, payload_id: str, on_state: Callable[[SerialSendResult], None], port_setting: str, stop: threading.Event
+    ) -> None:
+        with self._port_lock:
+            self._holds += 1
+        try:
+            until, wait = time.monotonic() + self._follow_s, self._follow_every_s
+            while not stop.wait(wait) and not self._closed and time.monotonic() < until:
+                try:
+                    with self._port_lock:
+                        channel, _ = self._reach(port_setting)
+                    state = None if channel is None else self._query(channel, payload_id)
+                except Exception:
+                    state = None
+                if stop.is_set():
+                    return
+                if state is None:
+                    wait = min(wait * 2, self._follow_every_s * 8)  # opening an unused port can be slow
+                    continue
+                wait = self._follow_every_s
+                on_state(state)
+                if state.status in ("applied", "dropped"):
+                    return
+        finally:
+            self._let_go()
+
+    def _query(self, channel: SerialChannel, payload_id: str) -> SerialSendResult | None:
+        number = next(_message_numbers)
+        try:
+            reply = channel.request(
+                {"mammo_serial": 1, "type": "payload_query", "id": payload_id, "n": number},
+                lambda m: m.get("type") == "payload_state" and m.get("id") == payload_id and _answers(m, number),
+                2 * self._ping_timeout_s,
+            )
+        except Exception:
+            return None
+        return None if reply is None else self._payload_result(channel.port, reply)
 
     @staticmethod
     def _payload_result(port: str, ack: dict[str, Any]) -> SerialSendResult:
@@ -802,6 +936,8 @@ class WorkstationComLink:
                 message=message or f"右機 RIS 病歷號不符（RIS: {ris_pid}）",
                 error="PATIENT_MISMATCH",
             )
+        if status in ("dropped", "processing", "unknown"):
+            return SerialSendResult(ok=False, status=status, port=port, ris_pid=ris_pid, message=message)
         return SerialSendResult(
             ok=False,
             status="error",
@@ -837,7 +973,7 @@ class _RightPort:
         self.channel = channel
         self.listening_until = 0.0
         self.session = ""  # of the workstation program there; an older one does not tell
-        self.payloads: queue.Queue[tuple[str, str] | None] = queue.Queue()
+        self.payloads: queue.Queue[tuple[str, str, object] | None] = queue.Queue()  # id, text and "n"
 
     @property
     def listening(self) -> bool:
@@ -869,6 +1005,9 @@ class SerialReceiverManager:
 
     Each port has one reading thread. Applying a report waits for the GUI, so it runs on a second
     thread; pongs and search replies keep flowing meanwhile.
+
+    `on_payload(port, text)` returns the outcome, however long it takes. `payload_state(id)` tells what
+    became of a report since; it runs on a reading thread and must not block.
     """
 
     def __init__(
@@ -881,8 +1020,10 @@ class SerialReceiverManager:
         port_lister: Callable[[], list[str]] = list_serial_ports,
         scan_interval_s: float = 1.5,
         search_ack_timeout_s: float = 0.8,
+        payload_state: Callable[[str], dict[str, Any]] = lambda _id: {},
     ) -> None:
         self._on_payload = on_payload
+        self._payload_state = payload_state
         self._search_ack_timeout_s = float(search_ack_timeout_s)
         self._port_setting = normalize_port_setting(port_setting)
         self._baudrate = int(baudrate)
@@ -899,6 +1040,7 @@ class SerialReceiverManager:
         self._open_ports: dict[str, _RightPort] = {}
         # Where each recent search was sent, whether or not it was answered
         self._sent: OrderedDict[str, list[_SentSearch]] = OrderedDict()
+        self._applying: Counter[str] = Counter()  # ids of reports without an outcome yet
 
     def active_ports(self) -> list[str]:
         with self._ctl_lock:
@@ -1015,7 +1157,7 @@ class SerialReceiverManager:
         if msg is None:
             if line.strip().startswith(PAYLOAD_PREFIX):
                 meta = decode_payload_meta(line) or {}
-                rp.payloads.put((str(meta.get("id") or ""), line.strip()))
+                self._queue_payload(rp, str(meta.get("id") or ""), line.strip())
             return
         mtype = msg.get("type")
         if mtype == "ping":
@@ -1026,13 +1168,35 @@ class SerialReceiverManager:
                 pong.update(n=msg["n"], clock=utc_ticks())
             rp.channel.send(pong)
         elif mtype == "payload":
-            rp.payloads.put((str(msg.get("id") or ""), str(msg.get("payload") or "")))
+            rid = str(msg.get("id") or "")
+            self._queue_payload(rp, rid, str(msg.get("payload") or ""), msg.get("n"))
+            # At once: the outcome may take longer than anybody waits. An older workstation ignores this
+            self._tell(rp, "payload_received", rid, msg.get("n"))
+        elif mtype == "payload_query":
+            rid = str(msg.get("id") or "")
+            with self._ctl_lock:
+                applying = self._applying[rid] > 0
+            state = {"status": "processing"} if applying else self._payload_state(rid)
+            self._tell(
+                rp, "payload_state", rid, msg.get("n"),
+                status=str(state.get("status") or "unknown"), risPid=str(state.get("risPid") or ""),
+            )
         else:
             rp.channel.offer_reply(msg)
 
+    def _queue_payload(self, rp: _RightPort, rid: str, text: str, number: object = None) -> None:
+        with self._ctl_lock:
+            self._applying[rid] += 1
+        rp.payloads.put((rid, text, number))
+
+    @staticmethod
+    def _tell(rp: _RightPort, kind: str, rid: str, number: object, **what: str) -> None:
+        frame = {"mammo_serial": 1, "type": kind, "id": rid, **what}
+        rp.channel.send(frame if number is None else {**frame, "n": number})
+
     def _payload_loop(self, rp: _RightPort) -> None:
         while (item := rp.payloads.get()) is not None:
-            req_id, raw_payload = item
+            req_id, raw_payload, number = item
             if raw_payload.strip().startswith(PAYLOAD_PREFIX):
                 try:
                     res = self._on_payload(rp.channel.port, raw_payload) or {}
@@ -1040,19 +1204,19 @@ class SerialReceiverManager:
                     res = {"status": "error", "message": "右機處理失敗"}
             else:
                 res = {"status": "error", "message": "無效的病灶封包"}
+            with self._ctl_lock:
+                self._applying[req_id] -= 1
+                if not self._applying[req_id]:
+                    del self._applying[req_id]
             try:
-                rp.channel.send(
-                    {
-                        "mammo_serial": 1,
-                        "type": "ack",
-                        "id": req_id,
-                        "status": str(res.get("status") or "error"),
-                        "risPid": str(res.get("risPid") or ""),
-                        "message": str(res.get("message") or ""),
-                    }
+                self._tell(
+                    rp, "ack", req_id, number,
+                    status=str(res.get("status") or "error"),
+                    risPid=str(res.get("risPid") or ""),
+                    message=str(res.get("message") or ""),
                 )
             except Exception:
-                # Unplugged meanwhile: the workstation times out and falls back by itself
+                # Unplugged meanwhile: the workstation asks again when it is back
                 pass
 
     # --- searches, right to left ---

@@ -27,16 +27,20 @@ from typing import NamedTuple
 
 SEARCH_PREFIX = "MAMMO_SEARCH_V1:"
 _TICKS_PER_SECOND = 10_000_000
-MAX_CLOCK_SKEW_S = 10 * 60
-MAX_CLOCK_SKEW_TICKS = MAX_CLOCK_SKEW_S * _TICKS_PER_SECOND
+# The clocks of the two computers may differ by almost ten minutes and cannot be set. A workstation that does
+# not know by how much takes the difference for less than this; one that knows does not need a limit
+MAX_CLOCK_SKEW_S = 15 * 60
 # Both computers go by these. A workstation starts no search for a message older than REQUEST_TTL_S and does
 # not click on the patient once it is older than OPEN_TTL_S, wherever the message waited meanwhile
 REQUEST_TTL_S = 60.0
 OPEN_TTL_S = 90.0
+# The longest delay that a difference between the clocks can hide from a workstation that does not know it: the
+# stamp looks MAX_CLOCK_SKEW_S + REQUEST_TTL_S old at most, and the clocks may differ the other way round
+LONGEST_HIDDEN_DELAY_S = 2.0 * MAX_CLOCK_SKEW_S + REQUEST_TTL_S
 # How old a message is the workstation knows from its own clock and from the right PC's, see SearchReceiver,
-# but not always: without COM a shared clipboard may deliver late, and the difference between the clocks then
-# hides up to twice MAX_CLOCK_SKEW_S. The rest is for the double click and for loading the images
-LATEST_OPEN_S = 2.0 * MAX_CLOCK_SKEW_S + OPEN_TTL_S + 10.0
+# but not always: without COM a shared clipboard may deliver the very first message late, and nothing tells.
+# The last seconds are for the double click and for loading the images
+LATEST_OPEN_S = LONGEST_HIDDEN_DELAY_S + OPEN_TTL_S + 10.0
 _UNIX_EPOCH_TICKS = 621_355_968_000_000_000  # DateTime(1970, 1, 1).Ticks
 
 _RE_IDENTIFIER = re.compile(r"[A-Za-z0-9-]{1,40}")
@@ -113,6 +117,16 @@ def seconds(ticks: int) -> float:
     return ticks / _TICKS_PER_SECOND
 
 
+def to_ticks(seconds_: float) -> int:
+    return round(seconds_ * _TICKS_PER_SECOND)
+
+
+def could_be_new(behind_s: float) -> bool:
+    """Can a message whose stamp is this far behind our clock (negative: ahead of it) be new, when nobody
+    knows by how much the clocks differ? No: it is certainly too old, or the clocks differ too much."""
+    return -MAX_CLOCK_SKEW_S <= behind_s <= MAX_CLOCK_SKEW_S + REQUEST_TTL_S
+
+
 def encode_request(request: SearchRequest, ticks: int | None = None) -> str:
     """The message for `request`, stamped now. Re-encoding keeps the request id.
 
@@ -139,16 +153,14 @@ def request_id_of(text: object) -> str:
     return rid if _RE_REQUEST_ID.fullmatch(rid) else ""
 
 
-def decode_request(text: str, now_ticks: int | None = None) -> SearchRequest:
-    """Strictly parse a search message; raise PacketError for anything malformed or stale."""
+def decode_request(text: str) -> SearchRequest:
+    """Strictly parse a search message; raise PacketError for anything malformed. Whether it is too old can
+    only be told with the difference between the two clocks, see SearchReceiver."""
     if not isinstance(text, str) or not text.startswith(SEARCH_PREFIX):
         raise PacketError("不是叫片訊息。")
     fields = text[len(SEARCH_PREFIX):].split("|")
     if len(fields) != 5 or _RE_REQUEST_ID.fullmatch(fields[0]) is None or _RE_TICKS.fullmatch(fields[1]) is None:
         raise PacketError("叫片訊息格式錯誤。")
-    now = utc_ticks() if now_ticks is None else int(now_ticks)
-    if abs(now - int(fields[1])) > MAX_CLOCK_SKEW_TICKS:
-        raise PacketError("叫片訊息過期，或兩機時間相差超過 10 分鐘。")
     if not (valid_identifier(fields[2]) and valid_identifier(fields[3]) and valid_study_date(fields[4])):
         raise PacketError("叫片訊息的病歷號、檢單號或攝影日期格式無效。")
     return SearchRequest(fields[0], fields[2], fields[3], fields[4], int(fields[1]))

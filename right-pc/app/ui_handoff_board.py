@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from pathlib import Path
 import threading
+import time
 from typing import Callable
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -19,8 +20,10 @@ from PySide6.QtWidgets import (
 )
 
 from app import handoff_progress
-from bridge import handoff_role, handoff_status as status, prior_sync as sync
+from bridge import handoff_role, handoff_status as status, handoff_store, prior_sync as sync
 
+# The shared folder's clock is read this often; in between this PC's monotonic clock goes on from it
+CLOCK_EVERY_S = 600.0
 FILTERS = ("可判讀", "未完成", "全部")
 
 
@@ -58,7 +61,8 @@ class HandoffBoardPoller(QObject):
     ):
         super().__init__(parent)
         self._folder_getter = folder_getter
-        self._day_getter = day_getter or (lambda: date.today().isoformat())
+        self._day_getter = day_getter  # None: today, see handoff_store.shared_day()
+        self._clock: tuple[Path, handoff_store.Clock | None, float] | None = None  # folder, its clock, when read
         self._busy = False
         self._previous_ready: frozenset[str] | None = None
         self.last_board: status.Board | None = None
@@ -79,7 +83,7 @@ class HandoffBoardPoller(QObject):
         if self._busy:
             return False
         self._busy = True
-        day = self._day_getter()
+        day = self._day_getter() if self._day_getter else ""
 
         def job():
             board_obj = None
@@ -90,7 +94,7 @@ class HandoffBoardPoller(QObject):
                 if not folder:
                     err = "未設定共用資料夾"
                 else:
-                    board_obj = status.board(folder, day)
+                    board_obj = status.board(folder, day or self._today(folder))
                     ok_time = datetime.now().strftime("%H:%M:%S")
             except (OSError, ValueError) as exc:
                 err = f"斷線或資料異常，資料可能過期（{exc}）"
@@ -101,6 +105,13 @@ class HandoffBoardPoller(QObject):
 
         threading.Thread(target=job, daemon=True).start()
         return True
+
+    def _today(self, folder: Path) -> str:
+        """On the polling thread, of which there is only one at a time."""
+        now = time.monotonic()
+        if self._clock is None or self._clock[0] != folder or now - self._clock[2] > CLOCK_EVERY_S:
+            self._clock = (folder, handoff_store.read_clock(folder), now)
+        return handoff_store.shared_day(self._clock[1])
 
     def _deliver_from_worker(self, board_obj, ok_time: str, err: str) -> None:
         self._busy = False
@@ -155,7 +166,8 @@ class HandoffBoardDialog(QDialog):
         # Controls bar
         ctrl_row = QHBoxLayout()
         ctrl_row.addWidget(QLabel("匯入日期"))
-        self.day_edit = QLineEdit(date.today().isoformat())
+        shown = poller.last_board if poller is not None else None
+        self.day_edit = QLineEdit(shown.day if shown is not None else date.today().isoformat())
         self.day_edit.setFixedWidth(120)
         ctrl_row.addWidget(self.day_edit)
         self.refresh_btn = QPushButton("立即更新")

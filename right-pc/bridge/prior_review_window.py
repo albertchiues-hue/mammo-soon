@@ -9,7 +9,6 @@ move to the next. Nothing reaches the shared folder from the import step.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import date
 from pathlib import Path
 from queue import Empty, Queue
 import threading
@@ -400,7 +399,8 @@ class ReviewWindow:
             if not self.folder and self.folder_failed:
                 list_warning = handoff_store.LIST_NOT_CONNECTED
             else:
-                list_warning = handoff_store.publish_day_list(self.folder, trusted, date.today().isoformat())
+                list_warning = handoff_store.publish_day_list(
+                    self.folder, trusted, handoff_store.shared_day(clock))
             list_warning = "\n".join(filter(None, [list_warning, handoff_store.exam_warning(rows, conflicts)]))
             index = {pid: i for i, (pid, _) in enumerate(people)}
             results = [run.outcomes[index[r.pid]].sides(r) for r in rows
