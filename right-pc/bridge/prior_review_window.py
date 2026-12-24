@@ -34,20 +34,19 @@ NO_FOLDER = "請先按上方「選擇資料夾…」設定 NAS 共用資料夾�
 DAY_MOVED, NAS_ERROR = "日期衝突", "NAS 異常"
 
 
-def describe_moved(record: review.Record, moved: exam_day.Moved) -> str:
-    """What to do about an order with another exam day in the shared folder, and what is stored there."""
-    lines = [f"本次匯入的檢查日期：{record.exam}", f"共用資料夾的檢查日期：{moved.exam}", ""]
-    if not moved.final:
-        return "\n".join(lines + [
-            "尚無以原日期發布的紀錄。請核對 RIS 的檢查日期後，重新匯入這張檢單；詢問是否更新日期時確認，即可繼續審核。"])
-    lines += ["已有以原日期發布的紀錄。原紀錄保持不變，不能以新日期發布。請核對 RIS 的檢查日期：",
-              f"・應為 {moved.exam}：請更正 RIS 後重新匯入，即可繼續使用原紀錄。",
-              f"・應為 {record.exam}：需要人工處理，請通知負責醫師。原完成紀錄不會自動沿用到新日期。", ""]
-    snap = moved.snapshot
+def describe_problem(record: review.Record, problem: exam_day.Problem) -> str:
+    """What is stored about an order that has turned up with two exam days, and that a person is needed."""
+    lines = ["資料異常：同一檢單出現不同的檢查日期。", "",
+             f"本機匯入的檢查日期：{record.exam}", "其他紀錄：" + problem.sources(), "",
+             "同一位病人的同一張檢單不會有不同檢查日期，至少一處資料有誤。這張檢單不能發布，程式也不會更改任何日期。",
+             "請人工檢查 RIS 與匯入名單的病歷號、檢單號及檢查日期，並通知負責醫師。原紀錄保持不變。", ""]
+    snap = problem.snapshot
     if snap is None or snap.result is None:
-        return "\n".join(lines + ["原紀錄：備稿或判讀進度，沒有舊片完成紀錄。"])
+        return "\n".join(lines + [
+            "共用資料夾有這張檢單的紀錄，沒有可讀取的舊片完成紀錄。" if problem.recorded else
+            "只有日期登記或名單，未找到已發布的舊片完成紀錄、備稿或判讀進度。"])
     done, result = snap.completion, snap.result
-    lines.append(f"原紀錄（唯讀，NAS 第 {snap.revision} 版）："
+    lines.append(f"原紀錄（唯讀，檢查日期 {snap.case.exam}，NAS 第 {snap.revision} 版）："
                  + (f"{done.assistant}　{done.at.replace('T', ' ')} 完成" if done else "未署名"))
     lines.append("　" + sync.STATES[result.state])
     lines += [f"　{p.taken}　{p.label}" for p in result.priors]
@@ -395,15 +394,17 @@ class ReviewWindow:
             counts = review.save_batch(rows, people, run.outcomes, batch.why)
             # The day's index is still published right after the batch query;
             # a failure is reported to the assistant instead of ignored.
-            day, conflicts = date.today().isoformat(), []
+            conflicts = review.day_conflicts(rows)
+            trusted = [r for r in rows if sync.Case.identify(r.pid, r.acc, r.exam).key not in conflicts]
             if not self.folder and self.folder_failed:
                 list_warning = handoff_store.LIST_NOT_CONNECTED
             else:
-                list_warning = handoff_store.publish_day_list(self.folder, rows, day, conflicts=conflicts)
+                list_warning = handoff_store.publish_day_list(self.folder, trusted, date.today().isoformat())
+            list_warning = "\n".join(filter(None, [list_warning, handoff_store.exam_warning(rows, conflicts)]))
             index = {pid: i for i, (pid, _) in enumerate(people)}
             results = [run.outcomes[index[r.pid]].sides(r) for r in rows
                        if run.outcomes[index[r.pid]].state]
-            return run, counts, results, list_warning, (self.folder, rows, day, conflicts)
+            return run, counts, results, list_warning
 
         def poll_progress():
             try:
@@ -421,7 +422,7 @@ class ReviewWindow:
                       failure="查詢中斷，本機只保存了已完成的部分，請核對清單。")
 
     def finished(self, value):
-        run, counts, results, list_warning, (folder, rows, day, conflicts) = value
+        run, counts, results, list_warning = value
         summary = (f"本次匯入：有舊片 {counts['found']}、查無舊片 {counts['none']}、"
                    f"查詢失敗 {counts['failed']}（以名單筆數計）。")
         matched = sum(1 for image, _ in results if image and not image.unknown)
@@ -435,66 +436,13 @@ class ReviewWindow:
         if run.stop:
             problems.append(f"批次提前停止：{run.stop}")
         self.import_btn.configure(state="normal")
-        confirmed = self.confirm_exams([c for c in conflicts if not c.locked])
-        declined = [c for c in conflicts if c not in confirmed]
-        list_warning = list_warning or handoff_store.exam_warning(declined)
-        if not confirmed:
-            self.reload(force=True)
+        self.reload(force=True)
         self.import_status.set(summary + "".join(sides) + "請逐筆核對，按 Enter 傳至 NAS。")
         if list_warning:
             self.import_status.set(self.import_status.get() + "\n" + list_warning.splitlines()[0])
             problems.append(list_warning)
         if problems:
             messagebox.showwarning("請核對匯入結果", "\n".join([summary, *problems]), parent=self.top)
-        if confirmed:
-            self.update_exams(folder, rows, day, confirmed, declined)
-
-    EXAMS_PER_PAGE = 10
-
-    def confirm_exams(self, conflicts):
-        """Nobody else can tell which exam day is right, so the assistant decides. Returns the ones to
-        change: only what was shown in a question that was answered with yes."""
-        confirmed, size = [], self.EXAMS_PER_PAGE
-        pages = [conflicts[i:i + size] for i in range(0, len(conflicts), size)]
-        for number, page in enumerate(pages, 1):
-            part = f"（第 {number} / {len(pages)} 頁，共 {len(conflicts)} 筆）" if len(pages) > 1 else ""
-            if messagebox.askyesno("檢查日期與 NAS 名單不同", (
-                    f"下列檢單已在 NAS 名單內，檢查日期與本次匯入不同{part}：\n\n"
-                    + "\n".join(f"{c.pid}　{c.acc}　{c.listed} → {c.imported}" for c in page)
-                    + f"\n\n是否將這 {len(page)} 筆在 NAS 名單的日期更新為本次匯入的日期？順序和批次不變。"),
-                    default="no", parent=self.top):
-                confirmed += page
-        return confirmed
-
-    def update_exams(self, folder, rows, day, confirmed, declined):
-        """A new version of the index with the confirmed exam days; the old version stays."""
-        before = self.import_status.get()
-
-        def publish():
-            left = []
-            warning = handoff_store.publish_day_list(folder, rows, day, confirmed=confirmed, conflicts=left)
-            return warning, left
-
-        def done(value):
-            warning, left = value
-            # Somebody else changed these meanwhile: what was confirmed is not what the index says now
-            new = [c for c in left if c not in declined]
-            again = self.confirm_exams([c for c in new if not c.locked])
-            refused = [c for c in new if c not in again]
-            warning = warning or handoff_store.exam_warning(refused)
-            open_keys = {(c.pid, c.acc) for c in left}
-            changed = 0 if warning and not left else sum((c.pid, c.acc) not in open_keys for c in confirmed)
-            if not again:
-                self.reload(force=True)
-            said = [f"NAS 當日名單已更新 {changed} 筆檢查日期。"] if changed else []
-            self.import_status.set("\n".join([before, *said, *warning.splitlines()[:1]]))
-            if warning:
-                messagebox.showwarning("請核對匯入結果", warning, parent=self.top)
-            if again:
-                self.update_exams(folder, rows, day, again, declined + refused)
-
-        self.busy.run(publish, done,
-                      lambda message: done((handoff_store.LIST_PUBLISH_FAILED + "\n原因：" + message, [])))
 
     # ------------------------------------------------------------------ review
 
@@ -530,15 +478,8 @@ class ReviewWindow:
         if not self.folder:
             self.status.set(NO_FOLDER)
             return
-        folder = self.folder
-        cases = [r.case for r in self.records]
+        folder, records = self.folder, list(self.records)
         self.status.set("正在核對 NAS 完成紀錄…")
-
-        def load():
-            snapshots, errors = sync.scan(folder, cases)
-            moved = exam_day.moved(folder, cases, snapshots)
-            # The records of these are fine, only made for another exam day
-            return snapshots, errors - moved.keys(), moved
 
         def loaded(data):
             self.snapshots, self.errors, self.moved = data
@@ -546,23 +487,23 @@ class ReviewWindow:
             self.cases.focus_set()
             said = []
             if self.moved:
-                said.append(f"{len(self.moved)} 筆檢查日期與 NAS 不同，需要人工處理：請點選標示「{DAY_MOVED}」的列查看。")
+                said.append(f"{len(self.moved)} 筆檢單的檢查日期不一致（資料異常），需要人工檢查：請點選標示「{DAY_MOVED}」的列查看。")
             if self.errors:
                 said.append("部分 NAS 紀錄無法核對，橘色異常列無法發布，請確認後重新整理。")
             self.status.set("".join(said) or "請核對資料，按 Enter 儲存並前往下一筆。")
 
-        self.busy.run(load, loaded, self.status.set, failure="無法連線 NAS，請重新整理。")
+        self.busy.run(lambda: review.check(folder, records), loaded, self.status.set, failure="無法連線 NAS，請重新整理。")
 
     def row(self, i):
         r = self.records[i]
         snap = self.snapshots.get(r.case.key)
         done = snap and snap.completion
-        if done:
-            label, tag = "已完成", "done"
-        elif r.case.key in self.moved:
+        if r.case.key in self.moved:
             label, tag = DAY_MOVED, "warn"
         elif r.case.key in self.errors:
             label, tag = NAS_ERROR, "warn"
+        elif done:
+            label, tag = "已完成", "done"
         elif r.state == "failed":
             label, tag = "查詢失敗", "warn"
         else:
@@ -654,7 +595,7 @@ class ReviewWindow:
             original = self.records[int(iid)]
             moved = self.moved.get(original.case.key)
             if moved:
-                self.header.set(f"{original.pid}　{original.acc}　檢查日期待人工核對")
+                self.header.set(f"{original.pid}　{original.acc}　資料異常：檢查日期不一致，請人工檢查")
             elif original.case.key in self.errors:
                 self.header.set("NAS 資料異常，請核對日期與檔案。")
             else:
@@ -690,7 +631,7 @@ class ReviewWindow:
         self.draw_sites()
         self.render_priors()
         if moved:
-            self.set_text(describe_moved(original, moved), DAY_MOVED)
+            self.set_text(describe_problem(original, moved), DAY_MOVED)
 
     def history_changed(self, key):
         if not self.current:

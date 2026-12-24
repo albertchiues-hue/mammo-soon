@@ -1,5 +1,6 @@
 """Read only the published assistant record for this exact examination."""
 from dataclasses import dataclass
+from . import exam_day
 from . import prior_sync as sync
 
 
@@ -11,6 +12,7 @@ class Lookup:
     imaged_side: str = ""
     mastectomy: tuple[str, ...] = ()
     verified: bool = True  # False: the shared folder gave no usable answer, not even "no draft"
+    exam_conflict: bool = False  # the order has two exam days: a data anomaly, not a failed connection
 
 
 NO_PRIOR_REASONS = {"first": "第一次篩檢", "none": "無法取得舊片", "failed": "無法獲知是否有舊片"}
@@ -53,6 +55,12 @@ def lookup(pid, accession, exam):
         folder = sync.configured_folder()
         if not folder:
             return Lookup("未設定舊片同步資料夾，請人工核對", verified=False)
+        problem = exam_day.problems(folder, [case]).get(case.key)
+        if problem and problem.differs:
+            return Lookup(f"資料異常：RIS 檢查日期 {case.exam} 與 NAS 不同：{problem.sources()}。未帶入備稿，請人工檢查 RIS 與匯入名單",
+                          verified=False, exam_conflict=True)
+        if problem:
+            return Lookup("NAS 紀錄損壞，無法核對檢查日期，未帶入備稿，請人工核對舊片", verified=False)
         snapshot = sync.read(folder, case)
     except (ValueError, OSError):
         return Lookup("無法核對助理資料，請人工核對舊片", verified=False)

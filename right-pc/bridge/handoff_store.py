@@ -12,9 +12,9 @@ strict schema 1-4 encoding). Next to them this module keeps:
 * ms-read-<key>-<rev>.json    physician progress (reading, sent, completed).
 * ms-list-<day>-<rev>.json    the day's worklist index: batch, exam day, order
                               and the hashed case key for every confirmed order.
-* ms-exam-<key>-<rev>.json    the exam day that counts for one order, see
-                              exam_day. All records above need it before they
-                              are written.
+* ms-exam-<key>-<rev>.json    the one exam day of an order, see exam_day. It is
+                              registered before any of the above is written and
+                              never changed.
 
 Every file is a new version created with an exclusive same-directory rename;
 nothing is ever overwritten. A writer names the revision it read, and a newer
@@ -31,10 +31,9 @@ import logging
 import os
 import re
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
 
 from . import exam_day
 from . import prior_sync as sync
@@ -248,7 +247,7 @@ class Listing:
     priors: dict[str, int] = field(default_factory=dict)
     latest: dict[str, dict[str, int]] = field(default_factory=lambda: {k: {} for k in KIND_TYPES})
     lists: dict[str, int] = field(default_factory=dict)  # YYYYMMDD -> newest revision
-    exams: dict[str, int] = field(default_factory=dict)  # case key -> newest revision, see exam_day
+    exams: dict[str, int] = field(default_factory=dict)  # case key -> newest file, see exam_day
 
     def revision(self, kind: str, key: str) -> int:
         return self.latest[kind].get(key, 0)
@@ -448,15 +447,10 @@ def read_list(folder: Path, day: str, known: Listing | None = None) -> WorkList 
         raise ValueError("名單索引損壞，已停止載入。") from None
 
 
-def merge_list(base: WorkList | None, day: str, cases: list[sync.Case], *,
-               exams: dict[str, str] | None = None) -> WorkList:
-    """Merge by order: existing orders keep their number and batch; new ones go last.
-
-    `exams`: case key -> the exam day that counts for this order, whatever the index or
-    `cases` say. Without one an existing order keeps the day it has in the index."""
+def merge_list(base: WorkList | None, day: str, cases: list[sync.Case]) -> WorkList:
+    """Merge by order: existing orders keep their number, batch and exam day; new ones go last."""
     day = sync.day(day)
-    exams = exams or {}
-    entries = [replace(e, exam=exams.get(e.key, e.exam)) for e in (base.entries if base else ())]
+    entries = list(base.entries) if base else []
     known = {e.key for e in entries}
     batches = base.batches if base else 0
     seq = max((e.seq for e in entries), default=0)
@@ -466,58 +460,38 @@ def merge_list(base: WorkList | None, day: str, cases: list[sync.Case], *,
             continue
         known.add(case.key)
         seq += 1
-        fresh.append(Entry(case.key, exams.get(case.key, case.exam), seq, batches + 1))
+        fresh.append(Entry(case.key, case.exam, seq, batches + 1))
     if fresh:
         batches += 1
     return WorkList(day, (base.revision if base else 0) + 1, tuple(entries + fresh), batches)
 
 
-@dataclass(frozen=True)
-class ExamConflict:
-    """A worklist row whose exam day differs from the published index. Screen only."""
-    pid: str
-    acc: str
-    listed: str
-    imported: str
-    # The order already has records made for another exam day. They could not be read under the
-    # imported one, so the index alone must not be changed.
-    locked: bool = False
+EXAMS_DIFFER = (
+    "筆檢單的檢查日期不一致（資料異常）。同一檢單不會有不同檢查日期，程式未將本次匯入的日期寫入 NAS 名單，"
+    "這些檢單標示「日期衝突」，不能發布。請人工檢查 RIS 與匯入名單："
+)
+EXAMS_UNREADABLE = (
+    "筆檢單在 NAS 的紀錄損壞，無法核對檢查日期（資料異常）。程式未將這些檢單加入 NAS 名單，"
+    "審核清單標示「NAS 異常」，不能發布。請人工檢查共用資料夾："
+)
+PROBLEMS_SHOWN = 20  # more would not fit on the screen
 
 
-def exam_conflicts(folder: Path, work: WorkList, rows) -> list[ExamConflict]:
-    listed, out = work.by_key(), {}
+def exam_warning(rows, problems: dict[str, exam_day.Problem]) -> str:
+    """What the assistant has to know about the orders of `rows` whose exam day cannot be trusted.
+    Screen only: it names them. The first line does not."""
+    named = {}
     for r in rows:
-        case = sync.Case.identify(r.pid, r.acc, r.exam)
-        if case.key in listed and listed[case.key].exam != case.exam:
-            out[case.key] = ExamConflict(r.pid, r.acc, listed[case.key].exam, case.exam)
-    days = exam_day.known_days(folder, out) if out else {}
-    return [replace(c, locked=key in days and days[key].final) for key, c in out.items()]
-
-
-LIST_EXAMS_DIFFER = (
-    "筆檢單已在 NAS 名單內，但檢查日期與本次匯入不同。NAS 名單仍為原日期，醫師端可能看到舊日期。"
-    "這些檢單在審核清單標示「日期衝突」，不能以新日期發布。請核對檢查日期後重新匯入名單，並確認更新。"
-)
-LIST_EXAMS_LOCKED = (
-    "筆檢單的檢查日期與本次匯入不同，但已有以其他檢查日期發布的舊片完成紀錄、備稿或判讀進度，程式未更改名單日期。"
-    "只改名單日期會使原紀錄無法讀取。原紀錄保持不變，這些檢單在審核清單標示「日期衝突」，可點選檢視原紀錄，"
-    "不能以新日期發布。請核對 RIS 的檢查日期並人工處理："
-)
-
-
-LOCKED_SHOWN = 20  # more would not fit on the screen
-
-
-def exam_warning(conflicts: list[ExamConflict]) -> str:
-    """What the assistant has to know about exam days that were not changed in the index."""
-    open_ = [c for c in conflicts if not c.locked]
-    locked = [c for c in conflicts if c.locked]
-    lines = [f"{len(open_)} {LIST_EXAMS_DIFFER}"] if open_ else []
-    if locked:
-        lines.append(f"{len(locked)} {LIST_EXAMS_LOCKED}")
-        lines += [f"　{c.pid}　{c.acc}　名單 {c.listed}，本次匯入 {c.imported}" for c in locked[:LOCKED_SHOWN]]
-        if len(locked) > LOCKED_SHOWN:
-            lines.append(f"　其餘 {len(locked) - LOCKED_SHOWN} 筆請見審核清單中標示「日期衝突」的列。")
+        key = sync.Case.identify(r.pid, r.acc, r.exam).key
+        if key in problems:
+            named[key] = (problems[key], f"　{r.pid}　{r.acc}　本次匯入 {problems[key].exam}；{problems[key].sources()}")
+    lines = []
+    for text, differs in ((EXAMS_DIFFER, True), (EXAMS_UNREADABLE, False)):
+        some = [line for problem, line in named.values() if problem.differs is differs]
+        if some:
+            lines += [f"{len(some)} {text}", *some[:PROBLEMS_SHOWN]]
+        if len(some) > PROBLEMS_SHOWN:
+            lines.append(f"　其餘 {len(some) - PROBLEMS_SHOWN} 筆請見審核清單。")
     return "\n".join(lines)
 
 
@@ -532,55 +506,54 @@ LIST_PUBLISH_FAILED = (
 )
 
 
-def publish_day_list(folder: Path | None, rows, day: str, *, confirmed: Sequence[ExamConflict] = (),
-                     conflicts: list[ExamConflict] | None = None) -> str:
+def publish_day_list(folder: Path | None, rows, day: str) -> str:
     """Publish the day's index right after the PACS batch query.
 
     Returns "" on success, or when no shared folder is configured. On failure
     the error is logged and a Traditional Chinese warning for the assistant is
-    returned instead of being swallowed, so the window can show it.
-
-    `confirmed` are the exam days the assistant agreed to correct, one by one. An
-    order that is listed with yet another day by now, or that has records made for
-    the listed day, is not changed. All orders still listed with another exam day
-    are added to `conflicts` for the caller to ask about; without `conflicts` they
-    are part of the warning.
+    returned instead of being swallowed, so the window can show it. So are the
+    orders whose exam day cannot be trusted; they are left out of the index.
     """
     if not folder:
         return ""
     try:
+        folder = Path(folder)
         cases = [sync.Case.identify(r.pid, r.acc, r.exam) for r in rows]
-        exams = {sync.Case.identify(c.pid, c.acc, c.imported).key: (c.listed, c.imported) for c in confirmed}
-        work = publish_list(Path(folder), day, cases, exams=exams)
-        found = exam_conflicts(Path(folder), work, rows)
+        publish_list(folder, day, cases)
+        # Looked at once more afterwards, so that whatever got in meanwhile is not reported as a success
+        return exam_warning(rows, exam_day.problems(folder, cases))
     except Exception as exc:  # never let the index break the PACS review result
         logging.getLogger(__name__).warning(
             "daily list index (ms-list) publish failed: %s", exc, exc_info=True)
         detail = str(exc).strip()
         return LIST_PUBLISH_FAILED + (f"\n原因：{detail}" if detail else "")
-    if conflicts is not None:
-        conflicts.extend(found)
-        return ""
-    return exam_warning(found)
 
 
-def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int = 3, *,
-                 exams: dict[str, tuple[str, str]] | None = None) -> WorkList:
+def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int = 3) -> WorkList | None:
     """Publish the day's index after the assistant confirmed the checked orders.
 
     A peer's concurrent publish is merged, never overwritten. Returns the
-    current index even when nothing new had to be added. `exams`: case key -> (exam
-    day the assistant saw in the index, corrected day), for orders to pass to
-    exam_day.correct; the index always follows the exam day that counts for an order.
+    current index even when nothing new had to be added; None when there is
+    none. An order is only added once its exam day is registered, see exam_day;
+    exam_day.problems() names the ones that were left out.
     """
-    for key, (seen, corrected) in (exams or {}).items():
-        exam_day.correct(folder, key, seen, corrected)
     for _ in range(attempts):
-        base = read_list(folder, day)  # first: what counts may only be newer than that
-        days = exam_day.known_days(folder, [case.key for case in cases])
-        merged = merge_list(base, day, cases, exams={key: d.exam for key, d in days.items() if d.exam})
-        if base and merged.entries == base.entries:
+        known = listing(folder)
+        base = read_list(folder, day, known)
+        bad = exam_day.problems(folder, cases, known)
+        listed = base.by_key() if base else {}
+        fresh = []
+        for case in cases:
+            if case.key in bad or case.key in listed:
+                continue
+            try:
+                exam_day.register(folder, case, known)
+            except (exam_day.ExamChanged, exam_day.Damaged):
+                continue  # somebody was faster, with another day
+            fresh.append(case)
+        if not fresh:
             return base
+        merged = merge_list(base, day, fresh)
         data = _encode_list(merged)
         if len(data) > LIST_LIMIT:
             raise ValueError("名單索引超出上限。")

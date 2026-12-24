@@ -10,6 +10,8 @@ RIGHT_PC = ROOT / "right-pc"
 if str(RIGHT_PC) not in sys.path:
     sys.path.insert(0, str(RIGHT_PC))
 
+from bridge import handoff_store as store  # noqa: E402
+from bridge import prior_batch as batch  # noqa: E402
 from bridge import prior_comparison as prior  # noqa: E402
 from bridge import prior_sync as sync  # noqa: E402
 
@@ -64,6 +66,40 @@ def test_missing_draft_still_prefills_nothing(tmp_path, monkeypatch):
     got = prior.lookup(*IDS)
     assert got.block == ""
     assert "尚無助理備稿" in got.message
+
+
+def test_order_with_another_exam_day_on_the_nas_is_an_anomaly_not_a_missing_draft(tmp_path, monkeypatch):
+    """A second exam day, from a record or from a list, is said as such and nothing is prefilled."""
+    monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
+    _publish(tmp_path, sync.Result("first"))
+    got = prior.lookup(IDS[0], IDS[1], "2026-12-15")
+    assert got.exam_conflict and not got.verified and not got.block
+    assert all(text in got.message for text in ("資料異常", "2026-12-15", "2026-12-16", "人工檢查"))
+
+    row = batch.Row("0012345", "MG-000009", "20261214")
+    assert store.publish_day_list(tmp_path, [row], "2026-12-14") == ""
+    assert prior.lookup("0012345", "MG-000009", "2026-12-15").exam_conflict
+    assert "尚無助理備稿" in prior.lookup("0012345", "MG-000009", "2026-12-14").message
+
+
+def test_draft_is_not_prefilled_when_a_list_contradicts_its_exam_day(tmp_path, monkeypatch):
+    """The record fits what RIS shows, so reading it alone looks fine."""
+    monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
+    case, other = sync.Case.identify(*IDS), sync.Case.identify(*IDS[:2], "2026-12-15")
+    done = sync.Completion(sync.ASSISTANTS[0], "2026-12-16T10:00:00")
+    sync._publish(sync._path(tmp_path, case.key, 1), sync._encode(sync.Snapshot(case, 1, sync.Result("first"), done)))
+    sync._publish(store._list_path(tmp_path, "2026-12-16", 1),
+                  store._encode_list(store.merge_list(None, "2026-12-16", [other])))
+    got = prior.lookup(*IDS)
+    assert got.exam_conflict and not got.verified and not got.block
+
+
+def test_damaged_registration_is_not_a_missing_draft(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "configured_folder", lambda: tmp_path)
+    _publish(tmp_path, sync.Result("first"))
+    next(tmp_path.glob("ms-exam-*")).write_bytes(b"{")
+    got = prior.lookup(*IDS)
+    assert not got.verified and not got.block and not got.exam_conflict and "損壞" in got.message
 
 
 # ---------------------------------------------------------------- the draft in the main window
@@ -212,3 +248,43 @@ def test_date_warning_without_a_draft_does_not_claim_one(window, monkeypatch):
     window.apply_workstation_payload(_payload("2026-12-15"), sync_ris=True)
     _wait_prior(window)
     assert "已保留" not in _status(window) and "未設定舊片同步資料夾" in _status(window)
+
+
+def test_second_exam_day_from_ris_keeps_the_draft_but_never_looks_normal(window):
+    """The same order is read once more and RIS now names another day. That is a data anomaly, not a
+    correction: the draft stays (the physician decides), marked, until RIS shows the first day again."""
+    window.apply_ris_demographics(window.demo)
+    _wait_prior(window)
+    comparison = window._comparison
+    assert "2024/05/01" in comparison
+    for _ in range(2):  # reading it again does not make the second day the known one
+        window.apply_ris_demographics({**window.demo, "examDate": "2026-12-14"})
+        _wait_prior(window)
+        assert window._comparison == comparison
+        for text in (_status(window), window._prior_note.text()):
+            assert all(part in text for part in ("資料異常", "2026-12-16", "2026-12-14", "人工檢查"))
+    window.apply_ris_demographics(window.demo)
+    _wait_prior(window)
+    assert "資料異常" not in window._prior_note.text() and window._comparison == comparison
+
+
+def test_order_opened_with_an_exam_day_the_nas_does_not_have_is_shown_as_an_anomaly(window):
+    window.apply_ris_demographics({**window.demo, "examDate": "2026-12-14"})
+    _wait_prior(window)
+    assert window._comparison == ""
+    assert "資料異常" in _status(window) and "2026-12-16" in window._prior_note.text()
+
+
+def test_anomaly_is_said_next_to_a_report_written_by_hand_too(window):
+    window.apply_ris_demographics({**window.demo, "examDate": "2026-12-14"})
+    window._report_manual_override = True
+    _wait_prior(window)
+    assert "資料異常" in window._prior_note.text()
+
+
+def test_second_exam_day_of_one_order_does_not_follow_to_the_next(window):
+    window.apply_ris_demographics(window.demo)
+    _wait_prior(window)
+    window.apply_ris_demographics({**window.demo, "accessionNo": "MG-000002"})
+    _wait_prior(window)
+    assert "2022/03/03" in window._comparison and "資料異常" not in window._prior_note.text()

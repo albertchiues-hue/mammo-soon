@@ -75,6 +75,7 @@ from app.ui_theme_color import (
     repolish,
 )
 from bridge import mammo_ris_inject
+from bridge.prior_comparison import Lookup
 from workstation.clipboard_win import get_clipboard_text, set_clipboard_text
 from workstation.serial_link import list_serial_ports, normalize_port_setting
 from workstation.schema import (
@@ -454,6 +455,8 @@ class RightPcMainWindow(QWidget):
         self._date_notice = ""  # shown while the draft is read again; the result completes it
         self._order_name = ""
         self._ris_exam_day = ""  # RIS date of the exam in the fields; the date field may show another
+        self._first_exam_day = ""  # the first one RIS gave for this order; it never has a second one
+        self._exam_anomaly = ""
         self._prior_loader = ComparisonLoader(self, self._apply_prior)
         # The draft belongs to the patient and accession. The exam date is not part of
         # that identity: the left workstation's OCR date may differ from RIS, and a
@@ -1057,7 +1060,7 @@ class RightPcMainWindow(QWidget):
         }
 
     def _invalidate_prior(self):
-        self._ris_exam_day = ""
+        self._ris_exam_day = self._first_exam_day = self._exam_anomaly = ""
         self._prior_loader.cancel()
         self._prior_loading = False
         self._prior_verified = None
@@ -1093,20 +1096,24 @@ class RightPcMainWindow(QWidget):
         self._prior_loading = False
         notice, self._date_notice = self._date_notice, ""
         kept = self._prior_verified
+        if self._exam_anomaly:  # whatever the shared folder says about the second one
+            result = Lookup(self._exam_anomaly, verified=False, exam_conflict=True)
         if not result.verified and kept is not None and kept.block:
-            # Reading the same case again failed. That says nothing against what was read before
-            self._prior_note.setText("　".join(filter(None, [
-                "無法重新核對助理資料，保留先前讀到的備稿，請人工核對", kept.reference])))
+            # Reading the same case again failed, or its exam day is in doubt. The draft that was read
+            # before stays, but it must not look checked
+            why = result.message if result.exam_conflict else "無法重新核對助理資料"
+            text = f"{why}，保留先前讀到的備稿，請人工核對"
+            self._prior_note.setText("　".join(filter(None, [text, kept.reference])))
             self._prior_note.show()
-            if notice:
-                self._set_status(f"{notice}無法重新核對助理資料，保留先前讀到的備稿，請人工核對。", "warning")
+            if notice or result.exam_conflict:
+                self._set_status(f"{notice}{text}。", "warning")
             return
         if result.verified:
             self._prior_verified = result
-        if notice:
+        if notice or result.exam_conflict:
             self._set_status(notice + self._draft_outcome(result, kept), "warning")
         message = result.message
-        if self._report_manual_override:
+        if self._report_manual_override and not result.exam_conflict:
             message = "保留現有報告，請確認比較段"
         self._prior_note.setText("　".join(filter(None, [message, result.reference])))
         self._prior_note.show()
@@ -1371,6 +1378,10 @@ class RightPcMainWindow(QWidget):
         self._set_ris_remark(str(demo.get("remark") or "").strip())
         self._check_order(demo)
         self._ris_exam_day = mammo_ris_inject.normalize_ris_date(demo.get("examDate"))
+        self._first_exam_day = self._first_exam_day or self._ris_exam_day
+        self._exam_anomaly = (
+            f"資料異常：同一檢單的 RIS 檢查日期由 {self._first_exam_day} 變為 {self._ris_exam_day}，請人工檢查 RIS"
+            if self._ris_exam_day and self._ris_exam_day != self._first_exam_day else "")
         self._prior_loading = True
         self._prior_loader.load(ris_pid, ris_acc, str(demo.get("examDate") or ""))
 

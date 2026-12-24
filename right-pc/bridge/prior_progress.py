@@ -25,15 +25,16 @@ def monthly(snapshots):
     return totals
 
 
-def match_rows(rows, snapshots, errors):
+def match_rows(rows, snapshots, errors, moved=()):
+    """`errors` and `moved` as the review list has them, see prior_review.check."""
     for row in rows:
         case = sync.Case.identify(row.pid, row.acc, row.exam)
         snap = snapshots.get(case.key)
         done = None
-        if case.key in errors:
-            state = NAS_ERROR
-        elif snap and snap.case != case:
+        if case.key in moved or (snap and snap.case != case):
             state = DAY_MOVED
+        elif case.key in errors:
+            state = NAS_ERROR
         elif snap and snap.completion:
             state, done = "已完成", snap.completion
         elif snap:
@@ -117,7 +118,7 @@ class ProgressWindow:
         def load():
             records = review.load_all()
             snapshots, errors = sync.scan(self.folder)
-            return monthly(snapshots), list(match_rows(records, snapshots, errors)), len(errors)
+            return monthly(snapshots), list(match_rows(records, *review.check(self.folder, records))), len(errors)
 
         def show(data):
             self.totals, self.rows, invalid = data
@@ -141,8 +142,10 @@ class ProgressWindow:
     def render(self, event=None):
         self.tree.delete(*self.tree.get_children())
         completed = sum(row[3] == "已完成" for row in self.rows)
+        moved = sum(row[3] == DAY_MOVED for row in self.rows)
         for row in sorted(self.rows, key=lambda r: r[self.column], reverse=self.descending):
             if self.view.get() in ("全部", row[3], row[4]) or (self.view.get() == "待處理" and row[3] == "未署名"):
                 self.tree.insert("", "end", values=row, tags=(row[3],))
         self.status.set(f"名單共 {len(self.rows)} 筆　已完成 {completed} 筆　目前顯示 {len(self.tree.get_children())} 筆"
+                        + (f"　{DAY_MOVED} {moved} 筆（資料異常），請人工檢查" if moved else "")
                         if self.rows else "本機沒有名單。整體完成進度請看 RIS 暫存狀態。")

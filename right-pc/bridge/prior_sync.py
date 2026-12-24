@@ -274,7 +274,12 @@ def scan(folder: Path, cases: list[Case] | None = None) -> tuple[dict[str, Snaps
 
 
 def publish(folder: Path, base: Snapshot, result: Result, *, assistant: str = "") -> Snapshot:
+    from . import exam_day
+    from . import handoff_store as store
+
     result.validate(base.case)
+    known = store.listing(folder)
+    exam_day.require(folder, base.case, known)  # also when nothing would change: that is no success either
     if read(folder, base.case) != base:
         raise Conflict("已有更新，請重新載入並核對。")
     completion = base.completion
@@ -288,9 +293,7 @@ def publish(folder: Path, base: Snapshot, result: Result, *, assistant: str = ""
     data = _encode(snapshot)
     if len(data) > LIMIT or snapshot.revision > 99999999:
         raise ValueError("資料超出上限，未發布。")
-    from . import exam_day
-
-    exam_day.hold(folder, base.case)  # the exam day may have been corrected since this was loaded
+    exam_day.register(folder, base.case, known)
     try:
         _publish(_path(folder, base.case.key, snapshot.revision), data)
     except FileExistsError:
