@@ -458,7 +458,8 @@ class RightPcMainWindow(QWidget):
         self._current_prior_case: tuple[str, str, int] | None = None
         self._claimed_case: tuple[str, str, int] | None = None  # what the last RIS write was for
         self._handoff_recorder = handoff_progress.Recorder()
-        self._claimed_acc = ""  # the RIS screen's accession of that order
+        self._claimed_order: dict[str, str] | None = None  # verifiedOrder of that write, None without proof
+        self._form_order: dict[str, str] | None = None  # verifiedOrder the form was last synced with
         self._imaged_side = ""
         self._side_automatic = False  # filled in from the draft, not chosen by the physician
         self._mastectomy = ()
@@ -1224,6 +1225,7 @@ class RightPcMainWindow(QWidget):
 
     def _clear_patient_and_report_for_new_case(self) -> None:
         cfg = self._get_config()
+        self._form_order = None
         self._invalidate_prior()
         self.clear_findings()
         for item_num, chk in self._assoc_checks.items():
@@ -1329,9 +1331,11 @@ class RightPcMainWindow(QWidget):
     def _check_order(self, demo: dict[str, Any]) -> bool:
         pid = mammo_ris_inject.normalize_pid(self._pid_field.text())
         acc = self._acc_field.text().strip()
+        order = demo.get("verifiedOrder")
         matches = (demo.get("ok") and pid and acc
                    and pid == mammo_ris_inject.normalize_pid(demo.get("patientId"))
-                   and mammo_ris_inject.same_accession(acc, demo.get("accessionNo")))
+                   and (acc in (order["acc"], order["image"]) if order else
+                        mammo_ris_inject.same_accession(acc, demo.get("accessionNo"))))
         name = str(demo.get("orderName") or "").strip() if matches else ""
         if name != self._order_name:
             self._order_name = name
@@ -1414,9 +1418,14 @@ class RightPcMainWindow(QWidget):
         cur_acc = self._acc_field.text().strip()
         patient_changed = patient_changed or bool(
             cur_acc and ris_acc and not mammo_ris_inject.same_accession(cur_acc, ris_acc))
+        # Two orders whose accessions differ only by the PACS suffix are still two orders.
+        order, before = demo.get("verifiedOrder"), self._form_order
+        patient_changed = patient_changed or bool(
+            cur_pid and order and before and (order["pid"], order["acc"]) != (before["pid"], before["acc"]))
         if patient_changed:
             self._clear_patient_and_report_for_new_case()
 
+        self._form_order = dict(order) if order else None
         self._pid_field.setText(ris_pid)
         if ris_acc:
             self._acc_field.setText(ris_acc)
@@ -1687,6 +1696,17 @@ class RightPcMainWindow(QWidget):
             if cb is not None:
                 cb.setText(text)
 
+    def _other_order(self, demo: dict[str, Any]) -> str:
+        """Why the form is not provably about the order RIS shows now, or "". Before any claim."""
+        order = demo.get("verifiedOrder") if handoff_progress.ris_case(demo) else None
+        if order is None:
+            return ""  # no proof at all: _claim_ris asks about that
+        acc, synced = self._acc_field.text().strip(), self._form_order
+        if (acc and acc not in (order["acc"], order["image"])) or (
+                synced and any(synced[k] != order[k] for k in ("pid", "acc", "exam"))):
+            return f"RIS 目前檢單 {order['acc']} 與表單不同，未注入，請重新同步 RIS 後核對報告"
+        return ""
+
     def _claim_ris(self, loader, shown, demo, parent=None) -> bool:
         """Freeze the assistant's automatic temp-save before writing; ask when one may be running.
 
@@ -1694,7 +1714,7 @@ class RightPcMainWindow(QWidget):
         is what RIS shows right now: that is the case being written, whatever was loaded before.
         """
         case = handoff_progress.ris_case(demo)
-        self._claimed_case, self._claimed_acc = None, demo["verifiedOrder"]["acc"] if case else ""
+        self._claimed_case, self._claimed_order = None, dict(demo["verifiedOrder"]) if case else None
         if case is None:
             problem = handoff_progress.claim("", "")
         else:
@@ -1718,8 +1738,8 @@ class RightPcMainWindow(QWidget):
         def listed(name):
             return "\n".join(f"　{line.strip()}" for line in res_dict.get(name) or []) or "　（無）"
 
-        return (f"RIS 的 Exam 欄（{int(res_dict.get('existingLen') or 0)} 字）可能是助理暫存的內容，"
-                "且無法確認沒有人在 RIS 修改過，不會自動取代。請先在 RIS 核對。\n\n"
+        return (f"RIS 的 Exam 欄（{int(res_dict.get('existingLen') or 0)} 字）可能有助理暫存或人工輸入的內容，"
+                "無法確認沒有人在 RIS 修改過，不會自動取代。請先在 RIS 核對。\n\n"
                 "選「移除暫存範本，保留上方其他文字」時：\n"
                 f"保留在正式報告上方的文字：\n{listed('keptLines')}\n"
                 f"移除的文字（另含兩句預設陰性範本）：\n{listed('removedLines')}\n"
@@ -1803,19 +1823,21 @@ class RightPcMainWindow(QWidget):
         ris_msg = ""
         ris_tone = "success"
         inject = self._update_ris_gate_ui() and self._auto_ris_chk.isChecked()
-        if inject and not self._claim_ris(self._prior_loader, self._current_prior_case,
-                                          self._read_ris_demographics()):
+        shown = self._read_ris_demographics() if inject else {}
+        other = self._other_order(shown)
+        if other:
+            ris_msg, ris_tone = other, "warning"
+        elif inject and not self._claim_ris(self._prior_loader, self._current_prior_case, shown):
             ris_msg = "已取消注入 RIS"
             ris_tone = "warning"
         elif inject:
             staged = handoff_progress.staged_texts(self._claimed_case)
-            # The very order that was claimed, also when the form names none or its PACS form.
-            order = pinfo["accessionNumber"]
-            if self._claimed_acc and (not order or mammo_ris_inject.same_accession(order, self._claimed_acc)):
-                order = self._claimed_acc
+            # The very order that was claimed and no other, now and after a question.
+            order = self._claimed_order
+            exact = {"verified_order": order} if order else {}
             inj = self._inject_ris(report_txt, pinfo["patientId"], mode="mammo_replace",
-                                   expected_accession=order or None,
-                                   **({"staged": staged} if staged else {}))
+                                   expected_accession=order["acc"] if order else pinfo["accessionNumber"] or None,
+                                   **({"staged": staged} if staged else {}), **exact)
             if not inj.ok and inj.error in mammo_ris_inject.CHOICE_ERRORS:
                 d = inj.to_dict()
                 next_mode = self._prompt_anchor_not_found(d)
@@ -1826,6 +1848,7 @@ class RightPcMainWindow(QWidget):
                         mode=next_mode,
                         expected_accession=d.get("risAccession") or None,
                         expected_existing_hash=d.get("existingHash") or None,
+                        **exact,
                     )
                 else:
                     ris_msg = "已取消注入 RIS"

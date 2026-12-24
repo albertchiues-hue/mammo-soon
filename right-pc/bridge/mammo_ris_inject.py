@@ -10,8 +10,9 @@ Safety & replacement rules:
   * When the RIS Exam box contains the default negative mammography boilerplate:
       > No evident mass lesion, suspicious calcification, architectural distortion are identified.
       > Small lymph nodes in the bilateral axilla, benign finding is considered.
-    those two lines and all text below them are replaced by the structured report,
-    keeping any header/clinical lines above them intact.
+    those two lines are replaced by the structured report, keeping any header/clinical lines
+    above them intact. Text below them, or an answer above them that the report does not repeat,
+    may have been typed by somebody: then the physician is asked first.
   * If the Exam box is empty, it is filled directly.
   * If the Exam box is non-empty and the two-line anchor is missing, nothing is
     written automatically; the caller gets ANCHOR_NOT_FOUND (with hasLine1 and
@@ -20,8 +21,11 @@ Safety & replacement rules:
     whole while it is exactly what the assistant staged, by the fingerprints kept at the
     temp-save (handoff_store.staged_texts), which the caller passes. Everything else that may
     come from a temp-save gives STAGED_TEXT_EDITED and the physician decides (replace_staged /
-    replace_all / append): text that differs from a known fingerprint, any text when a
-    fingerprint is missing or unreadable, and text that looks staged without one.
+    replace_all / append): text that differs from a known fingerprint, text that looks staged
+    without one, and, when a fingerprint is missing or unreadable, any text but the complete RIS
+    template with nothing filled in.
+  * With `verified_order` the write goes to exactly that order or nowhere: patient ID, accession
+    and exam day are compared without any tolerance, last on the Swing EDT.
 """
 
 from __future__ import annotations
@@ -70,7 +74,9 @@ ERROR_MESSAGES: Dict[str, str] = {
     "REPORT_EDITOR_NOT_FOUND": "找不到 RIS 的 Exam 輸入欄，請先在 RIS 開啟該筆報告",
     "REPORT_EDITOR_NOT_EDITABLE": "RIS 的 Exam 欄目前無法編輯",
     "ANCHOR_NOT_FOUND": "RIS Exam 欄已有內容，且未偵測到預設兩句陰性範本",
-    "STAGED_TEXT_EDITED": "RIS Exam 欄可能是助理暫存的內容，且無法確認未經修改，未自動取代",
+    "STAGED_TEXT_EDITED": "RIS Exam 欄可能有助理暫存或人工輸入的內容，無法確認可以移除，未自動取代",
+    "ORDER_CHANGED": "RIS 目前檢單與核對時不同，未寫入，請重新同步",
+    "WRITTEN_UNCONFIRMED": "RIS 已寫入，但無法確認寫入的是核對過的檢單：請立即在 RIS 回查 Exam 欄內容，勿直接存檔或重試",
     "RIS_INSTANCE_CHANGED": "RIS 在核對期間重新啟動或換了視窗程式，已取消注入，請重新操作",
     "READ_ONLY_MODE": "RIS 外掛為唯讀模式",
     "EDT_TIMEOUT": "RIS 忙碌中沒有回應，未寫入，請再試一次",
@@ -207,6 +213,32 @@ def _looks_staged(prefix: list[str]) -> bool:
             and any(re.fullmatch(_COMPARISON, line) for line in lines))
 
 
+# The RIS template as RIS fills it in: its comparison row has no date and no single reason is chosen.
+_BLANK_ANSWER = re.compile(r"20//\s*:?|comparison with previous study: no 第一次篩檢/無法取得舊片/無法獲知是否有舊片yes:")
+_ANSWER = re.compile(r"(?!20//\s*:?$)20\d{0,2}/\d{0,2}/\d{0,2}.*|comparison with previous study: no (?:第一次篩檢|無法取得舊片|無法獲知是否有舊片)")
+
+
+def _untouched_template(lines: list[str], idx: int) -> bool:
+    """The complete RIS template with nothing filled in: the one text that is safe without any records."""
+    above = [line for line in map(_norm_boilerplate_line, lines[:idx]) if line]
+    native = [line for line in above if re.fullmatch(_OLD_DENSITY, line) or _BLANK_ANSWER.fullmatch(line)]
+    rest = [line for line in above if line not in native
+            and not re.fullmatch(_OPENING, line) and not re.fullmatch(_COMPARISON, line)]
+    return (bool(native) and not _below_anchor(lines, idx)
+            and not any(_ANSWER.fullmatch(line) for line in above)
+            and not any(_REPORT_PART.match(line) for line in rest))
+
+
+def _answers_lost(above: list[str], kept: list[str], report: str) -> bool:
+    """Whether a date or reason somebody filled in above would go without standing in the report."""
+    def plain(line):
+        return re.sub(r"[\s:]", "", _norm_boilerplate_line(line))
+
+    new = {plain(line) for line in report.split("\n")}
+    return any(line not in kept and _ANSWER.fullmatch(_norm_boilerplate_line(line)) and plain(line) not in new
+               for line in above)
+
+
 def _above_staged(lines: list[str], marks) -> Optional[list[str]]:
     """The lines above the text the assistant staged, when it still stands there unchanged up to the end."""
     from .handoff_store import UNKNOWN_TEXT, text_mark
@@ -288,12 +320,15 @@ def staged_edit_lines(existing_text: str) -> tuple[list[str], list[str]]:
 def replace_mammo_boilerplate(
     existing_text: str, new_report: str, staged=()
 ) -> Tuple[Optional[str], str, int, bool]:
-    """Replace the two boilerplate lines and everything below them with new_report.
+    """Replace the two boilerplate lines, and the template lines above that new_report has itself.
 
+    Never on its own account text that somebody typed: see STAGED_TEXT_EDITED in the module notes.
     `staged` holds the fingerprints of what the assistant temp-saved for this case (see
     handoff_store.staged_texts): () only when it is certain that nothing was.
     Returns (merged_text_or_None, status_or_action, anchor_idx, has_line1).
     """
+    from .handoff_store import UNKNOWN_TEXT
+
     clean_new = (new_report or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     if not clean_new.strip():
         return None, "EMPTY_TEXT", -1, False
@@ -311,14 +346,17 @@ def replace_mammo_boilerplate(
         prefix = _trimmed(prefix)
         if any(_REPORT_PART.match(_norm_boilerplate_line(line)) for line in prefix):
             return None, "STAGED_TEXT_EDITED", idx, True
-    elif staged or _looks_staged(lines[:idx]):
-        # Something was or may have been temp-saved and this is not provably that text. What was
-        # changed does not matter: nobody can tell what would be lost, so the physician looks.
-        return None, "STAGED_TEXT_EDITED", idx, True
-    elif not has_both:
-        return None, "ANCHOR_NOT_FOUND", idx, True
     else:
+        native = has_both and _untouched_template(lines, idx)
+        if not (native and set(staged) <= {UNKNOWN_TEXT}) and (staged or _looks_staged(lines[:idx])):
+            # Something was or may have been temp-saved and this is not provably that text. What was
+            # changed does not matter: nobody can tell what would be lost, so the physician looks.
+            return None, "STAGED_TEXT_EDITED", idx, True
+        if not has_both:
+            return None, "ANCHOR_NOT_FOUND", idx, True
         prefix = _preserve_clinical_lines(lines[:idx], clean_new)
+        if _below_anchor(lines, idx) or _answers_lost(lines[:idx], prefix, clean_new):
+            return None, "STAGED_TEXT_EDITED", idx, True  # typed by somebody, whoever that was
     merged = ("\n".join(prefix) + "\n" + clean_new) if prefix else clean_new
     return merged, "replaced_boilerplate", idx, True
 
@@ -831,6 +869,16 @@ def report_text_hash(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
+def _read_order(sel: Dict[str, str], endpoint: Tuple[int, str]) -> Tuple[Dict[str, Any], Any]:
+    """(raw worklist row reply, the one order that screen and row prove or None)."""
+    from .ris_follow import verify
+
+    row = _request("read_worklist_row", timeout=3.0, endpoint=endpoint,
+                   patientPath=sel.get("patientPath"), accessionPath=sel.get("accessionPath"))
+    reading = verify(row)
+    return row, reading.target if reading.ok else None
+
+
 def inject_mammo_report(
     text: str,
     expected_patient_id: str,
@@ -838,6 +886,7 @@ def inject_mammo_report(
     expected_accession: Optional[str] = None,
     expected_existing_hash: Optional[str] = None,
     staged=(),
+    verified_order: Optional[Dict[str, str]] = None,
 ) -> InjectResult:
     """Inject structured mammo report into RIS Exam box after verifying Patient ID.
 
@@ -848,6 +897,14 @@ def inject_mammo_report(
     overwrite/append approval to the exam and contents they were shown. ``staged`` holds the
     fingerprints of what the assistant temp-saved for this case, see replace_mammo_boilerplate.
     Every command goes to one and the same agent; a RIS that restarted meanwhile stops the write.
+
+    ``verified_order`` is the ``verifiedOrder`` of read_ris_patient_demographics that the caller
+    claimed. With it nothing is taken as equal that is not the same text: the screen has to show
+    exactly that patient ID and accession, the worklist row has to prove the same examination right
+    before the write, and the agent (from v17) proves it once more in the same Swing event. Older
+    agents compare more loosely there, so their answer is compared afterwards; when it names another
+    order the result is WRITTEN_UNCONFIRMED, never a success. Without it a PACS form of the
+    accession is only accepted when the worklist row shows that pair.
 
     Modes:
       - ``mammo_replace`` (default): replace the 2 boilerplate lines and all text below them,
@@ -893,6 +950,9 @@ def inject_mammo_report(
         return _fail(code, state)
 
     actual_pid = str(state.get("patientId") or "").strip()
+    shown = {"actualPatientId": actual_pid, "actualAccession": str(state.get("accessionNo") or "").strip()}
+    if verified_order and (actual_pid, shown["actualAccession"]) != (verified_order["pid"], verified_order["acc"]):
+        return _fail("ORDER_CHANGED", shown, extra=f"核對時 {verified_order['acc']} / RIS {shown['actualAccession'] or '空白'}")
     if not normalize_pid(actual_pid) or normalize_pid(pid) != normalize_pid(actual_pid):
         return _fail(
             "PATIENT_MISMATCH",
@@ -908,14 +968,21 @@ def inject_mammo_report(
     actual_acc = str(state.get("accessionNo") or "").strip()
     # Only the initial check may use a PACS accession. Pin writes and retries to RIS.
     write_acc = actual_acc or (expected_accession or "").strip()
-    if expected_accession and actual_acc and expected_accession.strip().upper() != actual_acc.upper() and (
-        expected_existing_hash is not None or not same_accession(expected_accession.upper(), actual_acc.upper())
-    ):
-        return _fail(
-            "ACCESSION_MISMATCH",
-            {"actualPatientId": actual_pid, "actualAccession": actual_acc},
-            extra=f"核對時 {expected_accession.strip()} / RIS {actual_acc}",
-        )
+    wanted = (expected_accession or "").strip().upper()
+    if wanted and actual_acc and wanted != actual_acc.upper():
+        paired = False
+        if not verified_order and expected_existing_hash is None and same_accession(wanted, actual_acc.upper()):
+            try:  # the suffix alone proves nothing, the pair has to stand in the worklist row
+                _row, target = _read_order(sel, endpoint)
+            except Exception:
+                target = None
+            paired = target is not None and target.acc == actual_acc and wanted == target.image.upper()
+        if not paired:
+            return _fail(
+                "ACCESSION_MISMATCH",
+                shown,
+                extra=f"核對時 {expected_accession.strip()} / RIS {actual_acc}",
+            )
     if expected_existing_hash and expected_existing_hash != existing_hash:
         return _fail(
             "REPORT_CHANGED",
@@ -973,7 +1040,17 @@ def inject_mammo_report(
         action = "appended"
         ris_mode = "append"
 
+    exact: Dict[str, Any] = {}
     try:
+        if verified_order:
+            row, target = _read_order(sel, endpoint)
+            if target is None or (target.pid, target.acc, target.exam) != tuple(
+                    verified_order[k] for k in ("pid", "acc", "exam")):
+                return _fail("ORDER_CHANGED", shown)
+            raw, image = str(row.get("rawAccessNo") or ""), str(row.get("imageAccessNo") or "")
+            if "insert_exact_order" in (ping.get("capabilities") or []) and (raw or image):
+                exact = {"order": {"patientId": target.pid, "accessionNo": target.acc, "examDate": target.exam,
+                                   "rawAccessNo": raw, "imageAccessNo": image}}
         if read_endpoint() != endpoint:
             return _fail("RIS_INSTANCE_CHANGED")
         resp = _request(
@@ -992,6 +1069,7 @@ def inject_mammo_report(
             expectedText=existing_text,
             requireExpectedText=True,
             requireIds=False,
+            **exact,
         )
     except Exception as exc:
         return _fail("BRIDGE_NOT_RUNNING", extra=str(exc))
@@ -1000,6 +1078,10 @@ def inject_mammo_report(
         resp_copy = dict(resp)
         resp_copy["action"] = action
         resp_copy["existingLen"] = len(existing_text)
+        if verified_order and (resp.get("orderVerified") is not True if exact else (
+                (str(resp.get("actualPatientId") or ""), str(resp.get("actualAccession") or ""))
+                != (verified_order["pid"], verified_order["acc"]))):
+            return _fail("WRITTEN_UNCONFIRMED", resp_copy)
         return InjectResult(
             ok=True,
             message="已注入 RIS Exam 欄，請在 RIS 確認後自行存檔／送出",

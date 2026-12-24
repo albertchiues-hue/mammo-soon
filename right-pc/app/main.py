@@ -464,6 +464,13 @@ class RightPcController:
         """Same patient and order; the RIS row may give the PACS form of the screen's accession."""
         return bool(a and b and a[0] == b[0] and mammo_ris_inject.same_accession(a[1], b[1]))
 
+    @staticmethod
+    def _same_order(now, opened, acc):
+        """With proof of the order in hand, only that very order counts, not one with a similar accession."""
+        if not now:
+            return not opened
+        return now["acc"] == acc and (not opened or all(now[k] == opened[k] for k in ("pid", "acc", "exam")))
+
     def _close_screening(self):
         if self._benign_dialog is not None:
             self._benign_dialog.reject()
@@ -487,7 +494,8 @@ class RightPcController:
             return False
         current = mammo_ris_inject.read_ris_patient_demographics()
         if (not self._same_exam(self._exam_key(current), case) or current.get("examDate") != demo.get("examDate")
-                or current.get("orderName") != demo.get("orderName")):
+                or current.get("orderName") != demo.get("orderName")
+                or not self._same_order(current.get("verifiedOrder"), demo.get("verifiedOrder"), original["accessionNo"])):
             self._close_screening()
             self._QMessageBox.warning(self.window, APP_TITLE, "RIS 檢查已變動，請重新開啟。")
             return False
@@ -499,6 +507,7 @@ class RightPcController:
             return False
 
         staged = handoff_progress.staged_texts(self.window._claimed_case)
+        order = self.window._claimed_order
 
         def write(mode):
             self._poll_clipboard()
@@ -507,6 +516,7 @@ class RightPcController:
             return mammo_ris_inject.inject_mammo_report(
                 text, original["patientId"], mode=mode, expected_accession=original["accessionNo"],
                 expected_existing_hash=original["existingHash"], **({"staged": staged} if staged else {}),
+                **({"verified_order": order} if order else {}),
             )
 
         result = write("mammo_replace")

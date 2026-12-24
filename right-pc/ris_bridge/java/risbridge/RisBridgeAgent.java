@@ -70,7 +70,7 @@ import javax.swing.text.JTextComponent;
  */
 public class RisBridgeAgent {
 
-    private static final int AGENT_VERSION = 16;
+    private static final int AGENT_VERSION = 17;
     /** The worklist row may carry the PACS image form: the screen accession with this suffix. */
     private static final String PACS_SUFFIX = "001";
     private static boolean started = false;
@@ -1107,6 +1107,19 @@ public class RisBridgeAgent {
             result.put("ok", Boolean.FALSE);
             result.put("error", "REPORT_EDITOR_CHANGED");
             return;
+        }
+        // The caller claimed one order: the panel that holds this editor must show exactly that one,
+        // on the screen and in its worklist row, in the same event as the write below.
+        if (req.get("order") != null) {
+            String problem = req.get("order") instanceof Map
+                ? exactOrderProblem((Map) req.get("order"), tc, patComp, accComp) : "ORDER_INVALID";
+            if (problem.length() > 0) {
+                result.put("ok", Boolean.FALSE);
+                result.put("error", "ORDER_CHANGED");
+                result.put("reason", problem);
+                return;
+            }
+            result.put("orderVerified", Boolean.TRUE);
         }
         result.put("reportPath", repComp.path);
         result.put("caption", findCaption(tc));
@@ -2190,6 +2203,7 @@ public class RisBridgeAgent {
         out.add("raw_accession");
         out.add("probe_staging");
         if (!isReadOnly()) {
+            out.add("insert_exact_order"); // insert_text checks "order" against the screen and the worklist row
             out.add("stage_full_draft"); // the whole text into a blank Exam; "stage_draft" was the comparison only
             out.add("stage_verified_editor"); // only into the editor the verified profile names
         }
@@ -3198,6 +3212,36 @@ public class RisBridgeAgent {
         }
         CompRecord pat = findFieldByPathOrLabel(comps, run.patientPath, PATIENT_LABELS);
         CompRecord acc = findFieldByPathOrLabel(comps, run.accessionPath, ACCESSION_LABELS);
+        String problem = orderProblem(panel, pat, acc, run.pid, run.acc, run.rawAcc, run.imageAcc, run.exam, false);
+        if (problem.length() == 0) {
+            run.panel = panel;
+        }
+        return problem;
+    }
+
+    /** The same check for insert_text, on the report panel that holds the editor. */
+    private static String exactOrderProblem(Map order, Component editor, CompRecord pat, CompRecord acc) {
+        String[] keys = new String[] { "patientId", "accessionNo", "examDate", "rawAccessNo", "imageAccessNo" };
+        for (int i = 0; i < keys.length; i++) {
+            if (!(order.get(keys[i]) instanceof String) || (i < 3 && asText(order.get(keys[i])).length() == 0)) {
+                return "ORDER_INVALID";
+            }
+        }
+        Component panel = editor;
+        while (panel != null && !isReportMainPanelClass(panel)) {
+            panel = panel.getParent();
+        }
+        if (panel == null) {
+            return "REPORT_PANEL_NOT_FOUND";
+        }
+        return orderProblem(panel, pat, acc, asText(order.get(keys[0])), asText(order.get(keys[1])),
+            asText(order.get(keys[3])), asText(order.get(keys[4])), asText(order.get(keys[2])), true);
+    }
+
+    /** `absentIsBlank`: a row without one of the two accession attributes counts as one that leaves it blank. */
+    private static String orderProblem(Component panel, CompRecord pat, CompRecord acc, String wantPid,
+                                       String wantAcc, String wantRaw, String wantImage, String wantExam,
+                                       boolean absentIsBlank) {
         if (pat == null || acc == null || !SwingUtilities.isDescendingFrom(pat.comp, panel)
             || !SwingUtilities.isDescendingFrom(acc.comp, panel)) {
             return "TARGET_NOT_FOUND";
@@ -3206,20 +3250,23 @@ public class RisBridgeAgent {
         if (row == null) {
             return "ROW_NOT_FOUND";
         }
-        if (!run.pid.equals(extractFieldValue(pat, PATIENT_LABELS))
-            || !run.pid.equals(readRowAttrStrict(row, "Patno"))) {
+        if (!wantPid.equals(extractFieldValue(pat, PATIENT_LABELS))
+            || !wantPid.equals(readRowAttrStrict(row, "Patno"))) {
             return "PATIENT_MISMATCH";
         }
         String raw = readRowAttrStrict(row, "Accessno");
         String image = readRowAttrStrict(row, "Imageaccessno");
-        if (!run.acc.equals(extractFieldValue(acc, ACCESSION_LABELS)) || !run.rawAcc.equals(raw)
-            || !run.imageAcc.equals(image) || !namesOrder(raw, run.acc) || !namesOrder(image, run.acc)) {
+        if (absentIsBlank) {
+            raw = raw != null ? raw : "";
+            image = image != null ? image : "";
+        }
+        if (!wantAcc.equals(extractFieldValue(acc, ACCESSION_LABELS)) || !wantRaw.equals(raw)
+            || !wantImage.equals(image) || !namesOrder(raw, wantAcc) || !namesOrder(image, wantAcc)) {
             return "ACCESSION_MISMATCH";
         }
-        if (!run.exam.equals(normalizeDate(readRowAttrStrict(row, "Examdatedt")))) {
+        if (!wantExam.equals(normalizeDate(readRowAttrStrict(row, "Examdatedt")))) {
             return "EXAM_DATE_MISMATCH";
         }
-        run.panel = panel;
         return "";
     }
 

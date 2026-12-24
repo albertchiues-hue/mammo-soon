@@ -102,23 +102,19 @@ def claim(case_key: str, exam: str, draft_revision: int = 0, *, screen: bool = F
 def staged_texts(claimed, *, timeout: float = 3.0) -> tuple[str, ...]:
     """Fingerprints of what this program temp-saved for the case about to be written.
 
-    `claimed` is (case key, exam day, revision) or None. () only when nothing can have been
-    temp-saved: no shared folder is in use here, or its records say so. When they cannot be read,
-    or the case is not known, store.UNKNOWN_TEXT makes the replacement ask first.
+    `claimed` is (case key, exam day, revision) or None. () only when the shared records of this very
+    case say that nothing was. Without them (no shared folder on this PC, no answer, case not known)
+    another PC may still have temp-saved it, and store.UNKNOWN_TEXT makes the replacement ask first.
     """
     answer: list[tuple[str, ...]] = []
 
     def job():
         try:
             folder = sync.configured_folder()
-            if not folder:
-                answer.append(())
-            elif claimed:
+            if folder and claimed:
                 case = store.resolve(folder, sync.Case(*claimed[:2]))
                 answer.append(store.staged_texts(folder, case))
-        except KeyError:  # no LOCALAPPDATA: nothing was ever set up on this PC
-            answer.append(())
-        except (OSError, ValueError):
+        except (OSError, ValueError, KeyError):  # KeyError: no LOCALAPPDATA
             pass
 
     worker = threading.Thread(target=job, daemon=True)
