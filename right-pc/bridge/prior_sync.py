@@ -288,6 +288,9 @@ def publish(folder: Path, base: Snapshot, result: Result, *, assistant: str = ""
     data = _encode(snapshot)
     if len(data) > LIMIT or snapshot.revision > 99999999:
         raise ValueError("資料超出上限，未發布。")
+    from . import exam_day
+
+    exam_day.hold(folder, base.case)  # the exam day may have been corrected since this was loaded
     try:
         _publish(_path(folder, base.case.key, snapshot.revision), data)
     except FileExistsError:

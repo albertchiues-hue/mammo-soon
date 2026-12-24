@@ -12,7 +12,7 @@ from tkinter import ttk
 from . import prior_theme as theme
 from . import prior_review as review
 from . import prior_sync as sync
-from .prior_review_window import Busy, FONT
+from .prior_review_window import DAY_MOVED, NAS_ERROR, Busy, FONT
 
 
 def monthly(snapshots):
@@ -30,8 +30,10 @@ def match_rows(rows, snapshots, errors):
         case = sync.Case.identify(row.pid, row.acc, row.exam)
         snap = snapshots.get(case.key)
         done = None
-        if case.key in errors or (snap and snap.case != case):
-            state = "NAS 異常"
+        if case.key in errors:
+            state = NAS_ERROR
+        elif snap and snap.case != case:
+            state = DAY_MOVED
         elif snap and snap.completion:
             state, done = "已完成", snap.completion
         elif snap:
@@ -79,7 +81,7 @@ class ProgressWindow:
         bar.pack(fill="x", pady=(0, 10))
         ttk.Label(bar, textvariable=self.source, font=(FONT, 12, "bold")).pack(side="left")
         box = ttk.Combobox(bar, textvariable=self.view, width=10, state="readonly",
-                           values=("全部", "待處理", "已完成", "未署名", "NAS 異常", *sync.ASSISTANTS))
+                           values=("全部", "待處理", "已完成", "未署名", DAY_MOVED, NAS_ERROR, *sync.ASSISTANTS))
         box.pack(side="left", padx=12)
         box.bind("<<ComboboxSelected>>", self.render)
         table = ttk.Frame(body)
@@ -89,7 +91,8 @@ class ProgressWindow:
             self.tree.heading(c, text=c, command=lambda i=i: self.sort(i))
             self.tree.column(c, width=w, anchor="center")
         self.tree.tag_configure("已完成", **theme.DONE)
-        self.tree.tag_configure("NAS 異常", **theme.WARN)
+        for state in (DAY_MOVED, NAS_ERROR):
+            self.tree.tag_configure(state, **theme.WARN)
         scroll = ttk.Scrollbar(table, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")

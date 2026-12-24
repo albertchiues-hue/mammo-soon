@@ -12,6 +12,9 @@ strict schema 1-4 encoding). Next to them this module keeps:
 * ms-read-<key>-<rev>.json    physician progress (reading, sent, completed).
 * ms-list-<day>-<rev>.json    the day's worklist index: batch, exam day, order
                               and the hashed case key for every confirmed order.
+* ms-exam-<key>-<rev>.json    the exam day that counts for one order, see
+                              exam_day. All records above need it before they
+                              are written.
 
 Every file is a new version created with an exclusive same-directory rename;
 nothing is ever overwritten. A writer names the revision it read, and a newer
@@ -33,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
+from . import exam_day
 from . import prior_sync as sync
 
 RECORD = re.compile(r"ms-(draft|ris|read)-([0-9a-f]{64})-([0-9]{8})\.json")
@@ -244,6 +248,7 @@ class Listing:
     priors: dict[str, int] = field(default_factory=dict)
     latest: dict[str, dict[str, int]] = field(default_factory=lambda: {k: {} for k in KIND_TYPES})
     lists: dict[str, int] = field(default_factory=dict)  # YYYYMMDD -> newest revision
+    exams: dict[str, int] = field(default_factory=dict)  # case key -> newest revision, see exam_day
 
     def revision(self, kind: str, key: str) -> int:
         return self.latest[kind].get(key, 0)
@@ -269,6 +274,11 @@ def listing(folder: Path) -> Listing:
             if match:
                 day, rev = match.group(1), int(match.group(2))
                 out.lists[day] = max(out.lists.get(day, 0), rev)
+                continue
+            match = exam_day.FILE.fullmatch(name)
+            if match:
+                key, rev = match.group(1), int(match.group(2))
+                out.exams[key] = max(out.exams.get(key, 0), rev)
     return out
 
 
@@ -285,6 +295,10 @@ def _append(folder: Path, record) -> None:
     data = _encode(record)
     if len(data) > LIMIT or record.revision > 99999999:
         raise ValueError("資料超出上限，未發布。")
+    try:
+        exam_day.hold(folder, record.case)
+    except sync.Conflict as exc:
+        raise Conflict(str(exc)) from None
     try:
         sync._publish(_path(folder, kind, record.case.key, record.revision), data)
     except FileExistsError:
@@ -435,17 +449,14 @@ def read_list(folder: Path, day: str, known: Listing | None = None) -> WorkList 
 
 
 def merge_list(base: WorkList | None, day: str, cases: list[sync.Case], *,
-               exams: dict[str, tuple[str, str]] | None = None) -> WorkList:
+               exams: dict[str, str] | None = None) -> WorkList:
     """Merge by order: existing orders keep their number and batch; new ones go last.
 
-    An existing order also keeps its exam day, except the ones in `exams`: case key ->
-    (day the assistant saw in the index, corrected day). Those change only while the index
-    still says what the assistant saw."""
+    `exams`: case key -> the exam day that counts for this order, whatever the index or
+    `cases` say. Without one an existing order keeps the day it has in the index."""
     day = sync.day(day)
-    entries = list(base.entries) if base else []
     exams = exams or {}
-    entries = [replace(e, exam=exams[e.key][1]) if e.key in exams and e.exam == exams[e.key][0] else e
-               for e in entries]
+    entries = [replace(e, exam=exams.get(e.key, e.exam)) for e in (base.entries if base else ())]
     known = {e.key for e in entries}
     batches = base.batches if base else 0
     seq = max((e.seq for e in entries), default=0)
@@ -455,7 +466,7 @@ def merge_list(base: WorkList | None, day: str, cases: list[sync.Case], *,
             continue
         known.add(case.key)
         seq += 1
-        fresh.append(Entry(case.key, case.exam, seq, batches + 1))
+        fresh.append(Entry(case.key, exams.get(case.key, case.exam), seq, batches + 1))
     if fresh:
         batches += 1
     return WorkList(day, (base.revision if base else 0) + 1, tuple(entries + fresh), batches)
@@ -473,38 +484,24 @@ class ExamConflict:
     locked: bool = False
 
 
-def records_fit(folder: Path, case: sync.Case, known: Listing | None = None) -> bool:
-    """Can everything published for this order be read under this exam day? True when there is nothing."""
-    known = known or listing(folder)
-    try:
-        if case.key in known.priors:
-            sync._read_version(folder, case.key, known.priors[case.key], case)
-        read_draft(folder, case, known=known)
-        receipts(folder, case, known)
-        latest(folder, "read", case, known)
-    except ValueError:
-        return False
-    return True
-
-
 def exam_conflicts(folder: Path, work: WorkList, rows) -> list[ExamConflict]:
-    listed, out, known = work.by_key(), {}, None
+    listed, out = work.by_key(), {}
     for r in rows:
         case = sync.Case.identify(r.pid, r.acc, r.exam)
         if case.key in listed and listed[case.key].exam != case.exam:
-            known = known or listing(folder)
-            out[case.key] = ExamConflict(r.pid, r.acc, listed[case.key].exam, case.exam,
-                                         not records_fit(folder, case, known))
-    return list(out.values())
+            out[case.key] = ExamConflict(r.pid, r.acc, listed[case.key].exam, case.exam)
+    days = exam_day.known_days(folder, out) if out else {}
+    return [replace(c, locked=key in days and days[key].final) for key, c in out.items()]
 
 
 LIST_EXAMS_DIFFER = (
-    "筆檢單已在 NAS 當日名單內，但檢查日期與本次匯入不同。NAS 名單仍為原日期，醫師端可能看到舊日期。"
-    "請核對檢查日期後重新匯入名單，並確認更新。"
+    "筆檢單已在 NAS 名單內，但檢查日期與本次匯入不同。NAS 名單仍為原日期，醫師端可能看到舊日期。"
+    "這些檢單在審核清單標示「日期衝突」，不能以新日期發布。請核對檢查日期後重新匯入名單，並確認更新。"
 )
 LIST_EXAMS_LOCKED = (
     "筆檢單的檢查日期與本次匯入不同，但已有以其他檢查日期發布的舊片完成紀錄、備稿或判讀進度，程式未更改名單日期。"
-    "只改名單日期會使原紀錄無法讀取。原紀錄保持不變，請核對 RIS 的檢查日期並人工處理："
+    "只改名單日期會使原紀錄無法讀取。原紀錄保持不變，這些檢單在審核清單標示「日期衝突」，可點選檢視原紀錄，"
+    "不能以新日期發布。請核對 RIS 的檢查日期並人工處理："
 )
 
 
@@ -520,7 +517,7 @@ def exam_warning(conflicts: list[ExamConflict]) -> str:
         lines.append(f"{len(locked)} {LIST_EXAMS_LOCKED}")
         lines += [f"　{c.pid}　{c.acc}　名單 {c.listed}，本次匯入 {c.imported}" for c in locked[:LOCKED_SHOWN]]
         if len(locked) > LOCKED_SHOWN:
-            lines.append(f"　其餘 {len(locked) - LOCKED_SHOWN} 筆請見審核清單中標示「NAS 異常」的列。")
+            lines.append(f"　其餘 {len(locked) - LOCKED_SHOWN} 筆請見審核清單中標示「日期衝突」的列。")
     return "\n".join(lines)
 
 
@@ -572,15 +569,16 @@ def publish_list(folder: Path, day: str, cases: list[sync.Case], attempts: int =
     """Publish the day's index after the assistant confirmed the checked orders.
 
     A peer's concurrent publish is merged, never overwritten. Returns the
-    current index even when nothing new had to be added. For `exams` see
-    merge_list; an order whose records do not fit the corrected day is left out.
+    current index even when nothing new had to be added. `exams`: case key -> (exam
+    day the assistant saw in the index, corrected day), for orders to pass to
+    exam_day.correct; the index always follows the exam day that counts for an order.
     """
+    for key, (seen, corrected) in (exams or {}).items():
+        exam_day.correct(folder, key, seen, corrected)
     for _ in range(attempts):
-        base = read_list(folder, day)
-        known = listing(folder) if exams else None
-        allowed = {key: days for key, days in (exams or {}).items()
-                   if records_fit(folder, sync.Case(key, days[1]), known)}
-        merged = merge_list(base, day, cases, exams=allowed)
+        base = read_list(folder, day)  # first: what counts may only be newer than that
+        days = exam_day.known_days(folder, [case.key for case in cases])
+        merged = merge_list(base, day, cases, exams={key: d.exam for key, d in days.items() if d.exam})
         if base and merged.entries == base.entries:
             return base
         data = _encode_list(merged)

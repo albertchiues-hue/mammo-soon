@@ -64,7 +64,7 @@ def test_first_completion_across_months_and_stations(tmp_path, monkeypatch):
     rows = [batch.Row(r.pid, r.acc, "20261215") for r in (one, two, three, four)]
     rows.append(batch.Row(one.pid, one.acc, "20261216"))
     assert [v[3] for v in progress.match_rows(rows, data, errors)] == [
-        "已完成", "已完成", "未署名", "待處理", "NAS 異常"]
+        "已完成", "已完成", "未署名", "待處理", "日期衝突"]
     for file in tmp_path.iterdir():
         assert one.pid not in file.read_text() and one.acc not in file.read_text()
     next(tmp_path.glob("*-00000003.json")).write_bytes(b"{")

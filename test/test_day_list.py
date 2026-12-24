@@ -9,6 +9,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
+from bridge import exam_day
 from bridge import handoff_store as store
 from bridge import prior_batch as batch
 from bridge import prior_review as review
@@ -146,14 +147,167 @@ def test_drafts_receipts_and_progress_hold_the_exam_day_too(tmp_path, kind) -> N
     assert exams(tmp_path) == ["2026-12-19"]
 
 
-def test_index_may_follow_records_that_already_have_the_corrected_day(tmp_path) -> None:
+def test_nothing_is_published_for_a_corrected_day_before_the_index_has_it(tmp_path) -> None:
     store.publish_day_list(tmp_path, day_rows()[:1], DAY)
     corrected = later(day_rows()[:1], "20261218")
-    finish(tmp_path, corrected[0])
+    with pytest.raises(exam_day.ExamChanged, match="2026-12-19"):
+        finish(tmp_path, corrected[0])
     (conflict,) = conflicts_of(tmp_path, corrected)
     assert not conflict.locked
     assert store.publish_day_list(tmp_path, corrected, DAY, confirmed=[conflict]) == ""
     assert exams(tmp_path) == ["2026-12-18"]
+    finish(tmp_path, corrected[0])
+
+
+def write_unguarded(folder, row: batch.Row) -> None:
+    """As an earlier version did: a record without the file that fixes its exam day."""
+    case = sync.Case.identify(row.pid, row.acc, row.exam)
+    snapshot = sync.Snapshot(case, 1, sync.Result("first"), sync.Completion(sync.ASSISTANTS[0], "2026-12-19T10:00:00"))
+    sync._publish(sync._path(folder, case.key, 1), sync._encode(snapshot))
+
+
+def test_index_follows_the_records_an_earlier_version_left(tmp_path) -> None:
+    corrected = later(day_rows()[:1], "20261218")
+    store.publish_day_list(tmp_path, day_rows()[:1], DAY)
+    write_unguarded(tmp_path, corrected[0])
+    assert conflicts_of(tmp_path, corrected) == [] and exams(tmp_path) == ["2026-12-18"]
+    (conflict,) = conflicts_of(tmp_path, day_rows()[:1])
+    assert conflict.locked and exams(tmp_path) == ["2026-12-18"]
+
+
+# ---------------------------------------------------------------- P04: correcting and publishing at once
+
+
+def during_next_write(monkeypatch, prefix: str, action) -> None:
+    """Run `action`, another computer, right before this one creates its next file called `prefix`..."""
+    real, done = sync._publish, []
+
+    def publish(target, data, **options) -> None:
+        if target.name.startswith(prefix) and not done:
+            done.append(True)
+            action()
+        real(target, data, **options)
+
+    monkeypatch.setattr(sync, "_publish", publish)
+
+
+def consistent(folder, case: sync.Case) -> bool:
+    """The list names the day under which everything published can be read."""
+    listed = [sync.Case(e.key, e.exam) for e in store.read_list(folder, DAY).entries if e.key == case.key]
+    return sync.scan(folder, listed)[1] == set()
+
+
+@pytest.mark.parametrize("kind", ["prior", "draft", "ris", "read"])
+def test_older_screen_cannot_publish_for_the_day_before_the_correction(tmp_path, kind) -> None:
+    store.publish_day_list(tmp_path, day_rows()[:1], DAY)
+    row, corrected = day_rows()[0], later(day_rows()[:1], "20261218")
+    case = sync.Case.identify(row.pid, row.acc, row.exam)  # on the older screen
+    store.publish_day_list(tmp_path, corrected, DAY, confirmed=conflicts_of(tmp_path, corrected))
+    before = sorted(p.name for p in tmp_path.iterdir())
+    with pytest.raises(sync.Conflict, match="2026-12-18"):
+        if kind == "prior":
+            finish(tmp_path, row)
+        elif kind == "draft":
+            store.publish_draft(tmp_path, case, prior_base=sync.Snapshot(case), draft_base=0,
+                                result=sync.Result("first"), reference=store.Reference(), assistant=sync.ASSISTANTS[0])
+        elif kind == "ris":
+            store.add_receipt(tmp_path, case, 1, "staging", store.new_op(), base=0)
+        else:
+            store.add_progress(tmp_path, case, 0, "reading", base=0)
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    finish(tmp_path, corrected[0])
+
+
+@pytest.mark.parametrize("moment", ["ms-exam-", "ms-list-"])
+def test_record_published_while_the_day_is_being_corrected(tmp_path, monkeypatch, moment) -> None:
+    store.publish_day_list(tmp_path, day_rows()[:1], DAY)
+    corrected, outcome = later(day_rows()[:1], "20261218"), []
+    asked = conflicts_of(tmp_path, corrected)
+
+    def peer() -> None:
+        try:
+            outcome.append(finish(tmp_path, day_rows()[0]))
+        except sync.Conflict:
+            outcome.append(None)
+
+    during_next_write(monkeypatch, moment, peer)
+    left: list[store.ExamConflict] = []
+    assert store.publish_day_list(tmp_path, corrected, DAY, confirmed=asked, conflicts=left) == ""
+    case = sync.Case.identify("0012345", "MG-A1", "20261219")
+    assert consistent(tmp_path, case)
+    if moment == "ms-exam-":  # the record came first: the day stays and the assistant hears why
+        assert outcome == [case] and exams(tmp_path) == ["2026-12-19"] and [c.locked for c in left] == [True]
+    else:
+        assert outcome == [None] and exams(tmp_path) == ["2026-12-18"] and left == []
+
+
+@pytest.mark.parametrize("moment", ["ms-exam-", "ms-prior-"])
+def test_day_corrected_while_a_record_is_being_published(tmp_path, monkeypatch, moment) -> None:
+    store.publish_day_list(tmp_path, day_rows()[:1], DAY)
+    corrected = later(day_rows()[:1], "20261218")
+    asked = conflicts_of(tmp_path, corrected)
+    during_next_write(monkeypatch, moment, lambda: store.publish_day_list(
+        tmp_path, corrected, DAY, confirmed=asked, conflicts=[]))
+    if moment == "ms-exam-":
+        with pytest.raises(exam_day.ExamChanged):
+            finish(tmp_path, day_rows()[0])
+        assert not sync.index(tmp_path) and exams(tmp_path) == ["2026-12-18"]
+    else:
+        assert consistent(tmp_path, finish(tmp_path, day_rows()[0])) and exams(tmp_path) == ["2026-12-19"]
+
+
+def test_many_rounds_of_correcting_and_publishing_at_once_never_disagree(tmp_path) -> None:
+    for number in range(25):
+        folder = tmp_path / str(number)
+        folder.mkdir()
+        store.publish_day_list(folder, day_rows()[:1], DAY)
+        corrected = later(day_rows()[:1], "20261218")
+        asked, go = conflicts_of(folder, corrected), threading.Barrier(2)
+
+        def publish() -> None:
+            go.wait()
+            try:
+                finish(folder, day_rows()[0])
+            except sync.Conflict:
+                pass
+
+        thread = threading.Thread(target=publish)
+        thread.start()
+        go.wait()
+        store.publish_day_list(folder, corrected, DAY, confirmed=asked, conflicts=[])
+        thread.join()
+        assert consistent(folder, sync.Case.identify("0012345", "MG-A1", "20261219"))
+        assert bool(sync.index(folder)) == (exams(folder) == ["2026-12-19"])
+
+
+def test_listing_that_windows_kept_for_a_while_does_not_hide_a_correction(tmp_path, monkeypatch) -> None:
+    store.publish_day_list(tmp_path, day_rows()[:1], DAY)
+    old, corrected = store.listing(tmp_path), later(day_rows()[:1], "20261218")
+    store.publish_day_list(tmp_path, corrected, DAY, confirmed=conflicts_of(tmp_path, corrected))
+    monkeypatch.setattr(store, "listing", lambda _folder: old)
+    with pytest.raises(exam_day.ExamChanged):
+        finish(tmp_path, day_rows()[0])
+
+
+def test_order_of_an_earlier_list_is_asked_about_too(tmp_path) -> None:
+    store.publish_day_list(tmp_path, day_rows()[:1], "2026-12-18")
+    corrected = later(day_rows()[:1], "20261217")
+    (conflict,) = conflicts_of(tmp_path, corrected)
+    assert (conflict.listed, conflict.locked) == ("2026-12-19", False) and exams(tmp_path) == ["2026-12-19"]
+    store.publish_day_list(tmp_path, corrected, DAY, confirmed=[conflict])
+    assert exams(tmp_path) == ["2026-12-17"]
+    finish(tmp_path, corrected[0])
+
+
+def test_damaged_old_list_and_damaged_record_stop_only_what_depends_on_them(tmp_path) -> None:
+    (tmp_path / "ms-list-20261201-00000001.json").write_bytes(b"{")
+    assert store.publish_day_list(tmp_path, day_rows(), DAY) == ""
+    case = finish(tmp_path, day_rows()[0])
+    next(tmp_path.glob("ms-exam-*")).write_bytes(b"{")
+    with pytest.raises(ValueError):
+        sync.publish(tmp_path, sync.read(tmp_path, case), sync.Result("none"))
+    assert store.publish_day_list(tmp_path, day_rows(), DAY) == ""
+    finish(tmp_path, day_rows()[1])
 
 
 def test_only_the_confirmed_exam_days_change_and_only_from_what_was_shown(tmp_path) -> None:
@@ -302,6 +456,117 @@ def test_window_does_not_offer_to_change_a_day_that_has_records(run_batch, tmp_p
     assert store.LIST_EXAMS_LOCKED in warnings[0] and "MG-A1" in warnings[0]
     assert "程式未更改名單日期" in status and "已更新" not in status
     assert exams(nas, date.today().isoformat())[0] == "2026-12-19"
+
+
+class Widget:
+    """Takes everything a Tk widget is told; what the tests look at is kept."""
+
+    def __init__(self) -> None:
+        self.rows, self.options, self.text = {}, {}, ""
+
+    def get_children(self):
+        return tuple(self.rows)
+
+    def delete(self, *items) -> None:
+        self.text = ""
+        for item in items:
+            self.rows.pop(item, None)
+
+    def insert(self, _where, text, *, iid=None, tags=(), values=()) -> None:
+        if iid is None:
+            self.text = text
+        else:
+            self.rows[iid] = (values[3], *tags)
+
+    def configure(self, **options) -> None:
+        self.options.update(options)
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **k: ()
+
+
+@pytest.fixture
+def open_review(tmp_path, monkeypatch):
+    """The real reload() and show() of the review window, reading the local records and the NAS."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+
+    def open_(folder, view="全部"):
+        window = ui.ReviewWindow.__new__(ui.ReviewWindow)
+        window.busy, window.shared_folder = InlineBusy(), lambda: folder
+        window.sort_col, window.descending, window.index, window.dirty, window.top = None, False, None, False, None
+        for name in ("status", "header", "counts", "taken", "manual", "history_note", "warning", "state", "grade",
+                     "history", "review_notice", "view"):
+            setattr(window, name, Var())
+        window.view.set(view)
+        window.surgery = window.mastectomy = window.masses = window.history_buttons = {}
+        for name in ("cases", "priors", "publish_btn", "state_box", "remove_btn", "result_box", "text", "map"):
+            setattr(window, name, Widget())
+        window.draw_sites = lambda: None
+        window.reload(force=True)
+        return window
+
+    return open_
+
+
+def import_rows(folder, rows) -> list[store.ExamConflict]:
+    people = batch.patients(rows)
+    review.save_batch(rows, people, [batch.Outcome(state="none") for _ in people])
+    return conflicts_of(folder, rows)
+
+
+def test_review_shows_a_corrected_day_with_records_as_a_conflict_and_the_old_record(open_review, tmp_path) -> None:
+    """P03: imported again with another day, the completed order must not end as a damaged one."""
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    import_rows(nas, day_rows())
+    finish(nas, day_rows()[0])
+    published = {p.name: p.read_bytes() for p in nas.glob("ms-prior-*")}
+    corrected = later(day_rows()[:1], "20261218") + day_rows()[1:]
+    assert [c.locked for c in import_rows(nas, corrected)] == [True]
+    window = open_review(nas)
+    labels = {window.records[int(i)].acc: row for i, row in window.cases.rows.items()}
+    assert labels == {"MG-A1": ("日期衝突", "warn"), "MG-A2": ("待處理", "")}
+    assert "1 筆檢查日期與 NAS 不同，需要人工處理" in window.status.get() and "異常 0　日期衝突 1" in window.counts.get()
+    assert window.current.acc == "MG-A2"  # never chosen by itself
+    window.show(next(i for i, r in enumerate(window.records) if r.acc == "MG-A1"))
+    assert window.current is None and window.publish_btn.options["state"] == "disabled"
+    text = window.text.text
+    assert all(part in text for part in ("2026-12-18", "2026-12-19", sync.ASSISTANTS[0], "首篩", "人工處理"))
+    window.publish()
+    assert {p.name: p.read_bytes() for p in nas.glob("ms-prior-*")} == published
+    assert [r[0] for r in open_review(nas, "日期衝突").cases.rows.values()] == ["日期衝突"]
+
+    # RIS had the wrong day: imported once more with the old one, the record is as good as before
+    assert import_rows(nas, day_rows()) == []
+    window = open_review(nas)
+    assert sorted(row[0] for row in window.cases.rows.values()) == ["已完成", "待處理"] and not window.moved
+
+
+def test_review_goes_on_once_the_corrected_day_without_records_is_confirmed(open_review, tmp_path) -> None:
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    import_rows(nas, day_rows()[:1])
+    corrected = later(day_rows()[:1], "20261218")
+    asked = import_rows(nas, corrected)
+    window = open_review(nas)
+    assert [row[0] for row in window.cases.rows.values()] == ["日期衝突"]
+    window.show(0)
+    assert "重新匯入這張檢單" in window.text.text
+    store.publish_day_list(nas, corrected, DAY, confirmed=asked)
+    window = open_review(nas)
+    assert [row[0] for row in window.cases.rows.values()] == ["待處理"] and window.current.exam == "2026-12-18"
+
+
+def test_damaged_record_is_still_a_damaged_record(open_review, tmp_path) -> None:
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    import_rows(nas, day_rows()[:1])
+    finish(nas, day_rows()[0])
+    next(nas.glob("ms-prior-*")).write_bytes(b"{")
+    window = open_review(nas)
+    assert [row[0] for row in window.cases.rows.values()] == ["NAS 異常"] and not window.moved
 
 
 def test_window_shows_every_conflict_and_changes_only_the_pages_answered_with_yes(run_batch, tmp_path) -> None:
