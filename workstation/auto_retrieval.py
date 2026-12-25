@@ -25,10 +25,17 @@ _POLL_MS = 100
 OPEN_CHECK_S = 0.3
 # How long the end of the program may wait for the disk
 _FLUSH_S = 1.0
+# How long the COM port stays open at the end to tell the right PC what became of the last searches
+_LAST_RESULTS_S = 1.5
 
 
 def _spawn(work: Callable[[], None]) -> None:
     threading.Thread(target=work, daemon=True, name="MammoStop").start()
+
+
+def _spawn_last(work: Callable[[], None]) -> None:
+    """Not a daemon: the program ends only after it, while its window and tray icon are gone already."""
+    threading.Thread(target=work, daemon=False, name="MammoLastResults").start()
 
 
 class AutoRetrieval(QObject):
@@ -51,6 +58,7 @@ class AutoRetrieval(QObject):
         receiver: Callable[..., SearchReceiver] = SearchReceiver,
         guard: OpenGuard | None = None,
         spawn: Callable[[Callable[[], None]], None] = _spawn,
+        spawn_last: Callable[[Callable[[], None]], None] = _spawn_last,
         parent: QObject | None = None,
     ) -> None:
         """`save` takes effect at once and returns False when it could not be written to the disk.
@@ -74,20 +82,23 @@ class AutoRetrieval(QObject):
         # Written before the right PC is told that receiving is off, removed once the settings say so too
         self._stop_note = self._guard.beside("auto-retrieval-stopped.txt")
         self._stop_open = threading.Event()  # stopped by the right PC, not in the settings yet
+        # The last run could not save which searches have had their turn
+        self._unsaved_note = self._guard.beside("search-order-unsaved.txt")
         self._spawn = spawn
+        self._spawn_last = spawn_last
         self._calibration: Calibration | None = None
         self._desktop: Desktop | None = None
         self._read_line: LineReader | None = None
         self._dialog: Any = None
         self._alert: QMessageBox | None = None
 
-        self.receiver = receiver(self._search, self._happened.emit)
+        self._results = ResultReporter(self._link.ask, self._link.knows)
+        self.receiver = receiver(self._search, self._on_receiver)
         # All on the link's threads
         self._link.on_right_clock = self.receiver.note_clock
         self._link.on_right_order = self.receiver.note_order
         self._link.retrieval_state = lambda: self.receiver.state
         self._link.answer("stop", self._stop_for_right_pc)
-        self._results = ResultReporter(self._link.ask, self._link.knows)
         self._happened.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
         self._halted.connect(self._stopped_by_right_pc, Qt.ConnectionType.QueuedConnection)
         self._timer = QTimer(self)
@@ -117,9 +128,10 @@ class AutoRetrieval(QObject):
     # --- on and off ---
     def restore(self) -> None:
         """At start-up: receive again if it was on when the program was last closed, unless the
-        last search was not finished safely or the right PC has stopped it."""
+        last search was not finished safely, the right PC has stopped it, or nobody knows which searches
+        have had their turn."""
         was_on = self._config().get("auto_retrieval", False) is True
-        stopped = self._stop_note.armed
+        stopped, unsaved = self._stop_note.armed, self._unsaved_note.armed
         if self._guard.armed:
             self._stop("已停止：上次未完成核對")
             if was_on or self._opens_images():
@@ -132,16 +144,25 @@ class AutoRetrieval(QObject):
         elif was_on and stopped:
             self._stop("已由右機停止")
             self._notify("右機先前已停止自動換片。要恢復時，請在這台勾選「接收右機 RIS 換片」。", True)
+        elif was_on and unsaved:
+            self._stop("已停止：上次的叫片順序未存檔")
+            self._notify(
+                "上次結束時無法儲存叫片順序，為避免已處理或已取消的叫片再次執行，接收已關閉。"
+                "請確認磁碟空間與 SecurView 目前的病人，再重新勾選「接收右機 RIS 換片」。", True
+            )
         elif was_on:
             self._start()
         if stopped:
             self._settle_stop()
+        if unsaved and self._save_off("auto_retrieval"):
+            self._unsaved_note.release()
 
     def set_enabled(self, on: bool) -> None:
         if on:
             self._guard.release()
             self._stop_open.clear()
             self._stop_note.release()
+            self._unsaved_note.release()
             self._save({"auto_retrieval": True})
             self._start()
         else:
@@ -256,14 +277,43 @@ class AutoRetrieval(QObject):
         self._listen()
 
     def shutdown(self) -> None:
-        """Only signals; no thread is waited for, except for a moment while the last order is written."""
+        """No search is waited for. The disk is, for a moment, while the last order is written. If the right
+        PC can still be told how the last searches ended, the port is closed on another thread after that."""
         self._timer.stop()
         self._results_timer.stop()
         if self._stop_open.is_set() and not self.receiver.enabled:
             self._settle_stop()  # _stopped_by_right_pc() will not run any more
-        self.receiver.stop()
-        self._link.close()
-        self.receiver.flush(_FLUSH_S)
+        self.receiver.stop()  # what was still waiting is reported from here, see _on_receiver()
+        self._link.stop_listening()
+        if self._results.telling():
+            self._spawn_last(self._close_after_results)
+        else:
+            self._link.close()
+        if not self.receiver.flush(_FLUSH_S):
+            self._order_not_saved()
+
+    def _close_after_results(self) -> None:
+        try:
+            self._results.wait(_LAST_RESULTS_S)
+        finally:
+            self._link.close()
+
+    def _order_not_saved(self) -> None:
+        """The next run would not know which searches have had their turn, so it must not receive by itself."""
+        noted, done = [False], threading.Event()
+
+        def work() -> None:
+            noted[0] = self._unsaved_note.hold()
+            self.receiver.log_unsaved()
+            done.set()
+
+        self._spawn(work)  # the disk may be what does not answer
+        answered = done.wait(_FLUSH_S)
+        if noted[0] or answered and self._save({"auto_retrieval": False}) is not False:
+            then = "左機程式下次啟動時不會自動接收，請確認磁碟空間後重新勾選。"
+        else:
+            then = "左機程式下次啟動後可能再次執行舊的叫片，請先確認磁碟空間，啟動後立即取消勾選「接收右機 RIS 換片」。"
+        self._notify("無法儲存叫片順序。" + then, True)
 
     # --- running ---
     def _tick(self) -> None:
@@ -326,27 +376,29 @@ class AutoRetrieval(QObject):
             except Exception:
                 pass  # what the search found out matters more
 
+    def _on_receiver(self, event: ReceiverEvent) -> None:
+        """On any thread. The right PC is told from here, because at the end of the program the GUI thread
+        does not get to _on_event() any more."""
+        if event.request is not None and event.kind != "started":
+            outcome = event.outcome
+            if outcome is None:
+                self._results.report(event.request.request_id, "expired")
+            else:
+                self._results.report(event.request.request_id, outcome.status, not outcome.safe_to_continue)
+        self._happened.emit(event)
+
     def _on_event(self, event: ReceiverEvent) -> None:
+        if event.request is not None and event.kind != "started":
+            self._results_timer.start()  # until the right PC has heard it
         if event.kind == "started":
             self._set_status("搜尋中…")
         elif event.kind == "rejected":
-            if event.request is not None:
-                self._tell_result(event.request.request_id, "expired")
             self._set_status(event.message)
             self._notify(f"未接受叫片訊息：{event.message}", True)
-        elif event.kind == "dropped":  # the status is about the search that is running or has just ended
-            if event.request is not None and event.outcome is not None:
-                self._tell_result(event.request.request_id, event.outcome.status)
+        elif event.kind == "dropped":
+            pass  # the status is about the search that is running or has just ended
         elif event.outcome is not None:
-            if event.request is not None:
-                self._tell_result(
-                    event.request.request_id, event.outcome.status, not event.outcome.safe_to_continue
-                )
             self._finished(event.outcome)
-
-    def _tell_result(self, request_id: str, status: str, check_images: bool = False) -> None:
-        self._results.report(request_id, status, check_images)
-        self._results_timer.start()
 
     def _retry_results(self) -> None:
         if not self._results.retry():

@@ -144,7 +144,7 @@ class ResultReporter:
         self._knows = knows
         self._spawn = spawn
         self._clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._results: deque[_Result] = deque(maxlen=8)
         self._working = False
 
@@ -169,11 +169,28 @@ class ResultReporter:
         self._spawn(self._work, "MammoSearchResult")
         return True
 
+    def telling(self) -> bool:
+        """Is there something left to tell, and somebody who may be hearing it now?"""
+        self.retry()
+        with self._lock:
+            return self._working
+
+    def wait(self, timeout_s: float) -> bool:
+        """At the end of the program: until all has been told, or nobody answers, but no longer than this."""
+        with self._lock:
+            self._lock.wait_for(lambda: not self._working, timeout_s)
+            return not self._results
+
+    def _stopped(self) -> None:
+        """Under the lock."""
+        self._working = False
+        self._lock.notify_all()
+
     def _work(self) -> None:
         while True:
             with self._lock:
                 if not self._results:
-                    self._working = False
+                    self._stopped()
                     return
                 result = self._results[0]
             answer = self._ask(
@@ -181,7 +198,7 @@ class ResultReporter:
             )
             with self._lock:
                 if answer is None:
-                    self._working = False
+                    self._stopped()
                     return
                 if self._results and self._results[0] is result:
                     self._results.popleft()

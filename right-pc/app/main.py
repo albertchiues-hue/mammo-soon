@@ -463,7 +463,8 @@ class RightPcController:
         self._ui_bridge.imageStatus.connect(self._show_image_status)
         self._image_service = ImageRequestService(
             ImageRequester(
-                self._send_search_by_com, self._clipboard_consumed, cancel_com=self._cancel_search_by_com
+                self._send_search_by_com, self._clipboard_consumed, cancel_com=self._cancel_search_by_com,
+                only_one_has=lambda request_id: self._serial_mgr.sent_to_one(request_id),
             ),
             self._ui_bridge.imageStatus.emit,
         )

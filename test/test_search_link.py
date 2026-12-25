@@ -1030,10 +1030,10 @@ def test_pong_tells_the_clock_and_only_the_answer_to_this_ping_counts(cable) -> 
         stream = "a"
 
         def __init__(self, change) -> None:
-            self.change = change
+            self.change, self.peers = change, []
 
-        def note_peer(self, _peer) -> None:
-            pass
+        def note_peer(self, peer) -> None:
+            self.peers.append(peer)
 
         def request(self, frame, matches, _timeout):
             pong = {"type": "pong", "app": serial_link.APP_RIGHT_ID, "n": frame["n"], "clock": 5, **self.change}
@@ -1044,8 +1044,11 @@ def test_pong_tells_the_clock_and_only_the_answer_to_this_ping_counts(cable) -> 
     cable.left.stop_listening()
     time.sleep(0.1)
     told.clear()
-    for change in ({"n": -1}, {"n": None, "clock": None}, {"clock": "5"}, {"clock": True}):  # late; older version
-        assert cable.left._ping(Channel(change)) and told == []
+    for change in ({"n": None, "clock": None}, {"n": None}, {"clock": "5"}, {"clock": True}):  # older version first
+        channel = Channel(change)
+        assert cable.left._ping(channel) and len(channel.peers) == 1 and told == []
+    late = Channel({"n": -1, "stream": "old", "features": ["crc"]})  # the answer to another ping
+    assert not cable.left._ping(late) and late.peers == [] and told == []
     assert cable.left._ping(Channel({})) and told[0][0] == 5
 
 

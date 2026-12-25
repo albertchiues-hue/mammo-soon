@@ -26,9 +26,9 @@ from a clock that is slow. The difference is constant, a delay is not:
 The place of the newest search survives a restart of this program, see SearchOrderStore, so an older order that
 is still on the clipboard is refused then too, and so do the ids that were taken or given up, so that the newest one
 is not searched for twice. Which right-PC app is running, the last search it has made and the ones it still wants
-come with every pong, see SearchReceiver.note_order(). That lets the searches of a restarted right PC in, whatever
-its clock says now, calls off those of the run before, and makes up for a cancel that was lost, also when the search
-itself arrives only afterwards.
+come with every pong, see SearchReceiver.note_order(), and are kept in the same way. That lets the searches of a
+restarted right PC in, whatever its clock says now, calls off those of the run before, and makes up for a cancel that
+was lost, also when the search itself arrives only afterwards.
 
 Nobody but the right PC itself can tell a clock that was set back from a delay. Such messages are refused,
 until its next pong or until receiving is switched on again.
@@ -215,7 +215,8 @@ class SearchReceiver:
         self._newest_numbers: OrderedDict[str, int] = OrderedDict(known.numbers)
         # Those of the last run may have opened something or not, but are not searched for again
         self._seen: OrderedDict[str, _Past] = OrderedDict((rid, _Past.UNKNOWN) for rid in known.done)
-        self._told = _Told()
+        # What was called off stays so: it may still be on its way from the clipboard of the other computer
+        self._told = _Told(known.told_by, known.told_upto, frozenset(known.wanted))
         self._dropped: list[tuple[SearchRequest, str]] = []  # still to be told, see _tell_dropped()
         self._forgot = False  # an id had to be dropped from _seen
         self._last_bad = ""
@@ -260,8 +261,14 @@ class SearchReceiver:
         self._tell_dropped()
 
     def flush(self, timeout_s: float) -> bool:
-        """At the end of the program: wait until the order is on the disk, but no longer than this."""
+        """At the end of the program: wait until the order is on the disk, but no longer than this. False: it
+        is not, so the next run may take a search again that has had its turn."""
         return self._order is None or self._order.flush(timeout_s)
+
+    def log_unsaved(self) -> None:
+        """After flush() was False. This is one more thing for the disk to do."""
+        if self._order is not None:
+            self._order.log_unsaved()
 
     def halt(self) -> str:
         """stop() for the right PC. Never blocks; what it can be told: "off" when nothing was taken anyway,
@@ -431,10 +438,12 @@ class SearchReceiver:
         said = _Told(sender, upto, frozenset(
             rid for rid in wanted if (origin := origin_of(rid)) is not None and origin.sender == sender))
         with self._lock:
-            self._told = self._told.and_then(said)
+            before, self._told = self._told, self._told.and_then(said)
             newest = self._newest_numbers
-            if not newest or next(reversed(newest)) != sender:
+            another = not newest or next(reversed(newest)) != sender
+            if another:
                 newest[sender] = newest.pop(sender, 0)
+            if another or self._told != before:  # not with every heartbeat
                 self._keep_order()
             for request in (self._waiting and self._waiting.request, self._running):
                 origin = origin_of(request.request_id) if request is not None else None
@@ -566,7 +575,11 @@ class SearchReceiver:
         """Under the lock, but this only hands it over."""
         if self._order is not None:
             done = tuple(islice(reversed(self._seen), KEPT_IDS))[::-1]
-            self._order.save(NewestSearch(self._newest_ticks, tuple(self._newest_numbers.items()), done))
+            told = self._told
+            self._order.save(NewestSearch(
+                self._newest_ticks, tuple(self._newest_numbers.items()), done,
+                told.sender, told.upto, tuple(sorted(told.wanted)),
+            ))
 
     def _begin(self, taken: _Taken) -> SearchControl:
         """Under the lock: this is now the running one."""

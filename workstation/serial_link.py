@@ -58,6 +58,9 @@ lines after "after" are sent again as they were. Whoever gets one twice takes it
 A side that has opened its port anew does not know what it took before. Lines are therefore repeated only to the
 stream they were sent to, and only while somebody waits for what becomes of them. A line that could not be written
 whole is never repeated: whoever sent it has been told that it was not sent.
+That is not enough by itself: a "nack" may be held up until the program that sent it has been started again, and the
+other side only hears of that with the next ping or pong. Once a side has named "to", each line with a "q" therefore
+also has a "to", the stream it is meant for, and whoever opened its port anew refuses what was meant for the last one.
 """
 
 from __future__ import annotations
@@ -104,6 +107,7 @@ _OLD_RIGHT_GAVE_UP = "右機處理逾時"
 _REMEMBERED_SEARCHES = 32
 PROTO = 2
 FEATURE_CRC = "crc"
+FEATURE_TO = "to"
 # Lines that are not sent again: the next one comes soon, or says the same
 _NOT_REPEATED = frozenset({"ping", "pong", "nack"})
 _REPEATS = 2  # of one damaged line
@@ -476,6 +480,7 @@ class SerialChannel:
         # Set once the other side has said that it understands "crc", "q" and "nack"
         self.peer_checks = False
         self._peer_stream = ""  # who the kept lines were sent to; "": it does not say, so nothing is kept
+        self._peer_names_us = False  # it understands "to", and its own lines have one
         self._peer: tuple[Peer, float] | None = None  # who has answered here, and until when that counts
         self.stream = secrets.token_hex(3)  # of this open port: the places start again with every one
         self._places = itertools.count(1)
@@ -504,6 +509,7 @@ class SerialChannel:
                 self._sent_lines.clear()
                 self._peer_stream = peer.stream
             self.peer_checks = FEATURE_CRC in peer.features
+            self._peer_names_us = FEATURE_TO in peer.features and peer.stream != ""
         self._peer = peer, time.monotonic() + LISTENING_TTL_S
 
     def send(self, frame: dict[str, Any]) -> int:
@@ -519,7 +525,8 @@ class SerialChannel:
                 self._write(add_check(encode_frame(frame)))
                 return 0
             place = next(self._places)
-            text = add_check(encode_frame({**frame, "q": f"{self.stream}.{place}"}))
+            meant_for = {"to": self._peer_stream} if self._peer_names_us else {}
+            text = add_check(encode_frame({**frame, "q": f"{self.stream}.{place}", **meant_for}))
             self._write(text)
             if self._peer_stream:
                 self._sent_lines.append(_SentLine(place, text, time.monotonic()))
@@ -544,8 +551,8 @@ class SerialChannel:
 
     # --- received lines; reading thread only ---
     def accept(self, line: str) -> dict[str, Any] | None:
-        """The message in a received line; None when it is damaged, was here before, or concerns only
-        the lines themselves."""
+        """The message in a received line; None when it is damaged, was here before, was meant for the program
+        that had this port open before, or concerns only the lines themselves."""
         msg, whole = decode_frame(line), check(line)
         if msg is not None and whole is None and self.peer_checks and msg.get("type") not in ("ping", "pong"):
             whole = False  # it has lost its check value; only a restarted program sends without one
@@ -558,9 +565,19 @@ class SerialChannel:
         if msg.get("type") == "nack":
             self._send_again(str(msg.get("from") or ""), str(msg.get("after") or ""))
             return None
+        if self._for_another(msg):
+            self.stats.count("misaddressed_lines")
+            return None
         if self._seen_before(str(msg.get("q") or "")):
             return None
         return msg
+
+    def _for_another(self, msg: dict[str, Any]) -> bool:
+        """Was this sent to whoever had the port open before us? Heartbeats are for everybody. Without a "to" it
+        comes from an older version, unless the other side has said that it gives one."""
+        if msg.get("type") in ("ping", "pong"):
+            return False
+        return msg["to"] != self.stream if "to" in msg else self._peer_names_us
 
     def _ask_again(self) -> None:
         now = time.monotonic()
@@ -722,7 +739,8 @@ class Peer:
 
 def _about_us(answers: Mapping[str, Answerer], channel: SerialChannel) -> dict[str, Any]:
     return {
-        "version": __version__, "proto": PROTO, "features": [FEATURE_CRC, *sorted(answers)], "stream": channel.stream,
+        "version": __version__, "proto": PROTO, "features": [FEATURE_CRC, FEATURE_TO, *sorted(answers)],
+        "stream": channel.stream,
     }
 
 
@@ -800,6 +818,8 @@ class WorkstationComLink:
         # Held while opening or closing the port, never while waiting for what became of a report
         self._port_lock = threading.Lock()
         self._holds = 0  # reports that still need the open port
+        # One ping at a time, so that what an earlier one has brought never replaces what a later one has
+        self._ping_lock = threading.Lock()
         self._channel: SerialChannel | None = None
         self._reader: threading.Thread | None = None
         self._cached_port: str | None = None
@@ -899,6 +919,13 @@ class WorkstationComLink:
         return None
 
     def _ping(self, channel: SerialChannel, listening: bool | None = None) -> bool:
+        """Does the right PC answer this very ping? Only then does what it says about itself count. The answer to
+        an earlier one may have been held up and be from before it was started again. An older version repeats no
+        "n", so nobody can tell; its answer counts, but not its clock."""
+        with self._ping_lock:
+            return self._ping_once(channel, listening)
+
+    def _ping_once(self, channel: SerialChannel, listening: bool | None) -> bool:
         offer = self._listener is not None if listening is None else listening
         number, asked = next(_message_numbers), time.monotonic()
         ping = {
@@ -910,13 +937,15 @@ class WorkstationComLink:
         if self.stats.skew_s is not None:
             ping["skew"] = round(self.stats.skew_s)
         reply = channel.request(
-            ping, lambda m: m.get("type") == "pong" and m.get("app") == APP_RIGHT_ID, self._ping_timeout_s
+            ping,
+            lambda m: m.get("type") == "pong" and m.get("app") == APP_RIGHT_ID and _answers(m, number),
+            self._ping_timeout_s,
         )
         if reply is None:
             return False
         took = time.monotonic() - asked
         channel.note_peer(Peer.of(reply))
-        if reply.get("n") == number:  # nobody knows how old the answer to another ping is
+        if reply.get("n") == number:
             self.stats.answered(took)
             self._note_pong(reply, took)
         return True
@@ -1760,6 +1789,14 @@ class SerialReceiverManager:
             while len(self._sent) > _REMEMBERED_SEARCHES:
                 self._sent.popitem(last=False)
             return sent
+
+    def sent_to_one(self, request_id: str) -> bool:
+        """Is there just one workstation program that this search was sent to over COM? Then what that one
+        reports holds for the search. False also when that is forgotten. A program that was plugged in at another
+        port is still the same one; one that does not name its session may be another at every port."""
+        with self._ctl_lock:
+            programs = {sent.session or id(sent.port) for sent in self._sent.get(request_id, ()) if sent.sent}
+        return len(programs) == 1
 
     def cancel_search(self, request_id: str, by_clipboard: bool = False) -> str:
         """Call off a search whose images are not open yet, on every port that may have it.

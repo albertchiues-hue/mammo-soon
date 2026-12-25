@@ -23,7 +23,9 @@ That images may still appear for an order RIS has left is kept as a warning unti
 acknowledged it, see ImageRequestService.warnings. A cancel that nobody has answered is repeated meanwhile, and
 the warning then says what the workstation has answered. One warning may be about several requests for that order; it
 only says what holds for all of them. A request from the clipboard is repeated too, to keep a workstation that comes
-back from opening it, but its part of the warning stays open whatever is answered.
+back from opening it, but its part of the warning stays open whatever is answered. When a request was sent to several
+workstations over COM, because the first did not answer, what one of them reports by itself settles nothing either:
+only a cancel that all of them have answered does.
 
 The workstation in turn asks right before it opens images whether RIS still shows the order, see check_open(),
 hears with every heartbeat which requests are still wanted, see ImageRequester.order_state, and reports how each
@@ -171,6 +173,7 @@ class ImageRequester:
         clipboard: Clipboard | None = None,
         *,
         cancel_com: Callable[[str, bool], str] = lambda _request_id, _by_clipboard: "no_listener",
+        only_one_has: Callable[[str], bool] = lambda _request_id: True,
         give_up_s: float = 15.0,
         clear_after_s: float = 30.0,
         settle_s: float = 2.0,
@@ -179,6 +182,7 @@ class ImageRequester:
         self._send_com = send_com
         self._consumed = consumed
         self._cancel_com = cancel_com
+        self._only_one_has = only_one_has  # was this request sent to one workstation only, as far as COM goes?
         self._clipboard = clipboard if clipboard is not None else WindowsClipboard()
         self._give_up_s = give_up_s
         self._clear_after_s = clear_after_s
@@ -337,9 +341,10 @@ class ImageRequester:
 
     def settle_cancel(self, request_id: str) -> bool:
         """A workstation has said by itself how this search ended. Does that settle an open cancel? Not for a
-        request from the clipboard, which others may have as well."""
+        request that others may have as well, from the clipboard or because it was sent to several over COM:
+        cancel_again() asks all of them, and only that settles it."""
         open_ = self._unconfirmed.get(request_id)
-        if open_ is None or open_.by_clipboard:
+        if open_ is None or open_.by_clipboard or not self._only_one_has(request_id):
             return False
         del self._unconfirmed[request_id]
         return True
@@ -513,7 +518,7 @@ class ImageRequestService:
         # What RIS shows and when that was read; (None, …): certainly nothing. None: nobody can tell
         self._shown: tuple[RisOrder | None, float] | None = None
         self._results: queue.SimpleQueue[tuple[str, str, bool]] = queue.SimpleQueue()
-        self._ended: OrderedDict[str, str] = OrderedDict()  # requests with a result
+        self._ended: OrderedDict[str, int] = OrderedDict()  # requests with a result, and how grave it was
         self._said_refusal = ""  # why the workstation takes nothing: a notification once, not for every order
         self._warnings_lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -547,12 +552,19 @@ class ImageRequestService:
         return "same" if shown[0] is not None and _same_images(order, shown[0]) else "left"
 
     def note_result(self, request_id: str, status: str, check_images: bool) -> None:
-        """How a search ended, from the workstation; it may say so more than once. Never waits."""
-        if self._requester.order_of(request_id) is None or request_id in self._ended:
-            return  # of another run of this app, or known
-        self._ended[request_id] = status
-        while len(self._ended) > _REMEMBERED_ORDERS:
-            self._ended.popitem(last=False)
+        """How a search ended, from the workstation; it may say so more than once. Never waits.
+
+        Several workstations may have had the same request. After the first result only a graver one counts:
+        that images were opened, or that a person has to look at them."""
+        if self._requester.order_of(request_id) is None:
+            return  # of another run of this app
+        grave = 2 if check_images else 1 if status == "opened" else 0
+        with self._warnings_lock:  # each port has its own thread
+            if grave <= self._ended.get(request_id, -1):
+                return  # known
+            self._ended[request_id] = grave
+            while len(self._ended) > _REMEMBERED_ORDERS:
+                self._ended.popitem(last=False)
         if check_images:  # whichever order it was for
             self._warn(_CHECK_LEFT)
         if self.running:
@@ -732,10 +744,17 @@ class ImageRequestService:
             except queue.Empty:
                 return
             text, problem = _RESULTS.get(status, _RESULTS["failed"])
+            opened = status == "opened" or check_images
             if self._requester.settle_cancel(rid):
-                self._settle(rid, _MAY_HAVE_OPENED if status == "opened" or check_images else _CLOSED)
+                self._settle(rid, _MAY_HAVE_OPENED if opened else _CLOSED)
+            elif opened and self._said_closed(rid):
+                self._settle(rid, _MAY_HAVE_OPENED)
             elif self._requester.is_latest(rid):
                 self._say(text, problem)
+
+    def _said_closed(self, request_id: str) -> bool:
+        with self._warnings_lock:
+            return any(warning.states.get(request_id) == _CLOSED for warning in self._cancels)
 
     def _settle(self, request_id: str, state: str) -> None:
         """An unanswered cancel has been answered after all. The warning about it, and the tray, say so once

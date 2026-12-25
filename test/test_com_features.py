@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import gc
 import json
+import os
+import queue
 import re
 import threading
 import time
@@ -19,14 +21,14 @@ from fake_securview import FakeSecurView, LineReader, calibration
 from PySide6.QtWidgets import QApplication
 from test_auto_retrieval import packet, rig  # noqa: F401  (a fixture)
 from test_image_request import NOTHING, Post, Station, make_controller, row  # noqa: F401
-from test_search_link import Bench, Cable, new_request, wait_for
+from test_search_link import Bench, Cable, Clip, FakePort, new_request, wait_for
 from test_serial_link import MockSerialBus
 
 from app import left_pc
 from app.com_answers import PART_LENGTH, CaseAnswers, compare_case, draft_summary
 from app.ris_orders import confirm_row
 from bridge import mammo_ris_inject, prior_comparison
-from workstation import __version__, link_health, search_packet
+from workstation import __version__, auto_retrieval, link_health, search_packet, serial_link
 from workstation.com_answers import Entry, ResultReporter, answer_screen, answer_status, compare_screen
 from workstation.link_health import LinkStats, add_check, check
 from workstation.local_search import LocalSearch, SearchOutcome
@@ -491,6 +493,177 @@ def test_right_pc_started_again_does_not_get_the_last_findings_once_more(cable) 
         again.stop()
 
 
+def introduce(*channels: SerialChannel) -> None:
+    """As greet(), for versions that say whom a line is for."""
+    for channel, other in zip(channels, reversed(channels)):
+        channel.note_peer(Peer(__version__, frozenset({"crc", "to"}), "ready", other.stream))
+
+
+@pytest.mark.parametrize("frame", COMMANDS)
+def test_nack_held_up_until_the_other_side_was_started_again_brings_it_nothing_old(frame) -> None:
+    """R2-03: the "nack" is from the stream the sender still believes in, and the new program has not said a
+    word yet, so only the new program itself can tell that the line is not for it."""
+    ours, before, after = (SerialChannel(name, Wire()) for name in "ABB")
+    introduce(ours, before)
+    ours.send(frame)
+    ours.accept(nack(before))
+    first, again = ours._ser.lines
+    assert first == again and json.loads(again)["to"] == before.stream and check(again) is True
+    assert check(again.replace(before.stream, after.stream)) is False  # covered by the check value
+    assert after.accept(again) is None and after.stats["misaddressed_lines"] == 1
+    # In the same generation it is repeated and taken as ever, once
+    assert before.accept(again)["type"] == frame["type"] and before.accept(again) is None
+    # Nor later, when the two know each other, and what is new arrives
+    introduce(ours, after)
+    assert after.accept(again) is None
+    ours.accept(nack(before))
+    ours.send({**frame, "id": "new"})
+    ours.accept(nack(after))
+    assert [m and m["id"] for m in map(after.accept, ours._ser.lines[2:])] == ["new", None]
+
+
+def test_version_without_addresses_still_gets_and_sends_lines() -> None:
+    ours, theirs = SerialChannel("A", Wire()), SerialChannel("B", Wire())
+    ours.note_peer(Peer(__version__, frozenset({"crc"}), "", theirs.stream))
+    ours.send(PAYLOAD)
+    assert "to" not in json.loads(ours._ser.lines[0])
+    greet(theirs, ours)
+    assert theirs.accept(ours._ser.lines[0])["id"] == "1"
+    # But one that gives them has done so in every line since it knows us
+    theirs.note_peer(Peer(__version__, frozenset({"crc", "to"}), "", ours.stream))
+    ours.send({**PAYLOAD, "id": "2"})
+    assert theirs.accept(ours._ser.lines[1]) is None
+
+
+class Feed(Wire):
+    """A port with these lines waiting on it, then it is unplugged."""
+
+    def __init__(self, *lines: str) -> None:
+        super().__init__()
+        self.waiting = list(lines)
+
+    def read_line(self, _timeout: float = 0.25) -> str:
+        if not self.waiting:
+            raise OSError("unplugged")
+        return self.waiting.pop(0)
+
+
+def test_restarted_programs_do_nothing_that_was_meant_for_the_last_run() -> None:
+    """R2-03 through the reading threads of both programs: findings, search, stop and window."""
+    findings, search = report("1.2"), encode_request(new_request())
+    frames = [{"type": "payload", "id": "1", "n": 1, "payload": findings},
+              {"type": "search", "id": request_id_of(search), "n": 2, "packet": search},
+              {"type": "ask", "what": "stop", "n": 3}, {"type": "ask", "what": "window", "n": 4}]
+    for restarted in (True, False):
+        sender, before, after = (SerialChannel(name, Wire()) for name in "ABB")
+        introduce(sender, before)
+        for frame in frames:
+            sender.send(frame)
+        sender.accept(nack(before))
+        again = sender._ser.lines[len(frames):]
+        assert len(again) == len(frames)
+        after.stream = after.stream if restarted else before.stream  # else: the control, nothing was restarted
+        after._ser = Feed(*again)
+        done = []
+        note = lambda name: lambda _msg, reply: (done.append(name), reply(status="ok"))  # noqa: E731
+
+        right = SerialReceiverManager(lambda *_a: {}, answers={"stop": note("stop"), "window": note("window")})
+        rp = serial_link._RightPort(after)
+        for line in again:
+            right._handle_line(rp, line)
+        assert rp.payloads.qsize() == (0 if restarted else 1)
+        assert done == ([] if restarted else ["stop", "window"])
+
+        left, done[:] = WorkstationComLink(port_factory=None, port_lister=list), []
+        left._listener = serial_link._Listener(lambda packet: done.append(packet) or "accepted", "auto")
+        left.answer("stop", note("stop"))
+        left.answer("window", note("window"))
+        channel = SerialChannel("B", Feed(*again))
+        channel.stream = after.stream
+        left._read_loop(channel)
+        assert done == ([] if restarted else [search, "stop", "window"])
+
+
+def test_held_up_nack_does_not_bring_the_old_findings_beside_the_corrected_ones() -> None:
+    """R2-03 and F6: the right PC took the first findings, was started again, and does not know it any more."""
+    ours, before, after = (SerialChannel(name, Wire()) for name in "ABB")
+    got: list[str] = []
+    right = SerialReceiverManager(lambda _p, raw: got.append(raw) or {"status": "applied"})
+    rp = serial_link._RightPort(after)
+    introduce(ours, before)
+    first, corrected = report("1.2"), report("2.1")
+    ours.send({"type": "payload", "id": "1", "n": 1, "payload": first})
+    ours.accept(nack(before))
+    for line in ours._ser.lines:
+        right._handle_line(rp, line)
+    introduce(ours, after)
+    ours._ser.lines.clear()
+    ours.send({"type": "payload", "id": "2", "n": 2, "payload": corrected})
+    ours.accept(nack(before))
+    ours.accept(nack(after))
+    assert len(ours._ser.lines) == 2
+    for line in ours._ser.lines:
+        right._handle_line(rp, line)
+    rp.payloads.put(None)
+    right._payload_loop(rp)
+    assert got == [corrected]
+
+
+class Ponging:
+    """A right PC that answers every ping with what `pongs` makes of its number."""
+
+    def __init__(self, pongs) -> None:
+        self.pongs, self.there = pongs, queue.Queue()
+
+    def __call__(self, _port, baudrate=0):
+        return self
+
+    def write_line(self, text: str) -> None:
+        msg = json.loads(text)
+        for pong in self.pongs(msg["n"]) if msg.get("type") == "ping" and "n" in msg else ():
+            self.there.put(json.dumps({"type": "pong", "app": "MammoSoonRight", **pong}))
+
+    def read_line(self, _timeout: float = 0.25) -> str | None:
+        try:
+            return self.there.get(timeout=0.02)
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        pass
+
+
+OLD_PONG = {"version": __version__, "features": ["crc", "to", "case"], "stream": "old"}
+NEW_PONG = {"version": __version__, "features": ["crc", "to", "window"], "stream": "new"}
+
+
+@pytest.mark.parametrize("pongs, known", [
+    (lambda n: [{**OLD_PONG, "n": n - 1}], None),  # only the answer to an earlier ping: nobody is there yet
+    (lambda n: [{**OLD_PONG, "n": n - 1}, {**NEW_PONG, "n": n}], ("new", {"crc", "to", "window"})),
+    (lambda n: [{**NEW_PONG, "n": n}, {**OLD_PONG, "n": n - 1}], ("new", {"crc", "to", "window"})),
+    (lambda _n: [{}], ("", set())),  # an older version does not repeat the number
+], ids=["late", "late first", "late last", "older version"])
+def test_only_the_answer_to_this_ping_says_who_is_there(pongs, known) -> None:
+    """R2-05: that is what F8 and F12 go by, and to whom lines are sent."""
+    left = WorkstationComLink(port_factory=Ponging(pongs), port_lister=lambda: ["COM5"], ping_timeout_s=0.1)
+    with left._port_lock:
+        channel, error = left._reach("auto")
+    try:
+        if known is None:
+            assert channel is None and error == "NO_PEER" and left.peer is None and not left.knows("case")
+            return
+        time.sleep(0.1)
+        assert (left.peer.stream, set(left.peer.features)) == known
+        assert left.peer.old is (known[0] == "") and not left.knows("case")
+        assert channel._peer_stream == known[0] and channel.peer_checks is bool(known[1])
+        before = channel._peer
+        channel.offer_reply({"type": "pong", "app": "MammoSoonRight", **OLD_PONG, "n": -1})
+        assert channel._peer is before  # nor does a late one prolong anything
+    finally:
+        left.close()
+        left._drop_channel()
+
+
 def test_everything_at_once_on_a_bad_line(cable) -> None:
     """Findings, searches, questions and heartbeats together, on a line that damages many of them, but fewer
     than it takes for two sides to stop asking."""
@@ -914,6 +1087,68 @@ def test_dropped_search_reaches_the_right_pc(rig, qapp) -> None:  # noqa: F811
         (request_id_of(second), "cancelled", False), (request_id_of(first), "superseded", False)])
 
 
+def waiting_at_the_end(r) -> tuple[str, threading.Event]:
+    """One search runs and another one has been accepted. The second, and what lets the first go on."""
+    r.auto.set_enabled(True)
+    go, search = threading.Event(), r.auto._search
+    r.auto.receiver._run = lambda *a: go.wait(5) and search(*a)
+    first, second = packet(), packet()
+    assert r.auto.receiver.submit(first) == r.auto.receiver.submit(second) == "accepted"
+    return request_id_of(second), go
+
+
+def test_waiting_search_is_reported_before_the_program_ends(rig, qapp, monkeypatch, cable) -> None:  # noqa: F811
+    """R2-06: over a real link, and without the GUI thread doing anything after shutdown()."""
+    told, open_then = [], []
+
+    def result(msg, reply) -> None:
+        def later() -> None:  # not on the reading thread, which has to answer the heartbeats
+            open_then.append(cable.left._closed)
+            told.append((msg["id"], msg["status"], msg["check"]))
+            reply(status="ok")
+
+        threading.Timer(0.5, later).start()
+
+    cable.right._answers = {"result": result}
+    monkeypatch.setattr("test_auto_retrieval.Link", lambda: cable.left)
+    r = rig()
+    cable.left.keep_connected("auto")
+    second, go = waiting_at_the_end(r)
+    assert wait_for(lambda: cable.left.knows("result"))
+    started = time.monotonic()
+    r.auto.shutdown()
+    assert time.monotonic() - started < 0.4  # the GUI thread does not wait for the answer
+    assert r.auto.receiver.submit(packet()) == "disabled"
+    assert wait_for(lambda: cable.left._closed)
+    assert told == [(second, "cancelled", False)] and open_then == [False]
+    go.set()
+    assert wait_for(lambda: not r.auto.receiver.searching)
+
+
+@pytest.mark.parametrize("answers_", [False, True])
+def test_end_of_the_program_waits_for_a_silent_right_pc_only_so_long(rig, qapp, monkeypatch, answers_) -> None:  # noqa: F811
+    r, asked, last = rig(), threading.Event(), []
+    release = threading.Event()
+    monkeypatch.setattr(auto_retrieval, "_LAST_RESULTS_S", 0.1)
+    monkeypatch.setattr(r.link, "knows", lambda _what: answers_)
+    r.auto._results._knows = r.link.knows
+    r.auto._results._ask = lambda *_a, **_f: asked.set() or release.wait(5) and None
+    r.auto._spawn_last = last.append
+    _, go = waiting_at_the_end(r)
+    r.auto.shutdown()
+    assert r.link.handle is None
+    if not answers_:  # nobody to tell: closed at once, as ever
+        assert r.link.closed and not last and not asked.is_set()
+    else:
+        assert not r.link.closed and len(last) == 1
+        started = time.monotonic()
+        last.pop()()
+        assert r.link.closed and time.monotonic() - started < 1.0
+    release.set()
+    go.set()
+    assert wait_for(lambda: not r.auto.receiver.searching)
+
+
 def test_workstation_reports_each_search_without_patient_data(rig, qapp) -> None:  # noqa: F811
     r = rig()
     r.link.replies = {"result": {"status": "ok"}}
@@ -1224,6 +1459,187 @@ def test_flush_waits_for_the_last_order_but_not_for_ever(tmp_path) -> None:
     assert store.flush(3.0) and store.load() == NewestSearch(1)
 
 
+def on_clipboard(store, clip: Clip) -> tuple[SearchReceiver, list]:
+    jobs: list = []
+    r = SearchReceiver(lambda *_a: SearchOutcome("opened", "ok"), lambda _e: None, read_clipboard=clip.read,
+                       read_sequence=lambda: clip.seq, spawn=jobs.append, order=store)
+    r.start()
+    return r, jobs
+
+
+@pytest.mark.parametrize("taken_before", [True, False])
+@pytest.mark.parametrize("route", ["com", "clipboard"])
+def test_search_called_off_before_it_arrived_stays_so_after_a_restart(tmp_path, route, taken_before) -> None:
+    """R2-01: the cancel was lost, the heartbeat came, and the clipboard delivers only after the restart."""
+    path, clip = tmp_path / "order.json", Clip()
+    earlier, late, wanted = new_request("1"), new_request("2"), new_request("3")
+    sender, number = origin_of(wanted.request_id)
+    r, _ = on_clipboard(SearchOrderStore(path), clip)
+    if taken_before:
+        assert r.submit(encode_request(earlier)) == "accepted"
+    r.note_order(sender, number, [wanted.request_id])
+    r.stop()
+    assert r.flush(3.0)
+    text = path.read_text(encoding="utf-8")
+    assert json.loads(text)["told"] == {"sender": sender, "upto": number, "wanted": [wanted.request_id]}
+    assert PATIENT not in text and "2026-12-17" not in text
+
+    again, jobs = on_clipboard(SearchOrderStore(path), clip)
+
+    def arrives(request: SearchRequest) -> bool:
+        before = len(jobs)
+        if route == "com":
+            again.submit(encode_request(request))
+        else:
+            clip.put(encode_request(request))
+            again.poll_clipboard()
+        started = len(jobs) > before
+        if started:
+            jobs.pop()()
+        return started
+
+    assert not arrives(late) and again.cancel(late.request_id) == "cancelled"
+    # An older heartbeat, or one that was made at the same time, does not bring it back
+    another = SearchRequest(late.request_id[:-15] + f"{number - 1:015x}", PATIENT, "2", "2026-12-17")
+    again.note_order(sender, number - 1, [another.request_id])
+    again.note_order(sender, number, [late.request_id])
+    assert not arrives(late)
+    # Those that are still wanted, and later ones, are taken
+    assert not arrives(earlier)
+
+
+@pytest.mark.parametrize("route", ["com", "clipboard"])
+def test_wanted_and_later_searches_are_taken_after_a_restart(tmp_path, route) -> None:
+    path, clip = tmp_path / "order.json", Clip()
+    _off, wanted, later = new_request("1"), new_request("2"), new_request("3")
+    sender, number = origin_of(wanted.request_id)
+    r, _ = on_clipboard(SearchOrderStore(path), clip)
+    r.note_order(sender, number, [wanted.request_id])
+    assert r.flush(3.0)
+    again, jobs = on_clipboard(SearchOrderStore(path), clip)
+    for request in (wanted, later):
+        if route == "com":
+            assert again.submit(encode_request(request)) == "accepted"
+        else:
+            clip.put(encode_request(request))
+            again.poll_clipboard()
+        jobs.pop()()
+        assert again.cancel(request.request_id) == "finished" and not jobs
+
+
+def test_heartbeat_is_only_written_down_when_it_says_something_new(tmp_path) -> None:
+    saved_, request = [], new_request()
+    sender, number = origin_of(request.request_id)
+    r = receiver(SimpleNamespace(load=NewestSearch, save=saved_.append, flush=lambda _s: True))
+    for wanted in ([request.request_id], [request.request_id], [], [], [request.request_id]):
+        r.note_order(sender, number, wanted)
+    assert [(n.told_by, n.told_upto, n.wanted) for n in saved_] == [
+        (sender, number, (request.request_id,)), (sender, number, ())]
+
+
+@pytest.mark.parametrize("told", [
+    None, [], {}, {"sender": PATIENT, "upto": 1, "wanted": []}, {"sender": "ab" * 6, "upto": "1", "wanted": []},
+    {"sender": "ab" * 6, "upto": 1, "wanted": [PATIENT]}, {"sender": "ab" * 6, "upto": True, "wanted": []},
+    {"sender": "ab" * 6, "upto": 1, "wanted": None},
+])
+def test_unusable_heartbeat_in_the_order_file_does_not_cost_the_rest(tmp_path, told) -> None:
+    path = tmp_path / "order.json"
+    path.write_text(json.dumps({"version": 1, "ticks": 5, "numbers": [["ab" * 6, 7]], "done": ["0" * 32],
+                                "told": told}), encoding="utf-8")
+    assert SearchOrderStore(path).load() == NewestSearch(5, (("ab" * 6, 7),), ("0" * 32,))
+
+
+def locked(*_a) -> None:
+    raise PermissionError("in use by another program")
+
+
+def test_flush_does_not_call_a_failed_write_saved(tmp_path, monkeypatch) -> None:
+    """R2-04: the thread that writes is done, but the disk still has what was there before."""
+    store, replace = SearchOrderStore(tmp_path / "o.json"), os.replace
+    store.save(NewestSearch(20))
+    assert store.flush(3.0) and store.problem == ""
+    monkeypatch.setattr(os, "replace", locked)
+    store.save(NewestSearch(21))
+    started = time.monotonic()
+    assert not store.flush(0.3) and time.monotonic() - started < 1.0
+    assert store.problem == "PermissionError" and store.load() == NewestSearch(20)
+    # The file is free again: the last one is written, although nothing new has been handed over
+    monkeypatch.setattr(os, "replace", replace)
+    assert store.flush(3.0) and store.problem == "" and store.load() == NewestSearch(21)
+
+
+def test_flush_tries_again_while_there_is_time(tmp_path, monkeypatch) -> None:
+    store, replace, tries = SearchOrderStore(tmp_path / "o.json"), os.replace, []
+    monkeypatch.setattr(os, "replace", lambda *a: tries.append(1) or (replace(*a) if len(tries) == 3 else locked()))
+    store.save(NewestSearch(21))
+    assert store.flush(3.0) and len(tries) == 3 and store.load() == NewestSearch(21)
+
+
+def test_flush_that_ran_out_of_time_is_told_from_an_error(tmp_path) -> None:
+    jobs: list = []
+    store = SearchOrderStore(tmp_path / "o.json", spawn=jobs.append)
+    store.save(NewestSearch(1))
+    assert not store.flush(0.05) and store.problem == "timeout"
+    jobs.pop()()
+    assert store.flush(0.0) and store.problem == ""
+
+
+@pytest.mark.parametrize("why", ["error", "timeout"])
+def test_program_does_not_receive_by_itself_after_the_order_was_not_saved(rig, qapp, monkeypatch, tmp_path, why) -> None:  # noqa: F811
+    monkeypatch.setattr(auto_retrieval, "_FLUSH_S", 0.2)
+    r, jobs = rig(), []
+    r.auto.receiver._order = store = SearchOrderStore(
+        tmp_path / "order.json", **({"spawn": jobs.append} if why == "timeout" else {}))
+    r.auto.set_enabled(True)
+    with monkeypatch.context() as m:
+        if why == "error":
+            m.setattr(os, "replace", locked)
+        r.auto.receiver.cancel(new_request().request_id)
+        started = time.monotonic()
+        r.auto.shutdown()
+        assert time.monotonic() - started < 1.5
+    assert store.load() == NewestSearch() and "無法儲存叫片順序" in r.balloons[-1][0] and r.balloons[-1][1]
+    log = (tmp_path / "search-order-errors.log").read_text(encoding="utf-8")
+    assert ("PermissionError" if why == "error" else "timeout") in log
+    for work in jobs:
+        work()
+
+    again = rig(**saved(r))
+    assert again.config["auto_retrieval"] is True  # only the note says so
+    again.auto.restore()
+    assert not again.auto.receiver.enabled and again.config["auto_retrieval"] is False
+    assert "無法儲存叫片順序" in again.balloons[-1][0] and again.config["auto_open_images"] is True
+    again.auto.set_enabled(True)  # the user has looked
+    third = rig(**saved(again))
+    third.auto.restore()
+    assert third.auto.receiver.enabled
+
+
+@pytest.mark.parametrize("settings_too", [False, True])
+def test_order_and_note_that_cannot_be_written_switch_receiving_off_in_the_settings(
+        rig, qapp, monkeypatch, settings_too) -> None:  # noqa: F811
+    r = rig()
+    r.auto.set_enabled(True)
+    monkeypatch.setattr(r.auto.receiver, "flush", lambda _s: False)
+    monkeypatch.setattr(r.auto._unsaved_note, "_write", lambda: False)
+    if settings_too:  # nothing at all can be written: it must not promise anything
+        monkeypatch.setattr(r.auto, "_save", lambda _changes: False)
+    r.auto.shutdown()
+    assert r.config["auto_retrieval"] is settings_too
+    assert ("不會自動接收" in r.balloons[-1][0]) is not settings_too
+
+
+def test_saved_order_leaves_nothing_in_the_way(rig, qapp, tmp_path) -> None:  # noqa: F811
+    r = rig()
+    r.auto.receiver._order = SearchOrderStore(tmp_path / "order.json")
+    r.auto.set_enabled(True)
+    r.auto.receiver.cancel(new_request().request_id)
+    r.auto.shutdown()
+    again = rig(**saved(r))
+    again.auto.restore()
+    assert again.auto.receiver.enabled and not again.balloons
+
+
 def test_heartbeat_carries_the_wanted_searches_of_the_right_pc() -> None:
     post = Post("accepted")
     c = Cable()
@@ -1416,6 +1832,122 @@ def test_result_from_one_workstation_does_not_settle_a_request_from_the_clipboar
     s.service.note_result(rid, "cancelled", False)
     s.run(5.0)
     assert "未確認取消" in s.service.warnings[0] and s.post.cancelled.count(rid) >= 2
+
+
+class TwoLefts:
+    """The first workstation takes the search and its answer is lost, so the second one is sent it as well.
+    RIS has left the order since, and the first has been unplugged."""
+
+    def __init__(self) -> None:
+        self.manager = SerialReceiverManager(lambda *_a: {})
+        self.first = FakePort(self.manager, "COM1", "1" * 32, None)
+        self.second = FakePort(self.manager, "COM2", "2" * 32, *["accepted"] * 5)
+        self.station = s = Station()
+        requester = s.post.requester
+        requester._send_com, requester._cancel_com = self.manager.send_search, self.manager.cancel_search
+        requester._only_one_has = self.manager.sent_to_one
+        s.run()
+        s.row = row("1")
+        s.run()
+        self.rid = requester._latest
+        assert not s.post.clip.writes and not self.manager.sent_to_one(self.rid)
+        s.service._stop = threading.Event()  # running
+        self.first.is_open = False
+        s.row = row("2")
+        s.run(1.0)
+        assert self.second.asked == [self.rid] and len(self.warnings) == 1 and "未確認取消" in self.warnings[0]
+        s.said.clear()
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        return self.station.service.warnings
+
+    def result(self, status: str, check_images: bool = False) -> None:
+        self.station.service.note_result(self.rid, status, check_images)
+        self.station.run(1.0)
+
+    def first_is_back(self, answer: str) -> None:
+        FakePort(self.manager, "COM3", self.first.session).cancel_answer = answer
+        self.station.run(31.0)
+
+
+def test_result_of_the_second_workstation_does_not_speak_for_the_silent_first_one() -> None:
+    """R2-02."""
+    two = TwoLefts()
+    two.result("cancelled")
+    two.station.run(30.0)
+    assert len(two.warnings) == 1 and "未確認取消" in two.warnings[0]
+    assert not any("已確認" in text for text, _ in two.station.said)
+    two.first_is_back("cancelled")  # now both have said so
+    assert two.warnings == ("已確認：左機沒有開啟上一筆影像",)
+
+
+@pytest.mark.parametrize("answer, said", [("finished", "可能已開啟"), ("opening", "已開始開啟")])
+def test_first_workstation_that_comes_back_may_have_opened_the_images(answer, said) -> None:
+    two = TwoLefts()
+    two.result("cancelled")
+    two.first_is_back(answer)
+    assert len(two.warnings) == 1 and said in two.warnings[0]
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_first_workstation_still_warns_after_the_result_of_the_second(settled) -> None:
+    two = TwoLefts()
+    two.result("cancelled")
+    if settled:
+        two.first_is_back("cancelled")
+    two.result("opened")
+    assert "未確認取消" in two.warnings[0] if not settled else "可能已開啟" in two.warnings[0]
+    for _ in range(3):  # said again: once is enough
+        two.result("failed", True)
+    assert len(two.warnings) == 2 and "人工確認" in two.warnings[1]
+    two.result("cancelled")
+    assert len(two.warnings) == 2 and not any("沒有開啟" in text for text in two.warnings)
+
+
+def test_result_of_the_only_workstation_still_settles_the_cancel() -> None:
+    s, rid = sent_search()
+    s.service._stop = threading.Event()
+    s.row = row("2")
+    s.run(1.0)
+    s.service.note_result(rid, "cancelled", False)
+    s.run(1.0)
+    assert s.service.warnings == ("已確認：左機沒有開啟上一筆影像",)
+
+
+def test_two_results_at_once_that_need_a_person_warn_once() -> None:
+    s, rid = sent_search()
+    together = threading.Barrier(8)
+    threads = [threading.Thread(target=lambda: (together.wait(), s.service.note_result(rid, "failed", True)))
+               for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(s.service.warnings) == 1
+
+
+def test_which_searches_went_to_one_workstation_only(make_controller) -> None:  # noqa: F811
+    manager, request = SerialReceiverManager(lambda *_a: {}), new_request()
+    assert not manager.sent_to_one(request.request_id)  # not known, or forgotten
+    first = FakePort(manager, "COM1", "1" * 32, None)
+    manager.send_search(encode_request(request))
+    assert manager.sent_to_one(request.request_id)
+    first.is_open = False
+    FakePort(manager, "COM3", "1" * 32, "duplicate")  # the same program at another port
+    manager.send_search(encode_request(request))
+    assert manager.sent_to_one(request.request_id)
+
+    unnamed = new_request()
+    FakePort(manager, "COM3", "", None)
+    FakePort(manager, "COM4", "", "accepted")
+    manager.send_search(encode_request(unnamed))
+    assert not manager.sent_to_one(unnamed.request_id)
+
+    ctrl = make_controller()
+    ctrl._serial_mgr.sent_to_one = lambda rid: rid == "one"
+    asks = ctrl._image_service._requester._only_one_has
+    assert asks("one") and not asks("two")
 
 
 # ---------------------------------------------------------------- F8 and F12: the case in RIS
@@ -1637,6 +2169,26 @@ def test_stop_says_when_the_images_are_already_being_opened() -> None:
     for unknown in ([], [LeftAnswer("COM3", None)], [LeftAnswer("COM3", None, old=True)], answers(status="error")):
         text, look = left_pc.describe_stop(unknown)
         assert look and text.startswith("無法確認")
+
+
+OPENED, NOT_KEPT, UNSURE = "請核對左機目前的病人", "重新啟動後可能恢復", "無法確認"
+
+
+@pytest.mark.parametrize("replies, said", [
+    ([dict(status="opening", kept=False)], {OPENED, NOT_KEPT}),
+    ([dict(status="opening", kept=True)], {OPENED}),
+    ([dict(status="opening", kept=True), dict(status="stopped", kept=False)], {OPENED, NOT_KEPT}),
+    ([dict(status="stopped", kept=True), dict(status="opening", kept=True)], {OPENED}),
+    ([dict(status="opening", kept=False), None], {OPENED, NOT_KEPT, UNSURE}),
+    ([dict(status="stopped", kept=False), None], {NOT_KEPT, UNSURE}),
+    ([dict(status="stopped", kept=True), None], {UNSURE}),
+    ([dict(status="stopped", kept=True), dict(status="off", kept=True)], set()),
+])
+def test_everything_that_needs_somebody_after_a_stop_is_said(replies, said) -> None:
+    """R2-07: the images that may have been opened come first."""
+    text, look = left_pc.describe_stop([LeftAnswer(f"COM{i}", reply) for i, reply in enumerate(replies, 3)])
+    assert {part for part in (OPENED, NOT_KEPT, UNSURE) if part in text} == said and look is bool(said)
+    assert OPENED not in said or OPENED in text.split("\n")[0]
 
 
 def test_stop_from_the_tray_of_the_right_pc(make_controller, monkeypatch) -> None:  # noqa: F811
